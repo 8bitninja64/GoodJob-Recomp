@@ -1,0 +1,28 @@
+diff --git a/crates/rt/src/services/audio/out.rs b/crates/rt/src/services/audio/out.rs
+index bbe9be7..4b8e56b 100644
+--- a/crates/rt/src/services/audio/out.rs
++++ b/crates/rt/src/services/audio/out.rs
+@@ -138,6 +138,13 @@ fn start_playback(p: &'static Process, out: Arc<AudioOut>) {
+         out.state.lock().unwrap().volume = 1.0;
+         let output = if std::env::var_os("KIRIKAE_MUTE").is_some_and(|v| v != "0") { None } else { output::Output::open(SAMPLE_RATE).ok() };
+         let channels = out.channels as usize;
++        let mut dump = std::env::var_os("KIRIKAE_AUDIO_DUMP").and_then(|path| match output::WavDump::create(path.as_ref(), SAMPLE_RATE) {
++            Ok(d) => Some(d),
++            Err(e) => {
++                p.warn_once(format!("audio: cannot write {}: {e}", path.to_string_lossy()));
++                None
++            }
++        });
+         let mut next = Instant::now();
+         let mut frames: Vec<[f32; 2]> = Vec::new();
+         loop {
+@@ -163,6 +170,9 @@ fn start_playback(p: &'static Process, out: Arc<AudioOut>) {
+             if let Some(o) = &output {
+                 o.push(&frames);
+             }
++            if dump.as_mut().is_some_and(|d| d.write(&frames).is_err()) {
++                dump = None;
++            }
+             next += Duration::from_secs_f64(frames.len() as f64 / f64::from(SAMPLE_RATE));
+             std::thread::sleep(next.saturating_duration_since(Instant::now()));
+             let mut s = out.state.lock().unwrap();

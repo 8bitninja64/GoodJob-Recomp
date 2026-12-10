@@ -26,8 +26,12 @@ KIRIKAE_COMMIT = (ROOT / "tools" / "kirikae.commit").read_text().strip()
 
 
 def run(cmd, **kw):
-    print("+", " ".join(str(c) for c in cmd), flush=True)
-    subprocess.run([str(c) for c in cmd], check=True, **kw)
+    cmd = [str(c) for c in cmd]
+    env = kw.get("env")
+    if env is not None:  # Windows looks programs up in our own PATH, not the child's
+        cmd[0] = shutil.which(cmd[0], path=env["PATH"]) or cmd[0]
+    print("+", " ".join(cmd), flush=True)
+    subprocess.run(cmd, check=True, **kw)
 
 
 def toolchain_env() -> dict:

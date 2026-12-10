@@ -10,3 +10,8 @@
 - Log: only 8 stubbed service commands (am ISelfController 11-16, pctl 1, hid 109, hid 201 vibration). No missing SVCs/ioctls/shader instructions reported.
 
 Milestones: discovered ✔ lifted ✔ compiled ✔ linked ✔ booted ✔ menu ✔ gameplay (level loads, untested input) — playable not yet evidenced.
+
+### Later the same session
+- Profile-guided rebuild (`tools/build.py --profile private/runs/in2/game.profile`): interpreted calls 59 M → 12 k per 150 s run; 100 fps uncapped in a cutscene-heavy stretch.
+- Audio: the game (FMOD) plays through `audout:u`, not `audren`. Kirikae's WAV dump only covered audren; `patches/kirikae/goodjob.patch` adds `KIRIKAE_AUDIO_DUMP` to audout. Run au1/au2: non-silent signal through title (RMS ~700), menu/cutscene (RMS 1100–2800, peaks to 21k), level 1 (RMS ~550 steady); silences only during loads.
+- Run au2: scripted stick input moves the character around level 1, the camera follows, context prompts (HOLD, PICK UP, UNPLUG) and the hold-to-exit "TO MAIN MENU" bar appear. **Gameplay input works.**
