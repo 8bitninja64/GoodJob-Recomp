@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""One-command build of the Good Job! native port.
+
+    python tools/build.py --game <folder with exefs/ and romfs/>  [--out build/game]
+
+Steps:
+  1. get Kirikae at the pinned commit (KIRIKAE_SRC, or ../_Tools/kirikae, or a clone in external/kirikae)
+  2. apply patches/kirikae/*.patch (if any) to that checkout
+  3. build the kirikae recompiler
+  4. recompile the game's ExeFS with the Good Job plugin into <out>/game.exe
+
+Needs Git, Python 3, Rust (cargo) and, on Windows, the MSVC build tools. If cargo is not on PATH and
+../_Tools/rust exists, that toolchain is used.
+"""
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TOOLS = ROOT.parent / "_Tools"
+KIRIKAE_URL = "https://github.com/Cor3Duo/kirikae.git"
+KIRIKAE_COMMIT = (ROOT / "tools" / "kirikae.commit").read_text().strip()
+
+
+def run(cmd, **kw):
+    print("+", " ".join(str(c) for c in cmd), flush=True)
+    subprocess.run([str(c) for c in cmd], check=True, **kw)
+
+
+def toolchain_env() -> dict:
+    env = dict(os.environ)
+    if shutil.which("cargo") is None and (TOOLS / "rust" / "cargo" / "bin").exists():
+        env["RUSTUP_HOME"] = str(TOOLS / "rust" / "rustup")
+        env["CARGO_HOME"] = str(TOOLS / "rust" / "cargo")
+        env["PATH"] = str(TOOLS / "rust" / "cargo" / "bin") + os.pathsep + env["PATH"]
+    # A short target folder: the MSVC linker fails on paths over 260 characters.
+    env.setdefault("CARGO_TARGET_DIR", str(TOOLS / "kt") if TOOLS.exists() else str(ROOT / "build" / "target"))
+    return env
+
+
+def kirikae_source() -> Path:
+    for cand in (os.environ.get("KIRIKAE_SRC"), TOOLS / "kirikae", ROOT / "external" / "kirikae"):
+        if cand and (Path(cand) / "Cargo.toml").exists():
+            return Path(cand)
+    dst = ROOT / "external" / "kirikae"
+    run(["git", "clone", KIRIKAE_URL, dst])
+    return dst
+
+
+def prepare_kirikae(src: Path) -> None:
+    head = subprocess.run(["git", "-C", src, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    if not head.startswith(KIRIKAE_COMMIT):
+        dirty = subprocess.run(["git", "-C", src, "status", "--porcelain"], capture_output=True, text=True).stdout
+        if dirty.strip():
+            sys.exit(f"{src} has local changes and is not at {KIRIKAE_COMMIT}; commit or stash them first")
+        run(["git", "-C", src, "fetch", "origin"])
+        run(["git", "-C", src, "checkout", KIRIKAE_COMMIT])
+    for patch in sorted((ROOT / "patches" / "kirikae").glob("*.patch")):
+        check = subprocess.run(["git", "-C", src, "apply", "--check", patch], capture_output=True)
+        if check.returncode == 0:
+            run(["git", "-C", src, "apply", patch])
+        else:
+            rev = subprocess.run(["git", "-C", src, "apply", "--check", "--reverse", patch], capture_output=True)
+            if rev.returncode != 0:
+                sys.exit(f"patch {patch.name} applies neither forward nor in reverse to {src}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--game", default=str(ROOT / "private" / "game"), help="folder with exefs/ and romfs/")
+    ap.add_argument("--out", default=str(ROOT / "private" / "kk"))
+    ap.add_argument("--profile", default="", help="a run's game.profile to compile what it interpreted")
+    ap.add_argument("--no-plugin", action="store_true")
+    a = ap.parse_args()
+
+    env = toolchain_env()
+    src = kirikae_source()
+    prepare_kirikae(src)
+    run(["cargo", "build", "--release", "-p", "kirikae"], cwd=src, env=env)
+    kirikae = Path(env["CARGO_TARGET_DIR"]) / "release" / ("kirikae.exe" if os.name == "nt" else "kirikae")
+    env["KIRIKAE_RUNTIME"] = str(src / "crates" / "rt")
+    cmd = [kirikae, "build", a.game, "-o", a.out]
+    if a.profile:
+        cmd += ["--profile", a.profile]
+    if not a.no_plugin and (ROOT / "plugin" / "Cargo.toml").exists():
+        cmd += ["--plugin", ROOT / "plugin"]
+    run(cmd, env=env)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,42 @@
+# Good Job! — native PC port (static recompilation)
+
+A native Windows (and, planned, Linux) port of the Nintendo Switch game **Good Job!** (title
+`0100B0500FE4E000`, version 0) by static recompilation with [Kirikae](https://github.com/Cor3Duo/kirikae):
+the game's ARM64 code is translated ahead of time into native x86-64 code and linked with a runtime that
+reimplements the Switch system services and GPU on the PC (Vulkan).
+
+**Bring your own game.** This repository contains no game code, assets, keys or firmware. The game is
+recompiled on your own PC from a dump of a copy you own.
+
+Status: early bring-up. Boots, title screen, main menu, intro cutscene and the first level load and
+render correctly at the game's own 30 fps (Windows). See `docs/PROGRESS.md`.
+
+## Build
+
+Requirements: Git, Python 3 (with Pillow for the test tools), Rust (`cargo`), and on Windows the
+Visual Studio 2022 Build Tools (Desktop development with C++). A Vulkan 1.3 GPU to play.
+
+1. Dump the game from your own console (for example with nxdumptool): put `exefs/` (`main`, `main.npdm`,
+   `rtld`, `sdk`, `subsdk0`) and `romfs/` in one folder.
+2. `python tools/build.py --game <that folder> --out build/game`
+3. Start `build/game/game.exe`.
+
+The built `game.exe` contains the translated game code and the original executable: it is for your own
+use and must not be shared.
+
+## Controls (Kirikae defaults)
+
+Keyboard (US positions): move WASD/arrows, camera IJKL, A = Z/Space, B = X, X = C, Y = V,
+L/R = E/U, ZL/ZR = Q/O, + = Enter, − = Backspace. The first XInput controller also works.
+
+## Developer tools
+
+- `tools/run.py <label> [--input "25:A,30:A"] [--seconds N]` — headless timed run with frame dumps,
+  stats and coverage under `private/runs/<label>/`.
+- `tools/contact_sheet.py <label>` — tile a run's frames into `sheet.png`.
+- `tools/extract_nsp.py` — local helper: unpack your NSP with hactool and your own console's keys.
+
+## Licence
+
+Project code: MIT. Kirikae: MIT OR Apache-2.0. *Good Job!* is © Nintendo / Paladin Studios; this is an
+unofficial fan project not affiliated with either.
