@@ -56,6 +56,12 @@ checked portable copies and deleted again afterwards. About 4 minutes on an 8-co
 first time tools are fetched). The result is `GoodJob\game.exe` with `goodjob.cfg`. That exe contains
 the game: keep it to yourself.
 
+On Linux / Steam Deck (needs git, python3, make and gcc or clang from your distribution):
+
+```sh
+tools/setup.sh --nsp "path/to/Good Job.nsp" --keys path/to/prod.keys
+```
+
 ## 60 fps mode
 
 The Switch game runs at 30 fps. Its logic uses measured time, so it can present every frame instead:

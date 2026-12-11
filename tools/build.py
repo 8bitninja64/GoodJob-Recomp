@@ -82,7 +82,8 @@ def prepare_kirikae(src: Path) -> None:
         else:
             rev = subprocess.run(["git", "-C", src, "apply", "--check", "--reverse", patch], capture_output=True)
             if rev.returncode != 0:
-                sys.exit(f"patch {patch.name} applies neither forward nor in reverse to {src}")
+                sys.exit(f"patch {patch.name} applies neither forward nor in reverse to {src}: it has other changes. "
+                         f"Save them, then `git -C \"{src}\" checkout -- .` and build again.")
     marker.write_text(want + "\ntree " + tree_hash())
 
 

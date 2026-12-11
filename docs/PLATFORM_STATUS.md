@@ -12,3 +12,7 @@
 - Linux runtime backend: upstream Kirikae X11/Wayland + ALSA.
 - CI/WSL2 test environment: WSL2 Ubuntu planned (headless smoke run).
 - Note: Proton success is not a native Linux result; WSL2 is not SteamOS hardware validation.
+
+## Player setup scripts (2026-12-11)
+- Windows `tools/setup.ps1`: tested end to end with the real NSP + keys (portable Rust 1.100.1 and hactool fetched, VS Build Tools found): 4 min, exe boots to the title; portable tools removed afterwards. The portable-MSVC path (no Visual Studio) is NOT tested here: it needs accepting Microsoft's Build Tools licence, left to the user.
+- Linux `tools/setup.sh` (WSL Ubuntu 26.04, clean copy of the repo files): portable Rust, hactool 1.4.0 built from source, NSP recognised as v0, game built in 110 s, headless smoke reaches first frame (llvmpipe).
