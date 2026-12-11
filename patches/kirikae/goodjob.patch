@@ -31,6 +31,183 @@ index c014160..c2f7760 100644
          let img = self.b.load(image_ty, None, image_var, None, [])?;
          let mut comps = Vec::new();
          for (k, c) in coords.into_iter().enumerate() {
+diff --git a/crates/recomp/src/clif.rs b/crates/recomp/src/clif.rs
+index 75d28d6..f771a00 100644
+--- a/crates/recomp/src/clif.rs
++++ b/crates/recomp/src/clif.rs
+@@ -62,6 +62,14 @@ fn guest_flags() -> MemFlagsData {
+     MemFlagsData::new()
+ }
+ 
++/// The runtime mirrors the guest's FPCR.FZ into the host (MXCSR FTZ+DAZ on
++/// x86-64, FPCR.FZ on AArch64; `kirikae_rt::cpu::host_flush`), so native
++/// float instructions flush subnormal inputs and results like the guest, and
++/// the generated code needs no per-operation subnormal checks. The one
++/// difference: x86 detects tininess after rounding, so a result that rounds up
++/// to the smallest normal number is kept where AArch64 flushes it.
++const HOST_FLUSHES: bool = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
++
+ struct HelperIds {
+     svc: FuncId,
+     undefined: FuncId,
+@@ -793,6 +801,18 @@ impl Lower<'_, '_> {
+             | Op::FCmp64 => {
+                 let fpcr = *v.last().unwrap();
+                 let (r, ok) = self.fp_scalar(op, &v);
++                // Min and max pick between the raw operand bits for signed zeros,
++                // so a subnormal the host treats as zero could leak through.
++                if HOST_FLUSHES && !matches!(op, Op::FMax32 | Op::FMax64 | Op::FMin32 | Op::FMin64) {
++                    return match ok {
++                        Some(ok) => {
++                            let edge = self.not_min_normal(r, fp_double(op));
++                            let ok = self.b.ins().band(ok, edge);
++                            self.fp_or_call(op, &v, r, ok)
++                        }
++                        None => r,
++                    };
++                }
+                 let double = fp_double(op);
+                 let n = fp_inputs(op);
+                 let no_fz = self.no_flush(fpcr);
+@@ -818,6 +838,16 @@ impl Lower<'_, '_> {
+                 let hi: Vec<Value> = lanes.iter().map(|l| l.1).collect();
+                 let (r_lo, ok_lo) = self.fp_scalar(one, &lo);
+                 let (r_hi, ok_hi) = self.fp_scalar(one, &hi);
++                if HOST_FLUSHES {
++                    let e_lo = self.not_min_normal(r_lo, false);
++                    let e_hi = self.not_min_normal(r_hi, false);
++                    let r_hi = self.b.ins().ishl_imm_u(r_hi, 32);
++                    let r = self.b.ins().bor(r_lo, r_hi);
++                    let ok = self.b.ins().band(ok_lo.expect("arithmetic"), ok_hi.expect("arithmetic"));
++                    let ok = self.b.ins().band(ok, e_lo);
++                    let ok = self.b.ins().band(ok, e_hi);
++                    return self.fp_or_call(op, &v, r, ok);
++                }
+                 let fz_lo = self.flush_free(&lo, Some(r_lo), false);
+                 let fz_hi = self.flush_free(&hi, Some(r_hi), false);
+                 let r_hi = self.b.ins().ishl_imm_u(r_hi, 32);
+@@ -835,6 +865,15 @@ impl Lower<'_, '_> {
+                 let r = if widen { self.b.ins().fpromote(types::F64, f) } else { self.b.ins().fdemote(types::F32, f) };
+                 let ordered = self.b.ins().fcmp(FloatCC::Ordered, r, r);
+                 let bits = self.float_as_bits(r, widen);
++                if HOST_FLUSHES {
++                    let ok = if widen {
++                        ordered
++                    } else {
++                        let edge = self.not_min_normal(bits, false);
++                        self.b.ins().band(ordered, edge)
++                    };
++                    return self.fp_or_call(op, &v, bits, ok);
++                }
+                 let input_ok = self.flush_free(&[v[0]], None, !widen);
+                 let fz_ok = if widen {
+                     input_ok
+@@ -882,6 +921,19 @@ impl Lower<'_, '_> {
+         (lo, hi)
+     }
+ 
++    /// With host flushing, a result whose magnitude is the smallest normal
++    /// number may have been tiny before rounding, which AArch64 flushes and x86
++    /// keeps: such results take the exact slow path. A 32-bit result is in
++    /// the low half of `bits`.
++    fn not_min_normal(&mut self, bits: Value, double: bool) -> Value {
++        let (abs, min) = if double { (u64::MAX >> 1, 1u64 << 52) } else { (0x7fff_ffffu64, 0x80_0000u64) };
++        let a = self.b.ins().band_imm_u(bits, abs as i64);
++        self.b.ins().icmp_imm_u(IntCC::NotEqual, a, min as i64)
++    }
++
++    /// Without host flushing, every guest FP operation checks its inputs and
++    /// result for subnormals when FPCR.FZ is set and falls back to the soft
++    /// implementation; see `HOST_FLUSHES`.
+     fn no_flush(&mut self, fpcr: Value) -> Value {
+         let fz = self.b.ins().band_imm_u(fpcr, 1 << 24);
+         self.b.ins().icmp_imm_u(IntCC::Equal, fz, 0)
+diff --git a/crates/recomp/tests/clif_ops.rs b/crates/recomp/tests/clif_ops.rs
+index 2be98cc..a78e92e 100644
+--- a/crates/recomp/tests/clif_ops.rs
++++ b/crates/recomp/tests/clif_ops.rs
+@@ -72,7 +72,16 @@ fn run_cases(cases: &[Case]) {
+         for (k, v) in case.inputs.iter().enumerate() {
+             cpu[abi::OFF_X / 8 + k] = *v;
+         }
++        // The runtime mirrors FPCR.FZ into the host thread (`host_flush`); the
++        // last operand of a floating-point op is FPCR.
++        let fpcr = case.op.name().starts_with('f').then(|| case.args.last()).flatten().map(|a| match a {
++            Expr::Const(v) => *v,
++            Expr::Reg(n) => case.inputs[*n as usize],
++            _ => 0,
++        });
++        kirikae_rt::cpu::host_flush(fpcr.is_some_and(|f| f & 1 << 24 != 0));
+         f(cpu.as_mut_ptr());
++        kirikae_rt::cpu::host_flush(false);
+         let got = cpu[abi::OFF_X / 8 + 5];
+         assert_eq!(got, case.expected(), "{:?}({:x?}) inputs {:x?}", case.op, case.args, case.inputs);
+     }
+diff --git a/crates/rt/src/cpu.rs b/crates/rt/src/cpu.rs
+index 163e36c..0b2a712 100644
+--- a/crates/rt/src/cpu.rs
++++ b/crates/rt/src/cpu.rs
+@@ -174,7 +174,10 @@ impl Cpu {
+     pub fn set_sysreg(&mut self, r: SysReg, value: u64) {
+         match r {
+             SysReg::TpidrEl0 => self.tpidr_el0 = value,
+-            SysReg::Fpcr => self.fpcr = value,
++            SysReg::Fpcr => {
++                self.fpcr = value;
++                host_flush(value & 1 << 24 != 0);
++            }
+             SysReg::Fpsr => self.fpsr = value,
+             _ => {}
+         }
+@@ -243,3 +246,48 @@ unsafe fn cas128(p: *mut u8, old: [u64; 2], new: [u64; 2]) -> bool {
+     }
+     true
+ }
++
++/// Mirrors the guest's FPCR.FZ (flush subnormals to zero) into this host
++/// thread, which runs only this guest thread: recompiled code uses native
++/// float instructions without subnormal checks (`HOST_FLUSHES` in the
++/// recompiler). MXCSR is per thread, and the bits are set only by guest code.
++pub fn host_flush(on: bool) {
++    #[cfg(target_arch = "x86_64")]
++    unsafe {
++        const FTZ_DAZ: u32 = 1 << 15 | 1 << 6;
++        let mut m: u32 = 0;
++        std::arch::asm!("stmxcsr [{}]", in(reg) &mut m, options(nostack));
++        let new = if on { m | FTZ_DAZ } else { m & !FTZ_DAZ };
++        if new != m {
++            std::arch::asm!("ldmxcsr [{}]", in(reg) &new, options(nostack, readonly));
++        }
++    }
++    #[cfg(target_arch = "aarch64")]
++    unsafe {
++        let mut f: u64;
++        std::arch::asm!("mrs {}, fpcr", out(reg) f, options(nomem, nostack));
++        let new = if on { f | 1 << 24 } else { f & !(1 << 24) };
++        if new != f {
++            std::arch::asm!("msr fpcr, {}", in(reg) new, options(nomem, nostack));
++        }
++    }
++}
++
++
++#[cfg(test)]
++mod host_flush_tests {
++    #[test]
++    fn host_flush_follows_fz() {
++        let tiny = std::hint::black_box(f32::MIN_POSITIVE);
++        let half = std::hint::black_box(0.5f32);
++        super::host_flush(true);
++        let flushed = std::hint::black_box(tiny * half);
++        let input_flushed = std::hint::black_box(f32::from_bits(1)) + std::hint::black_box(0.0f32);
++        super::host_flush(false);
++        // Fresh operands: LLVM does not see MXCSR and would reuse `flushed`.
++        let kept = std::hint::black_box(std::hint::black_box(f32::MIN_POSITIVE) * std::hint::black_box(0.5f32));
++        assert_eq!(flushed, 0.0);
++        assert_eq!(input_flushed.to_bits(), 0);
++        assert_eq!(kept, f32::MIN_POSITIVE / 2.0);
++    }
++}
 diff --git a/crates/rt/src/display.rs b/crates/rt/src/display.rs
 index 8fdcb21..baa2f79 100644
 --- a/crates/rt/src/display.rs
@@ -1141,6 +1318,104 @@ index d3fadc8..8633d7b 100644
                      r.patches,
                      r.ring_bytes >> 20,
                      r.cbuf_bytes >> 20,
+diff --git a/crates/rt/src/sched.rs b/crates/rt/src/sched.rs
+index 662e06b..d8dafdc 100644
+--- a/crates/rt/src/sched.rs
++++ b/crates/rt/src/sched.rs
+@@ -12,11 +12,26 @@ pub const POLL_INTERVAL: u32 = 2048;
+ const HOST_STACK: usize = 256 << 20;
+ const CORES: usize = 4;
+ const MIGRATION_MIN_PRIORITY: i32 = 2;
++/// A thread that has waited this long for its core while another core is idle
++/// may take the idle core even outside its affinity mask. Horizon never needs
++/// this, but here a guest thread can run slower than on the console (FMOD's
++/// mixer in Good Job! saturates its core in busy levels) and would starve the
++/// lower-priority threads pinned to the same core for ever.
++const STARVED_AFTER_DEFAULT_MS: u64 = 2;
++
++fn starved_after() -> Duration {
++    static D: OnceLock<Duration> = OnceLock::new();
++    *D.get_or_init(|| {
++        let ms = crate::env_var!("KIRIKAE_STARVE_MS").and_then(|v| v.to_str()?.parse().ok()).unwrap_or(STARVED_AFTER_DEFAULT_MS);
++        Duration::from_millis(ms)
++    })
++}
+ 
+ struct Ready {
+     thread: Arc<KThread>,
+     seq: u64,
+     asked: Option<u64>,
++    waiting_since: Option<Instant>,
+     turn: Arc<Condvar>,
+     running: bool,
+ }
+@@ -76,7 +91,9 @@ impl GilState {
+             if top[core].is_some() {
+                 continue;
+             }
+-            let allowed = |r: &Ready| r.core() != core && r.thread.affinity.load(Ordering::Relaxed) & (1 << core) != 0;
++            let now = Instant::now();
++            let starved = |r: &Ready| r.asked.is_some() && r.waiting_since.is_some_and(|t| now.duration_since(t) >= starved_after());
++            let allowed = |r: &Ready| r.core() != core && (r.thread.affinity.load(Ordering::Relaxed) & (1 << core) != 0 || starved(r));
+             let mut suggested = std::mem::take(&mut self.suggested);
+             let mut tops = std::mem::take(&mut self.tops);
+             suggested.clear();
+@@ -189,7 +206,7 @@ impl Gil {
+         let _prof = crate::prof::enter(crate::prof::Cat::LockWait);
+         let mut st = self.state.lock().unwrap();
+         let seq = st.tick();
+-        st.ready.push(Ready { thread: me.clone(), seq, asked: None, turn: TURN.with(|t| t.clone()), running: false });
++        st.ready.push(Ready { thread: me.clone(), seq, asked: None, waiting_since: None, turn: TURN.with(|t| t.clone()), running: false });
+         drop(self.queue(st, me.id));
+     }
+ 
+@@ -204,16 +221,19 @@ impl Gil {
+         let asked = st.tick();
+         let r = st.ready.iter_mut().find(|r| r.thread.id == id).expect("a queued thread is runnable");
+         r.asked = Some(asked);
++        r.waiting_since = Some(Instant::now());
+         r.running = false;
+         let turn = r.turn.clone();
+         st.wake_runnable();
+         self.publish(&st);
+         while !st.may_run(id) {
+-            st = turn.wait(st).unwrap();
++            // Wake now and then so a thread starved on its own core can look for an idle one.
++            st = turn.wait_timeout(st, starved_after()).unwrap().0;
+         }
+         st.tick();
+         if let Some(r) = st.ready.iter_mut().find(|r| r.thread.id == id) {
+             r.asked = None;
++            r.waiting_since = None;
+             r.running = true;
+         }
+         self.publish(&st);
+@@ -738,7 +758,7 @@ mod tests {
+         let mut st = GilState::default();
+         for t in threads {
+             let seq = st.tick();
+-            st.ready.push(Ready { thread: t.clone(), seq, asked: Some(seq), turn: Arc::new(Condvar::new()), running: false });
++            st.ready.push(Ready { thread: t.clone(), seq, asked: Some(seq), waiting_since: None, turn: Arc::new(Condvar::new()), running: false });
+         }
+         st
+     }
+@@ -774,6 +794,16 @@ mod tests {
+         assert_eq!(chosen(&mut st), [Some(3), Some(2), Some(1), None]);
+     }
+ 
++    #[test]
++    fn a_starved_pinned_thread_borrows_an_idle_core() {
++        let loader = thread(2, 44, 2, 0b0100);
++        let mut st = state(&[thread(1, 29, 2, 0b0100), loader.clone()]);
++        assert_eq!(chosen(&mut st), [None, None, Some(1), None]);
++        st.ready[1].waiting_since = Some(Instant::now() - starved_after());
++        assert_eq!(chosen(&mut st), [Some(2), None, Some(1), None]);
++        assert_eq!(loader.core.load(Ordering::Relaxed), 0);
++    }
++
+     #[test]
+     fn a_best_thread_moves_when_its_core_has_another() {
+         let a = thread(1, 40, 0, 0b0011);
 diff --git a/crates/rt/src/services/am/applet.rs b/crates/rt/src/services/am/applet.rs
 index 98c1730..427e8bd 100644
 --- a/crates/rt/src/services/am/applet.rs
