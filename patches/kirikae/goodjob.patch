@@ -1,3 +1,710 @@
+diff --git a/crates/a64/src/lib.rs b/crates/a64/src/lib.rs
+index 5d3a937..bc873ad 100644
+--- a/crates/a64/src/lib.rs
++++ b/crates/a64/src/lib.rs
+@@ -4,6 +4,7 @@ pub mod bits;
+ pub mod ir;
+ pub mod lift;
+ mod lift_fp;
++mod lift_simd;
+ pub mod simd;
+ pub mod ops;
+ 
+diff --git a/crates/a64/src/lift.rs b/crates/a64/src/lift.rs
+index ab83986..21489a6 100644
+--- a/crates/a64/src/lift.rs
++++ b/crates/a64/src/lift.rs
+@@ -15,7 +15,7 @@ fn lift_stmts(pc: u64, w: u32) -> Option<Vec<Stmt>> {
+         0b0101 | 0b1101 => dp_reg(w),
+         _ => None,
+     };
+-    stmts.or_else(|| crate::lift_fp::lift(w)).or_else(|| crate::simd::supported(w).then(|| vec![Stmt::Simd(w)]))
++    stmts.or_else(|| crate::lift_fp::lift(w)).or_else(|| crate::lift_simd::lift(w)).or_else(|| crate::simd::supported(w).then(|| vec![Stmt::Simd(w)]))
+ }
+ 
+ fn field(w: u32, lo: u32, bits: u32) -> u32 {
+diff --git a/crates/a64/src/lift_fp.rs b/crates/a64/src/lift_fp.rs
+index 9bee607..c923731 100644
+--- a/crates/a64/src/lift_fp.rs
++++ b/crates/a64/src/lift_fp.rs
+@@ -6,11 +6,11 @@ const SIGN32: u64 = 0x8000_0000;
+ const SIGN64: u64 = 1 << 63;
+ const LO32: u64 = 0xffff_ffff;
+ 
+-fn bits(w: u32, lo: u32, n: u32) -> u32 {
++pub(crate) fn bits(w: u32, lo: u32, n: u32) -> u32 {
+     (w >> lo) & ((1 << n) - 1)
+ }
+ 
+-fn fpcr() -> Expr {
++pub(crate) fn fpcr() -> Expr {
+     Expr::SysReg(SysReg::Fpcr)
+ }
+ 
+@@ -28,7 +28,7 @@ fn write_scalar(out: &mut Vec<Stmt>, d: u32, value: Expr) {
+     out.push(Stmt::SetV { reg: d as u8, hi: true, value: c(0) });
+ }
+ 
+-fn write_halves(out: &mut Vec<Stmt>, d: u32, lo: Expr, hi: Option<Expr>) {
++pub(crate) fn write_halves(out: &mut Vec<Stmt>, d: u32, lo: Expr, hi: Option<Expr>) {
+     out.push(Stmt::Let(0, lo));
+     let upper = match hi {
+         Some(hi) => {
+@@ -479,7 +479,7 @@ fn movi_bytes(out: &mut Vec<Stmt>, w: u32) {
+     out.push(Stmt::SetV { reg: rd, hi: true, value: c(if q { imm } else { 0 }) });
+ }
+ 
+-fn elem(n: u32, i: u32, es: u32) -> Expr {
++pub(crate) fn elem(n: u32, i: u32, es: u32) -> Expr {
+     let bit = i * es;
+     let half = if bit >= 64 { vhi(n) } else { vlo(n) };
+     let v = if bit.is_multiple_of(64) { half } else { op2(Op::Lsr64, half, c((bit % 64) as u64)) };
+@@ -491,7 +491,7 @@ fn elem(n: u32, i: u32, es: u32) -> Expr {
+     }
+ }
+ 
+-fn pack(elems: &[Expr], es: u32) -> Expr {
++pub(crate) fn pack(elems: &[Expr], es: u32) -> Expr {
+     let mut r = elems[0].clone();
+     for (i, e) in elems.iter().enumerate().skip(1) {
+         r = op2(Op::Or, r, op2(Op::Lsl64, e.clone(), c(i as u64 * es as u64)));
+@@ -499,13 +499,13 @@ fn pack(elems: &[Expr], es: u32) -> Expr {
+     r
+ }
+ 
+-fn write_elems(out: &mut Vec<Stmt>, d: u32, elems: &[Expr], es: u32, q: bool) {
++pub(crate) fn write_elems(out: &mut Vec<Stmt>, d: u32, elems: &[Expr], es: u32, q: bool) {
+     let per = (64 / es) as usize;
+     let hi = q.then(|| pack(&elems[per..], es));
+     write_halves(out, d, pack(&elems[..per], es), hi);
+ }
+ 
+-fn sext(e: Expr, es: u32) -> Expr {
++pub(crate) fn sext(e: Expr, es: u32) -> Expr {
+     match es {
+         8 => op1(Op::Sext8, e),
+         16 => op1(Op::Sext16, e),
+diff --git a/crates/a64/src/lift_simd.rs b/crates/a64/src/lift_simd.rs
+new file mode 100644
+index 0000000..c21ac3a
+--- /dev/null
++++ b/crates/a64/src/lift_simd.rs
+@@ -0,0 +1,509 @@
++//! Lifts the AdvSIMD loads, stores and integer/estimate forms that games run
++//! in hot loops, so the recompiler emits them inline instead of calling the
++//! `simd::exec` interpreter for each one. Every form here is checked against
++//! `simd::exec` by the randomized tests below.
++
++use crate::ir::*;
++use crate::lift_fp::{bits, elem, fpcr, pack, sext, write_elems, write_halves};
++use crate::ops::{fp_mode, Op};
++use crate::simd::fp::Round;
++
++/// Temporary that holds the base address of a load or store.
++const BASE: u8 = 7;
++
++pub fn lift(w: u32) -> Option<Vec<Stmt>> {
++    let mut out = Vec::new();
++    if w & 0xbfbf_0000 == 0x0c00_0000 || w & 0xbfa0_0000 == 0x0c80_0000 {
++        multiple(&mut out, w)?;
++    } else if w & 0xbf9f_0000 == 0x0d00_0000 || w & 0xbf80_0000 == 0x0d80_0000 {
++        single(&mut out, w)?;
++    } else if w & 0x9f3e_0c00 == 0x0e20_0800 {
++        two_reg_misc(&mut out, w)?;
++    } else if w & 0x9f20_0400 == 0x0e20_0400 {
++        three_same(&mut out, w)?;
++    } else if w & 0x9f80_0400 == 0x0f00_0400 && bits(w, 19, 4) != 0 {
++        shift_right(&mut out, w)?;
++    } else if w & 0xbff8_fc00 == 0x0f00_f400 {
++        fmov_vector(&mut out, w)?;
++    } else {
++        return None;
++    }
++    Some(out)
++}
++
++fn rsp(n: u32) -> Expr {
++    if n == 31 { Expr::Sp } else { Expr::Reg(n as u8) }
++}
++
++fn load(size: u8, addr: Expr) -> Expr {
++    Expr::Load { size, addr: Box::new(addr) }
++}
++
++fn at(off: u64) -> Expr {
++    if off == 0 { t(BASE) } else { op2(Op::Add, t(BASE), c(off)) }
++}
++
++fn mask(es: u32) -> u64 {
++    if es >= 64 { u64::MAX } else { (1 << es) - 1 }
++}
++
++fn writeback(out: &mut Vec<Stmt>, rn: u32, rm: u32, total: u64) {
++    let off = if rm == 31 { c(total) } else { Expr::Reg(rm as u8) };
++    let v = op2(Op::Add, t(BASE), off);
++    out.push(if rn == 31 { Stmt::SetSp(v) } else { Stmt::SetReg(rn as u8, v) });
++}
++
++/// LD1-LD4 / ST1-ST4 (multiple structures).
++fn multiple(out: &mut Vec<Stmt>, w: u32) -> Option<()> {
++    let q = bits(w, 30, 1) == 1;
++    let load_op = bits(w, 22, 1) == 1;
++    let post = bits(w, 23, 1) == 1;
++    let (rm, opcode, size, rn, rt) = (bits(w, 16, 5), bits(w, 12, 4), bits(w, 10, 2), bits(w, 5, 5), bits(w, 0, 5));
++    let (rpt, selem) = match opcode {
++        0b0000 => (1, 4),
++        0b0010 => (4, 1),
++        0b0100 => (1, 3),
++        0b0110 => (3, 1),
++        0b0111 => (1, 1),
++        0b1000 => (1, 2),
++        0b1010 => (2, 1),
++        _ => return None,
++    };
++    if size == 3 && !q && selem != 1 {
++        return None;
++    }
++    let es = 8u32 << size;
++    let ebytes = es / 8;
++    let bytes = if q { 16 } else { 8 };
++    let elems = bytes * 8 / es;
++    out.push(Stmt::Let(BASE, rsp(rn)));
++    let reg = |k: u32| (rt + k) % 32;
++    if selem == 1 {
++        // Each register is one contiguous 8- or 16-byte block.
++        for k in 0..rpt {
++            let off = (k * bytes) as u64;
++            if load_op {
++                let lo = load(8, at(off));
++                let hi = q.then(|| load(8, at(off + 8)));
++                write_halves(out, reg(k), lo, hi);
++            } else {
++                out.push(Stmt::Store { size: 8, addr: at(off), value: vlo(reg(k)) });
++                if q {
++                    out.push(Stmt::Store { size: 8, addr: at(off + 8), value: vhi(reg(k)) });
++                }
++            }
++        }
++    } else {
++        for s in 0..selem {
++            if load_op {
++                let v: Vec<Expr> = (0..elems).map(|i| load(ebytes as u8, at(((i * selem + s) * ebytes) as u64))).collect();
++                write_elems(out, reg(s), &v, es, q);
++            } else {
++                for i in 0..elems {
++                    out.push(Stmt::Store { size: ebytes as u8, addr: at(((i * selem + s) * ebytes) as u64), value: elem(reg(s), i, es) });
++                }
++            }
++        }
++    }
++    if post {
++        writeback(out, rn, rm, (rpt * selem * bytes) as u64);
++    }
++    Some(())
++}
++
++/// LD1-LD4 / ST1-ST4 (single structure) and LD1R-LD4R.
++fn single(out: &mut Vec<Stmt>, w: u32) -> Option<()> {
++    let q = bits(w, 30, 1);
++    let load_op = bits(w, 22, 1) == 1;
++    let post = bits(w, 23, 1) == 1;
++    let r = bits(w, 21, 1);
++    let (rm, opcode, s, size, rn, rt) = (bits(w, 16, 5), bits(w, 13, 3), bits(w, 12, 1), bits(w, 10, 2), bits(w, 5, 5), bits(w, 0, 5));
++    let selem = ((opcode & 1) << 1 | r) + 1;
++    let (es, index, replicate) = match opcode >> 1 {
++        0 => (8, q << 3 | s << 2 | size, false),
++        1 if size & 1 == 0 => (16, q << 2 | s << 1 | (size >> 1), false),
++        2 if size == 0 => (32, q << 1 | s, false),
++        2 if size == 1 && s == 0 => (64, q, false),
++        3 if load_op && s == 0 => (8u32 << size, 0, true),
++        _ => return None,
++    };
++    let ebytes = es / 8;
++    out.push(Stmt::Let(BASE, rsp(rn)));
++    for k in 0..selem {
++        let t_reg = (rt + k) % 32;
++        let a = at((k * ebytes) as u64);
++        if replicate {
++            out.push(Stmt::Let(2, load(ebytes as u8, a)));
++            let v = pack(&vec![t(2); (64 / es) as usize], es);
++            write_halves(out, t_reg, v.clone(), (q == 1).then_some(v));
++            continue;
++        }
++        let bit = index * es;
++        let hi = bit >= 64;
++        let sh = (bit % 64) as u64;
++        let half = if hi { vhi(t_reg) } else { vlo(t_reg) };
++        if load_op {
++            let x = load(ebytes as u8, a);
++            let v = if es == 64 {
++                x
++            } else {
++                let keep = op2(Op::And, half, c(!(mask(es) << sh)));
++                op2(Op::Or, keep, if sh == 0 { x } else { op2(Op::Lsl64, x, c(sh)) })
++            };
++            out.push(Stmt::SetV { reg: t_reg as u8, hi, value: v });
++        } else {
++            out.push(Stmt::Store { size: ebytes as u8, addr: a, value: elem(t_reg, index, es) });
++        }
++    }
++    if post {
++        writeback(out, rn, rm, (selem * ebytes) as u64);
++    }
++    Some(())
++}
++
++fn ones(cond: Expr, es: u32) -> Expr {
++    op3(Op::Select, cond, c(mask(es)), c(0))
++}
++
++fn signed(e: Expr, es: u32) -> Expr {
++    if es == 64 { e } else { sext(e, es) }
++}
++
++fn lanes(q: bool, es: u32) -> u32 {
++    if q { 128 / es } else { 64 / es }
++}
++
++fn two_reg_misc(out: &mut Vec<Stmt>, w: u32) -> Option<()> {
++    let (q, u) = (bits(w, 30, 1) == 1, bits(w, 29, 1));
++    let (size, opcode, rn, rd) = (bits(w, 22, 2), bits(w, 12, 5), bits(w, 5, 5), bits(w, 0, 5));
++    let es = 8u32 << size;
++    match (u, size, opcode) {
++        (1, 0, 0b00101) => {
++            let lo = op1(Op::Not, vlo(rn));
++            write_halves(out, rd, lo, q.then(|| op1(Op::Not, vhi(rn))));
++        }
++        (_, _, 0b01000..=0b01011) if size != 3 || q => {
++            let n = lanes(q, es);
++            let zero = c(0);
++            let f = |x: Expr| -> Option<Expr> {
++                let sx = signed(x.clone(), es);
++                Some(match (u, opcode) {
++                    (0, 0b01000) => ones(op2(Op::Slt, zero.clone(), sx), es),
++                    (1, 0b01000) => ones(op2(Op::Xor, op2(Op::Slt, sx, zero.clone()), c(1)), es),
++                    (0, 0b01001) => ones(op2(Op::Eq, x, zero.clone()), es),
++                    (1, 0b01001) => ones(op2(Op::Xor, op2(Op::Slt, zero.clone(), sx), c(1)), es),
++                    (0, 0b01010) => ones(op2(Op::Slt, sx, zero.clone()), es),
++                    (0, 0b01011) => op2(Op::And, op3(Op::Select, op2(Op::Slt, sx.clone(), zero.clone()), op2(Op::Sub, c(0), sx.clone()), sx), c(mask(es))),
++                    (1, 0b01011) => op2(Op::And, op2(Op::Sub, c(0), x), c(mask(es))),
++                    _ => return None,
++                })
++            };
++            let elems: Option<Vec<Expr>> = (0..n).map(|i| f(elem(rn, i, es))).collect();
++            write_elems(out, rd, &elems?, es, q);
++        }
++        (_, 0 | 2, 0b11101) => {
++            // SCVTF/UCVTF (size 0x, single only) and FRECPE/FRSQRTE (size 1x).
++            let n = lanes(q, 32);
++            let elems: Vec<Expr> = (0..n)
++                .map(|i| {
++                    let x = elem(rn, i, 32);
++                    match (size, u) {
++                        (0, _) => op3(Op::FFromInt32, x, c(fp_mode(Round::Nearest, u == 0, 32)), fpcr()),
++                        (_, 0) => op2(Op::FRecpEst32, x, fpcr()),
++                        _ => op2(Op::FRsqrtEst32, x, fpcr()),
++                    }
++                })
++                .collect();
++            write_elems(out, rd, &elems, 32, q);
++        }
++        _ => return None,
++    }
++    Some(())
++}
++
++fn three_same(out: &mut Vec<Stmt>, w: u32) -> Option<()> {
++    let (q, u) = (bits(w, 30, 1) == 1, bits(w, 29, 1));
++    let (size, rm, opcode, rn, rd) = (bits(w, 22, 2), bits(w, 16, 5), bits(w, 11, 5), bits(w, 5, 5), bits(w, 0, 5));
++    if opcode == 0b11111 && u == 0 && size & 1 == 0 {
++        // FRECPS (size 00) / FRSQRTS (size 10), single precision.
++        let o = if size == 0 { Op::FRecpStep32 } else { Op::FRsqrtStep32 };
++        let elems: Vec<Expr> = (0..lanes(q, 32)).map(|i| op3(o, elem(rn, i, 32), elem(rm, i, 32), fpcr())).collect();
++        write_elems(out, rd, &elems, 32, q);
++        return Some(());
++    }
++    let es = 8u32 << size;
++    if size == 3 && !q {
++        return None;
++    }
++    let n = lanes(q, es);
++    let m = mask(es);
++    let less = |a: Expr, b: Expr| if u == 0 { op2(Op::Slt, signed(a, es), signed(b, es)) } else { op2(Op::Ult, a, b) };
++    let pick_min = |a: Expr, b: Expr| op3(Op::Select, less(a.clone(), b.clone()), a, b);
++    let pick_max = |a: Expr, b: Expr| op3(Op::Select, less(b.clone(), a.clone()), a, b);
++    let lane = |f: &dyn Fn(Expr, Expr) -> Expr| -> Vec<Expr> { (0..n).map(|i| f(elem(rn, i, es), elem(rm, i, es))).collect() };
++    let pairwise = |f: &dyn Fn(Expr, Expr) -> Expr| -> Vec<Expr> {
++        let all: Vec<Expr> = (0..n).map(|i| elem(rn, i, es)).chain((0..n).map(|i| elem(rm, i, es))).collect();
++        (0..n as usize).map(|i| f(all[2 * i].clone(), all[2 * i + 1].clone())).collect()
++    };
++    let elems = match (u, opcode) {
++        (_, 0b00110) => lane(&|a, b| ones(less(b, a), es)),
++        (_, 0b00111) => lane(&|a, b| ones(op2(Op::Xor, less(a, b), c(1)), es)),
++        (0, 0b10001) => lane(&|a, b| ones(op2(Op::Ne, op2(Op::And, a, b), c(0)), es)),
++        (1, 0b10001) => lane(&|a, b| ones(op2(Op::Eq, a, b), es)),
++        (0, 0b10000) => lane(&|a, b| op2(Op::And, op2(Op::Add, a, b), c(m))),
++        (1, 0b10000) => lane(&|a, b| op2(Op::And, op2(Op::Sub, a, b), c(m))),
++        (_, 0b01100) if size != 3 => lane(&pick_max),
++        (_, 0b01101) if size != 3 => lane(&pick_min),
++        (_, 0b10100) if size != 3 => pairwise(&pick_max),
++        (_, 0b10101) if size != 3 => pairwise(&pick_min),
++        (0, 0b10111) => pairwise(&|a, b| op2(Op::And, op2(Op::Add, a, b), c(m))),
++        (0, 0b10011) if size != 3 => lane(&|a, b| op2(Op::And, op2(Op::Mul, a, b), c(m))),
++        _ => return None,
++    };
++    write_elems(out, rd, &elems, es, q);
++    Some(())
++}
++
++/// SSHR/USHR and SSRA/USRA by immediate.
++fn shift_right(out: &mut Vec<Stmt>, w: u32) -> Option<()> {
++    let (q, u) = (bits(w, 30, 1) == 1, bits(w, 29, 1));
++    let (immh, immb, opcode, rn, rd) = (bits(w, 19, 4), bits(w, 16, 3), bits(w, 11, 5), bits(w, 5, 5), bits(w, 0, 5));
++    if opcode != 0b00000 && opcode != 0b00010 {
++        return None;
++    }
++    let es = 8u32 << (31 - immh.leading_zeros());
++    if es == 64 && !q {
++        return None;
++    }
++    let shift = (2 * es - (immh << 3 | immb)) as u64;
++    let m = mask(es);
++    let elems: Vec<Expr> = (0..lanes(q, es))
++        .map(|i| {
++            let x = elem(rn, i, es);
++            let r = if u == 0 {
++                op2(Op::And, op2(Op::Asr64, signed(x, es), c(shift.min(63))), c(m))
++            } else if shift >= es as u64 {
++                c(0)
++            } else {
++                op2(Op::Lsr64, x, c(shift))
++            };
++            if opcode == 0b00010 { op2(Op::And, op2(Op::Add, elem(rd, i, es), r), c(m)) } else { r }
++        })
++        .collect();
++    write_elems(out, rd, &elems, es, q);
++    Some(())
++}
++
++/// FMOV (vector, immediate), single precision.
++fn fmov_vector(out: &mut Vec<Stmt>, w: u32) -> Option<()> {
++    let q = bits(w, 30, 1) == 1;
++    let imm8 = bits(w, 16, 3) << 5 | bits(w, 5, 5);
++    let x = crate::simd::fp_expand_imm8(imm8, 32);
++    let v = x | x << 32;
++    let rd = bits(w, 0, 5) as u8;
++    out.push(Stmt::SetV { reg: rd, hi: false, value: c(v) });
++    out.push(Stmt::SetV { reg: rd, hi: true, value: c(if q { v } else { 0 }) });
++    Some(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::simd::Env;
++    use std::collections::BTreeMap;
++
++    #[derive(Clone, PartialEq, Debug)]
++    struct State {
++        x: [u64; 32],
++        sp: u64,
++        v: [u128; 32],
++        nzcv: u64,
++        fpcr: u64,
++        fpsr: u64,
++        mem: BTreeMap<u64, u8>,
++        seed: u64,
++    }
++
++    impl State {
++        fn byte(&self, a: u64) -> u8 {
++            self.mem.get(&a).copied().unwrap_or_else(|| (a.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ self.seed).to_le_bytes()[3])
++        }
++        fn read(&self, a: u64, size: u8) -> u64 {
++            (0..size as u64).fold(0, |v, i| v | (self.byte(a.wrapping_add(i)) as u64) << (8 * i))
++        }
++        fn write(&mut self, a: u64, size: u8, v: u64) {
++            for i in 0..size as u64 {
++                self.mem.insert(a.wrapping_add(i), (v >> (8 * i)) as u8);
++            }
++        }
++    }
++
++    impl Env for State {
++        fn x(&self, n: u32) -> u64 {
++            if n == 31 { 0 } else { self.x[n as usize] }
++        }
++        fn set_x(&mut self, n: u32, v: u64) {
++            if n != 31 {
++                self.x[n as usize] = v;
++            }
++        }
++        fn sp(&self) -> u64 {
++            self.sp
++        }
++        fn set_sp(&mut self, v: u64) {
++            self.sp = v;
++        }
++        fn v(&self, n: u32) -> u128 {
++            self.v[n as usize]
++        }
++        fn set_v(&mut self, n: u32, v: u128) {
++            self.v[n as usize] = v;
++        }
++        fn nzcv(&self) -> u64 {
++            self.nzcv
++        }
++        fn set_nzcv(&mut self, v: u64) {
++            self.nzcv = v;
++        }
++        fn fpcr(&self) -> u64 {
++            self.fpcr
++        }
++        fn fpsr(&self) -> u64 {
++            self.fpsr
++        }
++        fn set_fpsr(&mut self, v: u64) {
++            self.fpsr = v;
++        }
++        fn load(&mut self, a: u64, size: u8) -> u64 {
++            self.read(a, size)
++        }
++        fn store(&mut self, a: u64, size: u8, v: u64) {
++            self.write(a, size, v)
++        }
++    }
++
++    fn eval(s: &State, e: &Expr, tmp: &[u64; 8]) -> u64 {
++        match e {
++            Expr::Const(v) => *v,
++            Expr::Reg(n) => s.x[*n as usize],
++            Expr::Sp => s.sp,
++            Expr::Nzcv => s.nzcv,
++            Expr::Tmp(n) => tmp[*n as usize],
++            Expr::Op(o, args) => o.eval(&args.iter().map(|a| eval(s, a, tmp)).collect::<Vec<_>>()),
++            Expr::SysReg(SysReg::Fpcr) => s.fpcr,
++            Expr::V { reg, hi } => (s.v[*reg as usize] >> if *hi { 64 } else { 0 }) as u64,
++            Expr::Load { size, addr } => s.read(eval(s, addr, tmp), *size),
++            other => panic!("unexpected {other:?}"),
++        }
++    }
++
++    fn run(s: &mut State, stmts: &[Stmt]) {
++        let mut tmp = [0u64; 8];
++        for st in stmts {
++            match st {
++                Stmt::Let(n, e) => tmp[*n as usize] = eval(s, e, &tmp),
++                Stmt::SetReg(n, e) => s.x[*n as usize] = eval(s, e, &tmp),
++                Stmt::SetSp(e) => s.sp = eval(s, e, &tmp),
++                Stmt::SetV { reg, hi, value } => {
++                    let v = eval(s, value, &tmp) as u128;
++                    let r = &mut s.v[*reg as usize];
++                    *r = if *hi { (*r & u64::MAX as u128) | v << 64 } else { (*r & !(u64::MAX as u128)) | v };
++                }
++                Stmt::Store { size, addr, value } => {
++                    let (a, v) = (eval(s, addr, &tmp), eval(s, value, &tmp));
++                    s.write(a, *size, v);
++                }
++                other => panic!("unexpected {other:?}"),
++            }
++        }
++    }
++
++    struct Rng(u64);
++
++    impl Rng {
++        fn next(&mut self) -> u64 {
++            self.0 ^= self.0 >> 12;
++            self.0 ^= self.0 << 25;
++            self.0 ^= self.0 >> 27;
++            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
++        }
++
++        fn f32(&mut self) -> u64 {
++            let r = self.next();
++            let special = [0, 0x8000_0000, 0x7f80_0000, 0xff80_0000, 0x7fc0_0000, 0x7f80_0001, 0x0000_0001, 0x807f_ffff, 0x3f80_0000, 0x0080_0000, 0x7f7f_ffff];
++            match r % 4 {
++                0 => special[(r >> 8) as usize % special.len()],
++                1 => (r >> 16) & 0xffff_ffff,
++                _ => ((r >> 20) % 0x60 + 0x40) << 23 | (r >> 32) & 0x7f_ffff | (r >> 63) << 31,
++            }
++        }
++
++        fn lane_value(&mut self) -> u64 {
++            match self.next() % 4 {
++                0 => self.f32() | self.f32() << 32,
++                1 => [0, u64::MAX, 0x8000_0000_8000_0000, 0x7fff_ffff_7fff_ffff, 0x8080_8080_8080_8080, 0x0001_0001_0001_0001][(self.next() % 6) as usize],
++                _ => self.next(),
++            }
++        }
++
++        fn state(&mut self) -> State {
++            let mut s = State { x: [0; 32], sp: 0x8000_0000 + (self.next() % 0x1000), v: [0; 32], nzcv: 0, fpcr: 0, fpsr: 0, mem: BTreeMap::new(), seed: self.next() };
++            for i in 0..32 {
++                s.x[i] = match self.next() % 3 {
++                    0 => 0x1000_0000 + (self.next() % 0x10_0000),
++                    1 => self.next() % 256,
++                    _ => self.next(),
++                };
++                s.v[i] = self.lane_value() as u128 | (self.lane_value() as u128) << 64;
++            }
++            s.fpcr = [0, 1 << 24, 1 << 25, 3 << 24, 1 << 22, 3 << 22][(self.next() % 6) as usize];
++            s
++        }
++    }
++
++    const FORMS: &[(u32, u32)] = &[
++        (0x0c00_0000, 0x4040_ffff), // LD/ST multiple
++        (0x0c80_0000, 0x405f_ffff), // ... post-index
++        (0x0d00_0000, 0x4060_ffff), // LD/ST single
++        (0x0d80_0000, 0x407f_ffff), // ... post-index
++        (0x0e20_0800, 0x60c1_f3ff), // two-reg misc
++        (0x0e20_0400, 0x60df_fbff), // three same
++        (0x0f00_0400, 0x607f_fbff), // shift by immediate
++        (0x0f00_f400, 0x4007_03ff), // FMOV vector immediate
++    ];
++
++    #[test]
++    fn lifted_forms_match_simd_exec() {
++        let mut rng = Rng(0x5eed_1234_abcd_0001);
++        for &(base, random) in FORMS {
++            let mut lifted = 0;
++            for _ in 0..20000 {
++                let w = base | (rng.next() as u32 & random);
++                let Some(stmts) = lift(w) else { continue };
++                assert!(crate::simd::supported(w), "{w:08x} lifted but not supported by simd::exec");
++                lifted += 1;
++                for _ in 0..4 {
++                    let start = rng.state();
++                    let mut want = start.clone();
++                    assert!(crate::simd::exec(&mut want, w));
++                    let mut got = start.clone();
++                    run(&mut got, &stmts);
++                    assert_eq!(got, want, "{w:08x}: {stmts:?}");
++                }
++            }
++            assert!(lifted >= 100, "{base:08x}: only {lifted} words lifted");
++        }
++    }
++
++    #[test]
++    fn hot_game_forms_are_lifted() {
++        // The hottest interpreted AdvSIMD words in Good Job!'s busiest level.
++        for w in [
++            0x4d00_8005u32, 0x4eb0_fe31, 0x6ea1_d8c7, 0x4ea7_fe10, 0x4ea4_34c6, 0x6e20_5a51, 0x4e21_d821, 0x0d40_4181, 0x0d40_5981, 0x4cdf_a800, 0x4c9f_a820,
++            0x4c40_a802, 0x4c00_a822, 0x0ea6_acc6, 0x4c9f_0a10, 0x4cdf_0802, 0x4d40_c945, 0x6e21_d884, 0x4f03_f602, 0x0d40_9162, 0x4d40_8161, 0x0e22_fc23,
++            0x4f21_0463, 0x4cdf_7811,
++        ] {
++            assert!(lift(w).is_some(), "{w:08x}");
++        }
++    }
++}
+diff --git a/crates/a64/src/ops.rs b/crates/a64/src/ops.rs
+index 3b096fe..ed17afd 100644
+--- a/crates/a64/src/ops.rs
++++ b/crates/a64/src/ops.rs
+@@ -124,6 +124,35 @@ define_ops! {
+     FSqrt64 => fsqrt64(a, fpcr);
+     FCvtSD => fcvtsd(a, fpcr);
+     FCvtDS => fcvtds(a, fpcr);
++    Slt => slt(a, b);
++    Ult => ult(a, b);
++    FRecpEst32 => frecpest32(a, fpcr);
++    FRsqrtEst32 => frsqrtest32(a, fpcr);
++    FRecpStep32 => frecpstep32(a, b, fpcr);
++    FRsqrtStep32 => frsqrtstep32(a, b, fpcr);
++}
++
++/// 1 when `a < b` as signed 64-bit values.
++#[inline(always)]
++pub fn slt(a: u64, b: u64) -> u64 {
++    ((a as i64) < (b as i64)) as u64
++}
++/// 1 when `a < b` as unsigned 64-bit values.
++#[inline(always)]
++pub fn ult(a: u64, b: u64) -> u64 {
++    (a < b) as u64
++}
++pub fn frecpest32(a: u64, fpcr: u64) -> u64 {
++    f32b::recip_estimate(a as u32, Fpcr::from_bits(fpcr)) as u64
++}
++pub fn frsqrtest32(a: u64, fpcr: u64) -> u64 {
++    f32b::rsqrt_estimate(a as u32, Fpcr::from_bits(fpcr)) as u64
++}
++pub fn frecpstep32(a: u64, b: u64, fpcr: u64) -> u64 {
++    f32b::recip_step(a as u32, b as u32, Fpcr::from_bits(fpcr)) as u64
++}
++pub fn frsqrtstep32(a: u64, b: u64, fpcr: u64) -> u64 {
++    f32b::rsqrt_step(a as u32, b as u32, Fpcr::from_bits(fpcr)) as u64
+ }
+ 
+ #[inline(always)]
+diff --git a/crates/a64/src/simd/fp.rs b/crates/a64/src/simd/fp.rs
+index f1272a5..7da3642 100644
+--- a/crates/a64/src/simd/fp.rs
++++ b/crates/a64/src/simd/fp.rs
+@@ -402,7 +402,7 @@ pub fn recip_estimate_int(a: u32) -> u32 {
+     b.div_ceil(2)
+ }
+ 
+-pub fn rsqrt_estimate_int(a: u32) -> u32 {
++const fn rsqrt_estimate_slow(a: u32) -> u32 {
+     let a = if a < 256 { a * 2 + 1 } else { (((a >> 1) << 1) + 1) * 2 } as u64;
+     let mut b: u64 = 512;
+     while a * (b + 1) * (b + 1) < (1 << 28) {
+@@ -411,6 +411,24 @@ pub fn rsqrt_estimate_int(a: u32) -> u32 {
+     b.div_ceil(2) as u32
+ }
+ 
++/// `rsqrt_estimate_slow` for every 9-bit input; games call FRSQRTE in hot loops.
++static RSQRT_TABLE: [u16; 512] = {
++    let mut t = [0u16; 512];
++    let mut i = 0;
++    while i < 512 {
++        t[i] = rsqrt_estimate_slow(i as u32) as u16;
++        i += 1;
++    }
++    t
++};
++
++pub fn rsqrt_estimate_int(a: u32) -> u32 {
++    match RSQRT_TABLE.get(a as usize) {
++        Some(&v) => v as u32,
++        None => rsqrt_estimate_slow(a),
++    }
++}
++
+ pub fn f16_to_f32(h: u16, c: Fpcr) -> u32 {
+     let sign = ((h as u32) & 0x8000) << 16;
+     let exp = (h >> 10 & 0x1f) as u32;
+diff --git a/crates/a64/tests/hist_coverage.rs b/crates/a64/tests/hist_coverage.rs
+new file mode 100644
+index 0000000..cb83934
+--- /dev/null
++++ b/crates/a64/tests/hist_coverage.rs
+@@ -0,0 +1,22 @@
++//! Dev tool: KIRIKAE_HIST=<simd hist file> cargo test -p kirikae-a64 --test hist_coverage -- --ignored --nocapture
++#[test]
++#[ignore]
++fn hist_coverage() {
++    let Ok(path) = std::env::var("KIRIKAE_HIST") else { return };
++    let text = std::fs::read_to_string(path).unwrap();
++    let (mut total, mut lifted) = (0u64, 0u64);
++    let mut missing = Vec::new();
++    for line in text.lines() {
++        let mut p = line.split_whitespace();
++        let (Some(w), Some(n)) = (p.next(), p.next()) else { continue };
++        let w = u32::from_str_radix(w, 16).unwrap();
++        let n: u64 = n.parse().unwrap();
++        total += n;
++        let simd = kirikae_a64::lift(0x1000, w).stmts.iter().any(|s| matches!(s, kirikae_a64::Stmt::Simd(_)));
++        if simd { missing.push((n, w)) } else { lifted += n }
++    }
++    println!("lifted {:.1}% of {total}", lifted as f64 * 100.0 / total as f64);
++    for (n, w) in missing.iter().take(60) {
++        println!("{w:08x} {n}");
++    }
++}
 diff --git a/crates/maxwell/src/translate.rs b/crates/maxwell/src/translate.rs
 index c014160..c2f7760 100644
 --- a/crates/maxwell/src/translate.rs
@@ -32,10 +739,20 @@ index c014160..c2f7760 100644
          let mut comps = Vec::new();
          for (k, c) in coords.into_iter().enumerate() {
 diff --git a/crates/recomp/src/clif.rs b/crates/recomp/src/clif.rs
-index 75d28d6..f771a00 100644
+index 75d28d6..0a09e4d 100644
 --- a/crates/recomp/src/clif.rs
 +++ b/crates/recomp/src/clif.rs
-@@ -62,6 +62,14 @@ fn guest_flags() -> MemFlagsData {
+@@ -58,14 +58,30 @@ fn cpu_flags() -> MemFlagsData {
+     MemFlagsData::trusted()
+ }
+ 
++/// 128-bit accesses to the CPU state: it is only 8-byte aligned, and an
++/// aligned flag would let x86 fold them into SSE operands that need 16.
++fn vec_flags() -> MemFlagsData {
++    MemFlagsData::new().with_notrap()
++}
++
+ fn guest_flags() -> MemFlagsData {
      MemFlagsData::new()
  }
  
@@ -50,7 +767,479 @@ index 75d28d6..f771a00 100644
  struct HelperIds {
      svc: FuncId,
      undefined: FuncId,
-@@ -793,6 +801,18 @@ impl Lower<'_, '_> {
+     call_indirect: FuncId,
++    call_site: FuncId,
++    tail_site: FuncId,
+     poll_slow: FuncId,
+     sysreg: FuncId,
+     set_sysreg: FuncId,
+@@ -79,6 +95,9 @@ struct HelperRefs {
+     svc: ir::FuncRef,
+     undefined: ir::FuncRef,
+     call_indirect: ir::FuncRef,
++    call_site: ir::FuncRef,
++    tail_site: ir::FuncRef,
++    guest_sig: ir::SigRef,
+     poll_slow: ir::FuncRef,
+     sysreg: ir::FuncRef,
+     set_sysreg: ir::FuncRef,
+@@ -115,6 +134,8 @@ impl<M: Module> Compiler<M> {
+             svc: declare(m, "kirikae_svc", &[ptr, I32], None)?,
+             undefined: declare(m, "kirikae_undefined", &[ptr, I64, I32], None)?,
+             call_indirect: declare(m, "kirikae_call_indirect", &[ptr, I64], None)?,
++            call_site: declare(m, "kirikae_call_site", &[ptr, I64, I64], None)?,
++            tail_site: declare(m, "kirikae_tail_site", &[ptr, I64], None)?,
+             poll_slow: declare(m, "kirikae_poll_slow", &[ptr], Some(I32))?,
+             sysreg: declare(m, "kirikae_sysreg", &[ptr, I32], Some(I64))?,
+             set_sysreg: declare(m, "kirikae_set_sysreg", &[ptr, I32, I64], None)?,
+@@ -148,7 +169,7 @@ impl<M: Module> Compiler<M> {
+         for b in &f.blocks {
+             for insn in &b.insns {
+                 for s in &insn.stmts {
+-                    if let Stmt::Call(t) = s {
++                    if let Stmt::Call(t) | Stmt::Jump(t) | Stmt::JumpIf(_, t) = s {
+                         callees.insert(*t);
+                     }
+                 }
+@@ -169,6 +190,12 @@ impl<M: Module> Compiler<M> {
+                 svc: m.declare_func_in_func(h.svc, b.func),
+                 undefined: m.declare_func_in_func(h.undefined, b.func),
+                 call_indirect: m.declare_func_in_func(h.call_indirect, b.func),
++                call_site: m.declare_func_in_func(h.call_site, b.func),
++                tail_site: m.declare_func_in_func(h.tail_site, b.func),
++                guest_sig: {
++                    let sig = b.func.signature.clone();
++                    b.import_signature(sig)
++                },
+                 poll_slow: m.declare_func_in_func(h.poll_slow, b.func),
+                 sysreg: m.declare_func_in_func(h.sysreg, b.func),
+                 set_sysreg: m.declare_func_in_func(h.set_sysreg, b.func),
+@@ -198,9 +225,96 @@ struct Lower<'a, 'b> {
+     dispatch: Option<ir::Block>,
+     block_start: u64,
+     cache: Option<Cache>,
++    /// Operands of the instruction that last set NZCV in this block, so a
++    /// condition can be computed from them directly (see `cond_direct`).
++    flags: Option<Flags>,
++    /// Whether NZCV can still be read (`plan_flags`): before block entry, and
++    /// after each instruction of the current block.
++    nz_live_in: HashMap<u64, bool>,
++    nz_after: Vec<bool>,
++    insn_index: usize,
++}
++
++#[derive(Clone, Copy)]
++enum Flags {
++    /// `a + b + carry`, with `carry` 0 or 1 when known.
++    Add { a: Value, b: Value, carry: Option<u64>, narrow: bool },
++    /// N and Z from `r`, C = V = 0.
++    Logic { r: Value, narrow: bool },
+ }
+ 
+ type Temps = [Option<Value>; 8];
++type Lets<'e> = [Option<&'e Expr>; 8];
++
++/// Follows temporaries to the expression that defines them.
++fn resolve<'e>(mut e: &'e Expr, lets: &Lets<'e>) -> &'e Expr {
++    while let Expr::Tmp(k) = e {
++        match lets[*k as usize] {
++            Some(d) => e = d,
++            None => break,
++        }
++    }
++    e
++}
++
++fn tmps(e: &Expr, out: &mut Vec<u8>) {
++    match e {
++        Expr::Tmp(k) => out.push(*k),
++        Expr::Op(_, args) => args.iter().for_each(|a| tmps(a, out)),
++        Expr::Load { addr, .. } => tmps(addr, out),
++        _ => {}
++    }
++}
++
++fn has_tmp(e: &Expr) -> bool {
++    let mut v = Vec::new();
++    tmps(e, &mut v);
++    !v.is_empty()
++}
++
++/// Whether `e` reads the low half of V register `d` itself (not through a
++/// temporary, which was computed earlier).
++fn reads_v(e: &Expr, d: u8) -> bool {
++    match e {
++        Expr::V { reg, hi: false } => *reg == d,
++        Expr::Op(_, args) => args.iter().any(|a| reads_v(a, d)),
++        Expr::Load { addr, .. } => reads_v(addr, d),
++        _ => false,
++    }
++}
++
++/// `x | x << 32` where `x` is one 32-bit lane of a V register: that lane
++/// copied to both halves of a 64-bit value (the lifter's `dup` of an element).
++fn dup32(e: &Expr, lets: &Lets) -> Option<(u8, u8)> {
++    let Expr::Op(Op::Or, a) = e else { return None };
++    let Expr::Op(Op::Lsl64, b) = resolve(&a[1], lets) else { return None };
++    if !matches!(b[1], Expr::Const(32)) || b[0] != a[0] {
++        return None;
++    }
++    match resolve(&a[0], lets) {
++        Expr::Op(Op::Lsr64, x) if matches!(x[1], Expr::Const(32)) => match resolve(&x[0], lets) {
++            Expr::V { reg, hi } => Some((*reg, 2 * *hi as u8 + 1)),
++            _ => None,
++        },
++        Expr::Op(Op::Zext32, x) => match resolve(&x[0], lets) {
++            Expr::V { reg, hi } => Some((*reg, 2 * *hi as u8)),
++            _ => None,
++        },
++        Expr::Op(Op::And, x) if matches!(x[1], Expr::Const(0xffff_ffff)) => match resolve(&x[0], lets) {
++            Expr::V { reg, hi } => Some((*reg, 2 * *hi as u8)),
++            _ => None,
++        },
++        _ => None,
++    }
++}
++
++/// `b` is `a + 8`.
++fn plus8(a: &Expr, b: &Expr, lets: &Lets) -> bool {
++    match resolve(b, lets) {
++        Expr::Op(Op::Add, args) => matches!(args[1], Expr::Const(8)) && (args[0] == *a || resolve(&args[0], lets) == resolve(a, lets)),
++        _ => false,
++    }
++}
+ 
+ type Regs = u128;
+ const SLOTS: u32 = 97;
+@@ -216,6 +330,11 @@ fn v_slot(reg: u8, hi: bool) -> u32 {
+     32 + 2 * reg as u32 + hi as u32
+ }
+ 
++/// The V register and half of a slot, if it is one.
++fn v_of_slot(s: u32) -> Option<(usize, bool)> {
++    (32..96).contains(&s).then(|| (((s - 32) / 2) as usize, s & 1 == 1))
++}
++
+ fn slot_offset(s: u32) -> usize {
+     if s == NZCV_SLOT { abi::OFF_NZCV } else { abi::OFF_X + 8 * s as usize }
+ }
+@@ -468,8 +587,103 @@ fn plan_registers(f: &Function) -> HashMap<u64, RegState> {
+     f.blocks.iter().zip(entry).map(|(g, st)| (g.start, st)).collect()
+ }
+ 
++/// Liveness of NZCV for deciding where its value must reach memory. Unlike
++/// the register cache plan, calls are transparent (a read after a call needs
++/// the value from before it), a return ends it (AAPCS64 does not preserve the
++/// flags) and leaving the function any other way keeps it live.
++fn plan_flags(f: &Function) -> (HashMap<u64, bool>, HashMap<u64, Vec<bool>>) {
++    let n = f.blocks.len();
++    let index: HashMap<u64, usize> = f.blocks.iter().enumerate().map(|(i, g)| (g.start, i)).collect();
++    // Per instruction: (reads, writes) of NZCV, reads first.
++    let effects: Vec<Vec<(bool, bool)>> = f
++        .blocks
++        .iter()
++        .map(|g| {
++            g.insns
++                .iter()
++                .map(|insn| {
++                    let mut ev = Vec::new();
++                    insn_events(insn, &mut ev);
++                    let mut read = false;
++                    let mut write = false;
++                    for e in ev {
++                        match e {
++                            Event::Read(s) if s == NZCV_SLOT && !write => read = true,
++                            Event::Write(s) if s == NZCV_SLOT => write = true,
++                            Event::Simd(_) if !write => read = true,
++                            _ => {}
++                        }
++                    }
++                    (read, write)
++                })
++                .collect()
++        })
++        .collect();
++    let exits_live: Vec<bool> = f
++        .blocks
++        .iter()
++        .map(|g| {
++            let last = g.last();
++            let outside = |t: u64| !f.has_block(t);
++            match last.stmts.last() {
++                Some(Stmt::Return(_)) => false,
++                Some(Stmt::JumpIndirect(_) | Stmt::Undefined(_)) => true,
++                Some(Stmt::Jump(t)) => outside(*t),
++                Some(Stmt::JumpIf(_, t)) => outside(*t) || outside(last.next()),
++                Some(Stmt::Call(_) | Stmt::CallIndirect(_)) => outside(last.next()),
++                _ => outside(g.next),
++            }
++        })
++        .collect();
++    let succ: Vec<Vec<usize>> = f.blocks.iter().map(|g| successors(f, g).iter().map(|t| index[t]).collect()).collect();
++    let back = |effects: &[(bool, bool)], mut live: bool| {
++        for &(r, w) in effects.iter().rev() {
++            if w {
++                live = false;
++            }
++            if r {
++                live = true;
++            }
++        }
++        live
++    };
++    let mut live_in = vec![false; n];
++    loop {
++        let mut changed = false;
++        for i in (0..n).rev() {
++            let out = exits_live[i] || succ[i].iter().any(|&t| live_in[t]);
++            let l = back(&effects[i], out);
++            if l != live_in[i] {
++                live_in[i] = l;
++                changed = true;
++            }
++        }
++        if !changed {
++            break;
++        }
++    }
++    let mut after = HashMap::new();
++    for (i, g) in f.blocks.iter().enumerate() {
++        let mut live = exits_live[i] || succ[i].iter().any(|&t| live_in[t]);
++        let mut v = vec![false; effects[i].len()];
++        for (k, &(r, w)) in effects[i].iter().enumerate().rev() {
++            v[k] = live;
++            if w {
++                live = false;
++            }
++            if r {
++                live = true;
++            }
++        }
++        after.insert(g.start, v);
++    }
++    (f.blocks.iter().zip(live_in).map(|(g, l)| (g.start, l)).collect(), after)
++}
++
+ struct Cache {
+     vars: Vec<Variable>,
++    /// V registers, one 128-bit value each; `vars` holds no V slot.
++    vvars: Vec<Variable>,
+     state: RegState,
+     entry: HashMap<u64, RegState>,
+ }
+@@ -491,10 +705,12 @@ impl Lower<'_, '_> {
+         });
+         let cache = fast_regs.then(|| Cache {
+             vars: (0..SLOTS).map(|_| b.declare_var(I64)).collect(),
++            vvars: (0..32).map(|_| b.declare_var(types::I64X2)).collect(),
+             state: RegState::default(),
+             entry: plan_registers(f),
+         });
+-        let mut l = Lower { b, cpu, mem, h, blocks, callees, ret, dispatch, block_start: f.entry, cache };
++        let (nz_live_in, nz_after_all) = plan_flags(f);
++        let mut l = Lower { b, cpu, mem, h, blocks, callees, ret, dispatch, block_start: f.entry, cache, flags: None, nz_live_in, nz_after: Vec::new(), insn_index: 0 };
+         l.edge(f.entry);
+         l.b.ins().jump(l.blocks[&f.entry], &[]);
+         let _ = entries;
+@@ -505,8 +721,11 @@ impl Lower<'_, '_> {
+             if let Some(c) = &mut l.cache {
+                 c.state = c.entry[&g.start];
+             }
++            l.flags = None;
++            l.nz_after = nz_after_all[&g.start].clone();
+             let mut ended = false;
+-            for insn in &g.insns {
++            for (k, insn) in g.insns.iter().enumerate() {
++                l.insn_index = k;
+                 ended = l.insn(insn);
+             }
+             if !ended {
+@@ -539,7 +758,8 @@ impl Lower<'_, '_> {
+             }
+             sw.emit(l.b, target, fallback);
+             l.b.switch_to_block(fallback);
+-            l.b.ins().jump(ret, &[]);
++            let site = abi::call_site(f.entry);
++            l.tail_call(|l| l.cached_tail(target, site));
+         }
+     }
+ 
+@@ -557,6 +777,20 @@ impl Lower<'_, '_> {
+ 
+     fn read(&mut self, s: u32) -> Value {
+         let Some(c) = &mut self.cache else { return self.load_cpu(slot_offset(s)) };
++        if let Some((reg, hi)) = v_of_slot(s) {
++            let var = c.vvars[reg];
++            let valid = c.state.valid & (1 << s) != 0;
++            c.state.valid |= 1 << s;
++            if valid {
++                let v = self.b.use_var(var);
++                return self.b.ins().extractlane(v, hi as u8);
++            }
++            let x = self.load_cpu(slot_offset(s));
++            let v = self.b.use_var(var);
++            let v = self.b.ins().insertlane(v, x, hi as u8);
++            self.b.def_var(var, v);
++            return x;
++        }
+         let var = c.vars[s as usize];
+         if c.state.valid & (1 << s) != 0 {
+             return self.b.use_var(var);
+@@ -568,19 +802,80 @@ impl Lower<'_, '_> {
+     }
+ 
+     fn write(&mut self, s: u32, v: Value) {
++        if s == NZCV_SLOT {
++            self.flags = None;
++        }
+         let Some(c) = &mut self.cache else { return self.store_cpu(slot_offset(s), v) };
+         c.state.valid |= 1 << s;
+         c.state.dirty |= 1 << s;
++        if let Some((reg, hi)) = v_of_slot(s) {
++            let var = c.vvars[reg];
++            let cur = self.b.use_var(var);
++            let n = self.b.ins().insertlane(cur, v, hi as u8);
++            self.b.def_var(var, n);
++            return;
++        }
+         let var = c.vars[s as usize];
+         self.b.def_var(var, v);
+     }
+ 
++    /// A whole V register as one I64X2.
++    fn vread(&mut self, reg: u8) -> Value {
++        let off = abi::OFF_V + 16 * reg as usize;
++        let Some(c) = &mut self.cache else {
++            return self.b.ins().load(types::I64X2, vec_flags(), self.cpu, off as i32);
++        };
++        let (lo, hi) = (v_slot(reg, false), v_slot(reg, true));
++        let var = c.vvars[reg as usize];
++        match (c.state.valid >> lo & 1 != 0, c.state.valid >> hi & 1 != 0) {
++            (true, true) => self.b.use_var(var),
++            (false, false) => {
++                c.state.valid |= (1 << lo) | (1 << hi);
++                let v = self.b.ins().load(types::I64X2, vec_flags(), self.cpu, off as i32);
++                self.b.def_var(var, v);
++                v
++            }
++            (l, _) => {
++                self.read(if l { hi } else { lo });
++                self.b.use_var(var)
++            }
++        }
++    }
++
++    fn vwrite(&mut self, reg: u8, v: Value) {
++        let off = abi::OFF_V + 16 * reg as usize;
++        let Some(c) = &mut self.cache else {
++            self.b.ins().store(vec_flags(), v, self.cpu, off as i32);
++            return;
++        };
++        let both = (1 << v_slot(reg, false)) | (1 << v_slot(reg, true));
++        c.state.valid |= both;
++        c.state.dirty |= both;
++        let var = c.vvars[reg as usize];
++        self.b.def_var(var, v);
++    }
++
+     fn var(&self, s: u32) -> Variable {
+         self.cache.as_ref().expect("fast registers").vars[s as usize]
+     }
+ 
+     fn store_vars(&mut self, set: Regs) {
+         for s in slots(set) {
++            if let Some((reg, hi)) = v_of_slot(s) {
++                let var = self.cache.as_ref().expect("fast registers").vvars[reg];
++                let pair = set >> (s ^ 1) & 1 != 0;
++                if pair && hi {
++                    continue;
++                }
++                let v = self.b.use_var(var);
++                if pair {
++                    self.b.ins().store(vec_flags(), v, self.cpu, (abi::OFF_V + 16 * reg) as i32);
++                } else {
++                    let x = self.b.ins().extractlane(v, hi as u8);
++                    self.store_cpu(slot_offset(s), x);
++                }
++                continue;
++            }
+             let v = self.b.use_var(self.var(s));
+             self.store_cpu(slot_offset(s), v);
+         }
+@@ -588,6 +883,22 @@ impl Lower<'_, '_> {
+ 
+     fn load_vars(&mut self, set: Regs) {
+         for s in slots(set) {
++            if let Some((reg, hi)) = v_of_slot(s) {
++                let var = self.cache.as_ref().expect("fast registers").vvars[reg];
++                let pair = set >> (s ^ 1) & 1 != 0;
++                if pair && hi {
++                    continue;
++                }
++                let v = if pair {
++                    self.b.ins().load(types::I64X2, vec_flags(), self.cpu, (abi::OFF_V + 16 * reg) as i32)
++                } else {
++                    let x = self.load_cpu(slot_offset(s));
++                    let cur = self.b.use_var(var);
++                    self.b.ins().insertlane(cur, x, hi as u8)
++                };
++                self.b.def_var(var, v);
++                continue;
++            }
+             let v = self.load_cpu(slot_offset(s));
+             self.b.def_var(self.var(s), v);
+         }
+@@ -600,6 +911,7 @@ impl Lower<'_, '_> {
+     }
+ 
+     fn sync(&mut self) {
++        self.flags = None;
+         self.flush();
+         if let Some(c) = &mut self.cache {
+             c.state = RegState::default();
+@@ -610,10 +922,26 @@ impl Lower<'_, '_> {
+         let Some(c) = &mut self.cache else { return };
+         let (cur, to) = (c.state, c.entry[&target]);
+         c.state = RegState { valid: cur.valid | to.valid, dirty: cur.dirty & to.dirty };
+-        self.store_vars(cur.dirty & !to.dirty);
++        let dead = if self.nz_live_in.get(&target).copied().unwrap_or(true) { 0 } else { 1 << NZCV_SLOT };
++        self.store_vars(cur.dirty & !to.dirty & !dead);
+         self.load_vars(to.valid & !cur.valid);
+     }
+ 
++    /// Forget a dirty NZCV nobody can read any more, so it is never stored
++    /// (and its computation is dead code).
++    fn drop_dead_flags(&mut self, live: bool) {
++        if live {
++            return;
++        }
++        if let Some(c) = &mut self.cache {
++            c.state.dirty &= !(1 << NZCV_SLOT);
++        }
++    }
++
++    fn nz_live_after(&self) -> bool {
++        self.nz_after.get(self.insn_index).copied().unwrap_or(true)
++    }
++
+     fn leave(&mut self) {
+         self.flush();
+         self.b.ins().jump(self.ret, &[]);
+@@ -688,6 +1016,13 @@ impl Lower<'_, '_> {
+             Some(Expr::Const(v)) => Some(*v),
+             _ => None,
+         };
++        if op == Op::Cond
++            && matches!(args[0], Expr::Nzcv)
++            && let (Some(cc), Some(f)) = (k(1), self.flags)
++            && let Some(v) = self.cond_direct(f, cc)
++        {
++            return v;
++        }
+         match op {
+             Op::Ubfm64 | Op::Ubfm32 | Op::Sbfm64 | Op::Sbfm32 | Op::Bfm64 | Op::Bfm32 | Op::Extr64 | Op::Extr32 | Op::Cond => {
+                 if let Some(v) = self.op_with_immediates(op, args, t, &k) {
+@@ -793,6 +1128,18 @@ impl Lower<'_, '_> {
              | Op::FCmp64 => {
                  let fpcr = *v.last().unwrap();
                  let (r, ok) = self.fp_scalar(op, &v);
@@ -69,7 +1258,28 @@ index 75d28d6..f771a00 100644
                  let double = fp_double(op);
                  let n = fp_inputs(op);
                  let no_fz = self.no_flush(fpcr);
-@@ -818,6 +838,16 @@ impl Lower<'_, '_> {
+@@ -805,6 +1152,20 @@ impl Lower<'_, '_> {
+                 };
+                 self.fp_or_call(op, &v, r, ok)
+             }
++            Op::FAdd32x2 | Op::FSub32x2 | Op::FMul32x2 | Op::FMulAdd32x2 if HOST_FLUSHES => {
++                // Both lanes in one SSE/NEON instruction; NaN results and the
++                // tininess edge take the exact path.
++                let x: Vec<Value> = v[..v.len() - 1].iter().map(|&a| self.f32x2(a)).collect();
++                let r = match op {
++                    Op::FAdd32x2 => self.b.ins().fadd(x[0], x[1]),
++                    Op::FSub32x2 => self.b.ins().fsub(x[0], x[1]),
++                    Op::FMul32x2 => self.b.ins().fmul(x[0], x[1]),
++                    _ => self.b.ins().fma(x[1], x[2], x[0]),
++                };
++                let r = self.f32x2_bits(r);
++                let ok = self.lanes_fast_ok(r);
++                self.fp_or_call(op, &v, r, ok)
++            }
+             Op::FAdd32x2 | Op::FSub32x2 | Op::FMul32x2 | Op::FMulAdd32x2 => {
+                 let fpcr = *v.last().unwrap();
+                 let lanes: Vec<(Value, Value)> = v[..v.len() - 1].iter().map(|&x| self.lanes32(x)).collect();
+@@ -818,6 +1179,16 @@ impl Lower<'_, '_> {
                  let hi: Vec<Value> = lanes.iter().map(|l| l.1).collect();
                  let (r_lo, ok_lo) = self.fp_scalar(one, &lo);
                  let (r_hi, ok_hi) = self.fp_scalar(one, &hi);
@@ -86,7 +1296,7 @@ index 75d28d6..f771a00 100644
                  let fz_lo = self.flush_free(&lo, Some(r_lo), false);
                  let fz_hi = self.flush_free(&hi, Some(r_hi), false);
                  let r_hi = self.b.ins().ishl_imm_u(r_hi, 32);
-@@ -835,6 +865,15 @@ impl Lower<'_, '_> {
+@@ -835,6 +1206,15 @@ impl Lower<'_, '_> {
                  let r = if widen { self.b.ins().fpromote(types::F64, f) } else { self.b.ins().fdemote(types::F32, f) };
                  let ordered = self.b.ins().fcmp(FloatCC::Ordered, r, r);
                  let bits = self.float_as_bits(r, widen);
@@ -102,7 +1312,449 @@ index 75d28d6..f771a00 100644
                  let input_ok = self.flush_free(&[v[0]], None, !widen);
                  let fz_ok = if widen {
                      input_ok
-@@ -882,6 +921,19 @@ impl Lower<'_, '_> {
+@@ -847,6 +1227,41 @@ impl Lower<'_, '_> {
+                 let ok = self.b.ins().band(ordered, fz_ok);
+                 self.fp_or_call(op, &v, bits, ok)
+             }
++            Op::Slt | Op::Ult => {
++                let cc = if op == Op::Slt { IntCC::SignedLessThan } else { IntCC::UnsignedLessThan };
++                let c = self.b.ins().icmp(cc, v[0], v[1]);
++                self.bool64(c)
++            }
++            Op::Udiv64 | Op::Sdiv64 | Op::Udiv32 | Op::Sdiv32 => self.divide(op, v[0], v[1]),
++            Op::FMinNm32 | Op::FMaxNm32 | Op::FMinNm64 | Op::FMaxNm64 => {
++                let double = matches!(op, Op::FMinNm64 | Op::FMaxNm64);
++                let min = matches!(op, Op::FMinNm32 | Op::FMinNm64);
++                let (r, ok) = self.min_max_number(v[0], v[1], double, min);
++                self.fp_or_call(op, &v, r, ok)
++            }
++            Op::FRecpStep32 | Op::FRsqrtStep32 if HOST_FLUSHES => {
++                let rsqrt = op == Op::FRsqrtStep32;
++                let a = self.bits_as_float(v[0], false);
++                let b = self.bits_as_float(v[1], false);
++                let na = self.b.ins().fneg(a);
++                let k = self.b.ins().f32const(if rsqrt { 3.0 } else { 2.0 });
++                let f = self.b.ins().fma(na, b, k);
++                // Infinity times zero gives NaN here; the exact path handles it.
++                let ordered = self.b.ins().fcmp(FloatCC::Ordered, f, f);
++                let bits = self.float_as_bits(f, false);
++                // Halving is exact while the fused result has an exponent of at least 2.
++                let abs = self.b.ins().band_imm_u(bits, 0x7fff_ffff);
++                let big = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, abs, 0x0100_0000);
++                let ok = self.b.ins().band(ordered, big);
++                let r = if rsqrt {
++                    let half = self.b.ins().f32const(0.5);
++                    let h = self.b.ins().fmul(f, half);
++                    self.float_as_bits(h, false)
++                } else {
++                    bits
++                };
++                self.fp_or_call(op, &v, r, ok)
++            }
+             Op::FToInt32 | Op::FToInt64 | Op::FFromInt32 | Op::FFromInt64 => match k(1) {
+                 Some(mode) => match self.fp_convert(op, v[0], mode) {
+                     Some(r) => r,
+@@ -858,6 +1273,364 @@ impl Lower<'_, '_> {
+         }
+     }
+ 
++    /// AArch64 division: dividing by zero gives 0 and `MIN / -1` wraps.
++    fn divide(&mut self, op: Op, a: Value, b: Value) -> Value {
++        let narrow = matches!(op, Op::Udiv32 | Op::Sdiv32);
++        let signed = matches!(op, Op::Sdiv64 | Op::Sdiv32);
++        let (a, b) = if narrow { (self.r32(a), self.r32(b)) } else { (a, b) };
++        let ty = if narrow { I32 } else { I64 };
++        let one = self.b.ins().iconst(ty, 1);
++        let zero = self.b.ins().iconst(ty, 0);
++        let is_zero = self.b.ins().icmp_imm_u(IntCC::Equal, b, 0);
++        let d = self.b.ins().select(is_zero, one, b);
++        let r = if signed {
++            let minus_one = self.b.ins().icmp_imm_s(IntCC::Equal, b, -1);
++            let d = self.b.ins().select(minus_one, one, d);
++            let q = self.b.ins().sdiv(a, d);
++            let n = self.b.ins().ineg(a);
++            self.b.ins().select(minus_one, n, q)
++        } else {
++            self.b.ins().udiv(a, d)
++        };
++        let r = self.b.ins().select(is_zero, zero, r);
++        if narrow { self.z64(r) } else { r }
++    }
++
++    /// FMINNM/FMAXNM for two numbers that are neither NaN nor subnormal
++    /// (`ok` is false otherwise): equal values merge their sign bits so that
++    /// -0 is below +0.
++    fn min_max_number(&mut self, a: Value, b: Value, double: bool, min: bool) -> (Value, Value) {
++        let (a, b) = if double { (a, b) } else { (self.b.ins().band_imm_u(a, 0xffff_ffff), self.b.ins().band_imm_u(b, 0xffff_ffff)) };
++        let fa = self.bits_as_float(a, double);
++        let fb = self.bits_as_float(b, double);
++        let less = self.b.ins().fcmp(if min { FloatCC::LessThan } else { FloatCC::GreaterThan }, fa, fb);
++        let equal = self.b.ins().fcmp(FloatCC::Equal, fa, fb);
++        let merged = if min { self.b.ins().bor(a, b) } else { self.b.ins().band(a, b) };
++        let r = self.b.ins().select(equal, merged, b);
++        let r = self.b.ins().select(less, a, r);
++        let ok_a = self.normal_or_zero(a, double);
++        let ok_b = self.normal_or_zero(b, double);
++        (r, self.b.ins().band(ok_a, ok_b))
++    }
++
++    /// True for zeros, normal numbers and infinities (not NaN or subnormal).
++    fn normal_or_zero(&mut self, bits: Value, double: bool) -> Value {
++        let (abs, exp) = if double { (u64::MAX >> 1, 0x7ffu64 << 52) } else { (0x7fff_ffff, 0x7f80_0000) };
++        let a = self.b.ins().band_imm_u(bits, abs as i64);
++        let e = self.b.ins().band_imm_u(a, exp as i64);
++        let is_zero = self.b.ins().icmp_imm_u(IntCC::Equal, a, 0);
++        let not_sub = self.b.ins().icmp_imm_u(IntCC::NotEqual, e, 0);
++        let not_nan = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, a, exp as i64);
++        let normal = self.b.ins().band(not_sub, not_nan);
++        self.b.ins().bor(is_zero, normal)
++    }
++
++    /// Lowers an already evaluated op (used for flags whose operands are
++    /// also kept for `cond_direct`).
++    fn op_values(&mut self, op: Op, v: &[Value]) -> Value {
++        match op {
++            Op::FlagsLogic64 | Op::FlagsLogic32 => {
++                let narrow = op == Op::FlagsLogic32;
++                let r = if narrow { self.r32(v[0]) } else { v[0] };
++                let sign = self.b.ins().ushr_imm_u(r, if narrow { 31 } else { 63 });
++                let n = if narrow { self.z64(sign) } else { sign };
++                let z = self.b.ins().icmp_imm_u(IntCC::Equal, r, 0);
++                let z = self.bool64(z);
++                let n = self.b.ins().ishl_imm_u(n, 31);
++                let z = self.b.ins().ishl_imm_u(z, 30);
++                self.b.ins().bor(n, z)
++            }
++            _ => unreachable!("op_values: {op:?}"),
++        }
++    }
++
++    /// Condition `cc` straight from the operands of the instruction that set
++    /// NZCV, without unpacking the flags word. `None` falls back to it.
++    fn cond_direct(&mut self, f: Flags, cc: u64) -> Option<Value> {
++        let narrow_of = |f: &Flags| match f {
++            Flags::Add { narrow, .. } | Flags::Logic { narrow, .. } => *narrow,
++        };
++        let narrow = narrow_of(&f);
++        let fit = |l: &mut Self, v: Value| if narrow { l.r32(v) } else { v };
++        let icmp = |l: &mut Self, cc: IntCC, a: Value, b: Value| {
++            let c = l.b.ins().icmp(cc, a, b);
++            l.bool64(c)
++        };
++        let base = cc >> 1;
++        let invert = cc & 1 == 1 && cc != 15;
++        if base == 7 {
++            return Some(self.iconst(1));
++        }
++        let (test, a, b) = match f {
++            // SUBS/CMP: a + !b + 1 = a - b.
++            Flags::Add { a, b, carry: Some(1), .. } => {
++                let a = fit(self, a);
++                let nb = self.b.ins().bnot(b);
++                let nb = fit(self, nb);
++                let test = match base {
++                    0 => IntCC::Equal,
++                    1 => IntCC::UnsignedGreaterThanOrEqual,
++                    2 => {
++                        let r = self.b.ins().isub(a, nb);
++                        let zero = self.b.ins().iconst(if narrow { I32 } else { I64 }, 0);
++                        let v = icmp(self, IntCC::SignedLessThan, r, zero);
++                        return Some(self.flip(v, invert));
++                    }
++                    4 => IntCC::UnsignedGreaterThan,
++                    5 => IntCC::SignedGreaterThanOrEqual,
++                    6 => IntCC::SignedGreaterThan,
++                    _ => return None,
++                };
++                (test, a, nb)
++            }
++            // ADDS/CMN: a + b.
++            Flags::Add { a, b, carry: Some(0), .. } => {
++                let a = fit(self, a);
++                let b = fit(self, b);
++                let r = self.b.ins().iadd(a, b);
++                let zero = self.b.ins().iconst(if narrow { I32 } else { I64 }, 0);
++                match base {
++                    0 => (IntCC::Equal, r, zero),
++                    1 => (IntCC::UnsignedLessThan, r, a),
++                    2 => (IntCC::SignedLessThan, r, zero),
++                    _ => return None,
++                }
++            }
++            Flags::Logic { r, .. } => {
++                let r = fit(self, r);
++                let zero = self.b.ins().iconst(if narrow { I32 } else { I64 }, 0);
++                match base {
++                    0 => (IntCC::Equal, r, zero),
++                    // C is clear: HS and HI never hold.
++                    1 | 4 => return Some(self.iconst(invert as u64)),
++                    2 => (IntCC::SignedLessThan, r, zero),
++                    // V is clear.
++                    3 => return Some(self.iconst(invert as u64)),
++                    5 => (IntCC::SignedGreaterThanOrEqual, r, zero),
++                    _ => (IntCC::SignedGreaterThan, r, zero),
++                }
++            }
++            _ => return None,
++        };
++        let v = icmp(self, test, a, b);
++        Some(self.flip(v, invert))
++    }
++
++    /// An instruction that only defines temporaries and then writes both
++    /// halves of one V register: where the halves are computed the same way,
++    /// it is lowered as 128-bit vector operations (`vpair`), keeping the
++    /// register in one SSE/NEON value.
++    fn vector_insn(&mut self, insn: &Insn) -> bool {
++        let n = insn.stmts.len();
++        if n < 2 {
++            return false;
++        }
++        let (Stmt::SetV { reg: d, hi: false, value: lo }, Stmt::SetV { reg: d2, hi: true, value: hi }) =
++            (&insn.stmts[n - 2], &insn.stmts[n - 1])
++        else {
++            return false;
++        };
++        // The high half is evaluated after the low half is written.
++        if d != d2 || reads_v(hi, *d) {
++            return false;
++        }
++        let mut lets: Lets = [None; 8];
++        for st in &insn.stmts[..n - 2] {
++            match st {
++                Stmt::Let(k, e) if lets[*k as usize].is_none() => lets[*k as usize] = Some(e),
++                _ => return false,
++            }
++        }
++        let mut tv: Temps = [None; 8];
++        let v = self.vpair(lo, hi, &lets, &mut tv);
++        self.vwrite(*d, v);
++        true
++    }
++
++    /// A scalar expression of a vector instruction, its temporaries computed
++    /// once.
++    fn vscalar(&mut self, e: &Expr, lets: &Lets, tv: &mut Temps) -> Value {
++        let mut need = Vec::new();
++        tmps(e, &mut need);
++        for k in need {
++            if tv[k as usize].is_none() {
++                let def = lets[k as usize].expect("temporary defined before use");
++                let v = self.vscalar(def, lets, tv);
++                tv[k as usize] = Some(v);
++            }
++        }
++        self.expr(e, tv)
++    }
++
++    fn vcast(&mut self, ty: ir::Type, v: Value) -> Value {
++        self.b.ins().bitcast(ty, MemFlagsData::new().with_endianness(ir::Endianness::Little), v)
++    }
++
++    fn vshuffle(&mut self, a: Value, b: Value, mask: [u8; 16]) -> Value {
++        let a = self.vcast(types::I8X16, a);
++        let b = self.vcast(types::I8X16, b);
++        let imm = self.b.func.dfg.immediates.push(ir::ConstantData::from(mask.to_vec()));
++        let r = self.b.ins().shuffle(a, b, imm);
++        self.vcast(types::I64X2, r)
++    }
++
++    fn vsplat32(&mut self, x: u32) -> Value {
++        let c = self.b.ins().iconst(I32, x as i64);
++        self.b.ins().splat(types::I32X4, c)
++    }
++
++    /// The I64X2 whose low half is `lo` and high half `hi`.
++    fn vpair(&mut self, lo: &Expr, hi: &Expr, lets: &Lets, tv: &mut Temps) -> Value {
++        let (rlo, rhi) = (resolve(lo, lets), resolve(hi, lets));
++        if lo == hi || (rlo == rhi && !has_tmp(rlo)) {
++            if let Some((reg, lane)) = dup32(rlo, lets) {
++                let v = self.vread(reg);
++                let l = 4 * lane;
++                let mut mask = [0u8; 16];
++                for (i, m) in mask.iter_mut().enumerate() {
++                    *m = l + (i as u8 & 3);
++                }
++                return self.vshuffle(v, v, mask);
++            }
++            let x = self.vscalar(lo, lets, tv);
++            return self.b.ins().splat(types::I64X2, x);
++        }
++        match (rlo, rhi) {
++            (Expr::V { reg: a, hi: x }, Expr::V { reg: b, hi: y }) => {
++                if a == b && !*x && *y {
++                    return self.vread(*a);
++                }
++                let va = self.vread(*a);
++                let vb = self.vread(*b);
++                let mut mask = [0u8; 16];
++                for i in 0..8 {
++                    mask[i] = 8 * *x as u8 + i as u8;
++                    mask[8 + i] = 16 + 8 * *y as u8 + i as u8;
++                }
++                return self.vshuffle(va, vb, mask);
++            }
++            (Expr::Const(a), Expr::Const(b)) => {
++                let bytes: Vec<u8> = a.to_le_bytes().iter().chain(b.to_le_bytes().iter()).copied().collect();
++                let k = self.b.func.dfg.constants.insert(ir::ConstantData::from(bytes));
++                return self.b.ins().vconst(types::I64X2, k);
++            }
++            (Expr::Load { size: 8, addr: a }, Expr::Load { size: 8, addr: b }) if plus8(a, b, lets) => {
++                let x = self.vscalar(a, lets, tv);
++                let p = self.host(x);
++                return self.b.ins().load(types::I64X2, guest_flags(), p, 0);
++            }
++            (_, Expr::Const(0)) => {
++                let x = self.vscalar(lo, lets, tv);
++                return self.b.ins().scalar_to_vector(types::I64X2, x);
++            }
++            (Expr::Op(o, la), Expr::Op(o2, lb)) if o == o2 => {
++                if let Some(v) = self.vop(*o, la, lb, lets, tv) {
++                    return v;
++                }
++            }
++            _ => {}
++        }
++        let x = self.vscalar(lo, lets, tv);
++        let y = self.vscalar(hi, lets, tv);
++        let v = self.b.ins().scalar_to_vector(types::I64X2, x);
++        self.b.ins().insertlane(v, y, 1)
++    }
++
++    fn vop(&mut self, o: Op, la: &[Expr], lb: &[Expr], lets: &Lets, tv: &mut Temps) -> Option<Value> {
++        let uniform_const = |e: &Expr, f: &Expr| match (resolve(e, lets), resolve(f, lets)) {
++            (Expr::Const(a), Expr::Const(b)) if a == b => Some(*a),
++            _ => None,
++        };
++        Some(match o {
++            Op::FAdd32x2 | Op::FSub32x2 | Op::FMul32x2 | Op::FMulAdd32x2 if HOST_FLUSHES => {
++                let k = la.len() - 1;
++                if la[k] != lb[k] {
++                    return None;
++                }
++                let ins: Vec<Value> = (0..k).map(|i| self.vpair(&la[i], &lb[i], lets, tv)).collect();
++                let f: Vec<Value> = ins.iter().map(|&x| self.vcast(types::F32X4, x)).collect();
++                let r = match o {
++                    Op::FAdd32x2 => self.b.ins().fadd(f[0], f[1]),
++                    Op::FSub32x2 => self.b.ins().fsub(f[0], f[1]),
++                    Op::FMul32x2 => self.b.ins().fmul(f[0], f[1]),
++                    _ => self.b.ins().fma(f[1], f[2], f[0]),
++                };
++                // NaN lanes and the tininess edge take the exact path, as in
++                // the 64-bit lowering.
++                let bits = self.vcast(types::I32X4, r);
++                let abs_mask = self.vsplat32(0x7fff_ffff);
++                let a = self.b.ins().band(bits, abs_mask);
++                let inf = self.vsplat32(0x7f80_0000);
++                let min = self.vsplat32(0x80_0000);
++                // `a` has no sign bit, so a signed compare (one SSE instruction) works.
++                let nan = self.b.ins().icmp(IntCC::SignedGreaterThan, a, inf);
++                let edge = self.b.ins().icmp(IntCC::Equal, a, min);
++                let bad = self.b.ins().bor(nan, edge);
++                let any = self.b.ins().vany_true(bad);
++                let fast = self.vcast(types::I64X2, r);
++                let slow = self.b.create_block();
++                let done = self.b.create_block();
++                self.b.append_block_param(done, types::I64X2);
++                self.b.ins().brif(any, slow, &[], done, &[BlockArg::Value(fast)]);
++                self.b.set_cold_block(slow);
++                self.b.switch_to_block(slow);
++                let fpcr = {
++                    let mut t2 = *tv;
++                    let v = self.vscalar(&la[k], lets, &mut t2);
++                    v
++                };
++                let mut halves = [None; 2];
++                for (h, out) in halves.iter_mut().enumerate() {
++                    let mut args: Vec<Value> = ins.iter().map(|&x| self.b.ins().extractlane(x, h as u8)).collect();
++                    args.push(fpcr);
++                    *out = Some(self.call_op(o, &args));
++                }
++                let v = self.b.ins().scalar_to_vector(types::I64X2, halves[0].unwrap());
++                let v = self.b.ins().insertlane(v, halves[1].unwrap(), 1);
++                self.b.ins().jump(done, &[BlockArg::Value(v)]);
++                self.b.switch_to_block(done);
++                self.b.block_params(done)[0]
++            }
++            Op::And | Op::Or | Op::Xor | Op::Add | Op::Sub => {
++                let x = self.vpair(&la[0], &lb[0], lets, tv);
++                let y = self.vpair(&la[1], &lb[1], lets, tv);
++                match o {
++                    Op::And => self.b.ins().band(x, y),
++                    Op::Or => self.b.ins().bor(x, y),
++                    Op::Xor => self.b.ins().bxor(x, y),
++                    Op::Add => self.b.ins().iadd(x, y),
++                    _ => self.b.ins().isub(x, y),
++                }
++            }
++            Op::Not => {
++                let x = self.vpair(&la[0], &lb[0], lets, tv);
++                self.b.ins().bnot(x)
++            }
++            Op::Lsl64 | Op::Lsr64 | Op::Asr64 => {
++                let c = uniform_const(&la[1], &lb[1]).filter(|c| *c < 64)?;
++                let x = self.vpair(&la[0], &lb[0], lets, tv);
++                let sh = self.b.ins().iconst(I32, c as i64);
++                match o {
++                    Op::Lsl64 => self.b.ins().ishl(x, sh),
++                    Op::Lsr64 => self.b.ins().ushr(x, sh),
++                    _ => self.b.ins().sshr(x, sh),
++                }
++            }
++            Op::Ror64 => {
++                if uniform_const(&la[1], &lb[1])? != 32 {
++                    return None;
++                }
++                let x = self.vpair(&la[0], &lb[0], lets, tv);
++                self.vshuffle(x, x, [4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11])
++            }
++            _ => return None,
++        })
++    }
++
++    fn flip(&mut self, v: Value, invert: bool) -> Value {
++        if invert { self.b.ins().bxor_imm_u(v, 1) } else { v }
++    }
++
+     fn bits_as_float(&mut self, v: Value, double: bool) -> Value {
+         if double {
+             self.b.ins().bitcast(types::F64, MemFlagsData::new(), v)
+@@ -876,12 +1649,54 @@ impl Lower<'_, '_> {
+         }
+     }
+ 
++    /// Two packed singles in the low half of a vector register.
++    fn f32x2(&mut self, bits: Value) -> Value {
++        let v = self.b.ins().scalar_to_vector(types::I64X2, bits);
++        self.b.ins().bitcast(types::F32X4, MemFlagsData::new().with_endianness(ir::Endianness::Little), v)
++    }
++
++    fn f32x2_bits(&mut self, f: Value) -> Value {
++        let v = self.b.ins().bitcast(types::I64X2, MemFlagsData::new().with_endianness(ir::Endianness::Little), f);
++        self.b.ins().extractlane(v, 0)
++    }
++
++    /// Neither packed single is a NaN or ± the smallest normal (see `not_min_normal`).
++    fn lanes_fast_ok(&mut self, bits: Value) -> Value {
++        let a = self.b.ins().band_imm_u(bits, 0x7fff_ffff_7fff_ffff);
++        let lo = self.b.ins().band_imm_u(a, 0xffff_ffff);
++        let hi = self.b.ins().ushr_imm_u(a, 32);
++        let mut ok = None;
++        for x in [lo, hi] {
++            let not_nan = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, x, 0x7f80_0000);
++            let edge = self.b.ins().icmp_imm_u(IntCC::NotEqual, x, 0x80_0000);
++            let both = self.b.ins().band(not_nan, edge);
++            ok = Some(match ok {
++                Some(o) => self.b.ins().band(o, both),
++                None => both,
++            });
++        }
++        ok.unwrap()
++    }
++
+     fn lanes32(&mut self, v: Value) -> (Value, Value) {
+         let lo = self.b.ins().band_imm_u(v, 0xffff_ffff);
+         let hi = self.b.ins().ushr_imm_u(v, 32);
          (lo, hi)
      }
  
@@ -122,8 +1774,173 @@ index 75d28d6..f771a00 100644
      fn no_flush(&mut self, fpcr: Value) -> Value {
          let fz = self.b.ins().band_imm_u(fpcr, 1 << 24);
          self.b.ins().icmp_imm_u(IntCC::Equal, fz, 0)
+@@ -1173,13 +1988,90 @@ impl Lower<'_, '_> {
+             }
+         } else {
+             self.set_pc_const(target);
+-            self.leave();
++            match self.callees.get(&target).copied() {
++                Some(f) => {
++                    self.sync();
++                    self.tail_call(|l| {
++                        l.b.ins().call(f, &[l.cpu]);
++                    });
++                }
++                None => self.leave(),
++            }
+         }
+         if let (Some(c), Some(st)) = (&mut self.cache, saved) {
+             c.state = st;
+         }
+     }
+ 
++    /// An indirect call through the site's cache (`abi::CALL_SITES`): a hit
++    /// calls the compiled target directly, from its own call instruction,
++    /// instead of through the runtime's shared dispatch.
++    fn call_cached(&mut self, target: Value, site_addr: u64, ret_addr: u64) {
++        let site = abi::call_site(site_addr);
++        let ro = cpu_flags().with_readonly();
++        let table = self.b.ins().load(I64, ro, self.cpu, abi::OFF_CALL_SITES as i32);
++        let slot = self.b.ins().uload32(cpu_flags(), table, (site * 4) as i32);
++        let (check, hit, miss, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
++        self.b.ins().brif(slot, check, &[], miss, &[]);
++        self.b.switch_to_block(check);
++        let entries = self.b.ins().load(I64, ro, self.cpu, abi::OFF_ENTRIES_M1 as i32);
++        let off = self.b.ins().ishl_imm_u(slot, 4);
++        let entry = self.b.ins().iadd(entries, off);
++        let addr = self.b.ins().load(I64, ro, entry, 0);
++        let same = self.b.ins().icmp(IntCC::Equal, addr, target);
++        self.b.ins().brif(same, hit, &[], miss, &[]);
++        self.b.switch_to_block(hit);
++        let f = self.b.ins().load(I64, ro, entry, 8);
++        self.b.ins().call_indirect(self.h.guest_sig, f, &[self.cpu]);
++        self.b.ins().jump(join, &[]);
++        self.b.switch_to_block(miss);
++        let ret = self.iconst(ret_addr);
++        let site = self.iconst(site);
++        self.b.ins().call(self.h.call_site, &[self.cpu, ret, site]);
++        self.b.ins().jump(join, &[]);
++        self.b.switch_to_block(join);
++    }
++
++    /// Runs `call` (which calls the code at the guest pc) as a tail call,
++    /// then returns from this function; with the host stack below
++    /// `abi::OFF_TAIL_LIMIT`, returns at once and leaves the jump to the
++    /// caller. Every register must already be in memory.
++    fn tail_call(&mut self, call: impl FnOnce(&mut Self)) {
++        let limit = self.b.ins().load(I64, cpu_flags(), self.cpu, abi::OFF_TAIL_LIMIT as i32);
++        let sp = self.b.ins().get_stack_pointer(I64);
++        let deep = self.b.ins().icmp(IntCC::UnsignedLessThan, sp, limit);
++        let go = self.b.create_block();
++        self.b.ins().brif(deep, self.ret, &[], go, &[]);
++        self.b.switch_to_block(go);
++        call(self);
++        self.b.ins().jump(self.ret, &[]);
++    }
++
++    /// The tail-call counterpart of `call_cached`.
++    fn cached_tail(&mut self, target: Value, site: u64) {
++        let ro = cpu_flags().with_readonly();
++        let table = self.b.ins().load(I64, ro, self.cpu, abi::OFF_CALL_SITES as i32);
++        let slot = self.b.ins().uload32(cpu_flags(), table, (site * 4) as i32);
++        let (check, hit, miss, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
++        self.b.ins().brif(slot, check, &[], miss, &[]);
++        self.b.switch_to_block(check);
++        let entries = self.b.ins().load(I64, ro, self.cpu, abi::OFF_ENTRIES_M1 as i32);
++        let off = self.b.ins().ishl_imm_u(slot, 4);
++        let entry = self.b.ins().iadd(entries, off);
++        let addr = self.b.ins().load(I64, ro, entry, 0);
++        let same = self.b.ins().icmp(IntCC::Equal, addr, target);
++        self.b.ins().brif(same, hit, &[], miss, &[]);
++        self.b.switch_to_block(hit);
++        let f = self.b.ins().load(I64, ro, entry, 8);
++        self.b.ins().call_indirect(self.h.guest_sig, f, &[self.cpu]);
++        self.b.ins().jump(join, &[]);
++        self.b.switch_to_block(miss);
++        let site = self.iconst(site);
++        self.b.ins().call(self.h.tail_site, &[self.cpu, site]);
++        self.b.ins().jump(join, &[]);
++        self.b.switch_to_block(join);
++    }
++
+     fn after_call(&mut self, ret_addr: u64) {
+         let pc = self.load_cpu(abi::OFF_PC);
+         let wrong = self.b.ins().icmp_imm_u(IntCC::NotEqual, pc, ret_addr as i64);
+@@ -1197,6 +2089,9 @@ impl Lower<'_, '_> {
+     }
+ 
+     fn insn(&mut self, insn: &Insn) -> bool {
++        if self.vector_insn(insn) {
++            return false;
++        }
+         let mut t: Temps = [None; 8];
+         for s in &insn.stmts {
+             match s {
+@@ -1209,10 +2104,32 @@ impl Lower<'_, '_> {
+                     let v = self.expr(e, &t);
+                     self.write(SP_SLOT, v);
+                 }
+-                Stmt::SetNzcv(e) => {
+-                    let v = self.expr(e, &t);
+-                    self.write(NZCV_SLOT, v);
+-                }
++                Stmt::SetNzcv(e) => match e {
++                    Expr::Op(op @ (Op::FlagsAdd64 | Op::FlagsAdd32), args) => {
++                        let narrow = *op == Op::FlagsAdd32;
++                        let a = self.expr(&args[0], &t);
++                        let b = self.expr(&args[1], &t);
++                        let carry = self.expr(&args[2], &t);
++                        let known = match args[2] {
++                            Expr::Const(c) => Some(c & 1),
++                            _ => None,
++                        };
++                        let v = self.flags_add(a, b, carry, narrow);
++                        self.write(NZCV_SLOT, v);
++                        self.flags = Some(Flags::Add { a, b, carry: known, narrow });
++                    }
++                    Expr::Op(op @ (Op::FlagsLogic64 | Op::FlagsLogic32), args) => {
++                        let narrow = *op == Op::FlagsLogic32;
++                        let r = self.expr(&args[0], &t);
++                        let v = self.op_values(*op, &[r]);
++                        self.write(NZCV_SLOT, v);
++                        self.flags = Some(Flags::Logic { r, narrow });
++                    }
++                    _ => {
++                        let v = self.expr(e, &t);
++                        self.write(NZCV_SLOT, v);
++                    }
++                },
+                 Stmt::SetV { reg, hi, value } => {
+                     let v = self.expr(value, &t);
+                     self.write(v_slot(*reg, *hi), v);
+@@ -1260,6 +2177,7 @@ impl Lower<'_, '_> {
+                 Stmt::Svc(imm) => {
+                     let next = insn.next();
+                     self.set_pc_const(next);
++                    self.drop_dead_flags(self.nz_live_after());
+                     self.sync();
+                     let imm = self.b.ins().iconst(I32, *imm as i64);
+                     self.b.ins().call(self.h.svc, &[self.cpu, imm]);
+@@ -1284,6 +2202,7 @@ impl Lower<'_, '_> {
+                 Stmt::Return(e) => {
+                     let v = self.expr(e, &t);
+                     self.set_pc(v);
++                    self.drop_dead_flags(false);
+                     self.leave();
+                     return true;
+                 }
+@@ -1327,8 +2246,7 @@ impl Lower<'_, '_> {
+                     let v = self.expr(e, &t);
+                     self.set_pc(v);
+                     self.sync();
+-                    let ret = self.iconst(insn.next());
+-                    self.b.ins().call(self.h.call_indirect, &[self.cpu, ret]);
++                    self.call_cached(v, insn.addr, insn.next());
+                     self.after_call(insn.next());
+                     return true;
+                 }
 diff --git a/crates/recomp/tests/clif_ops.rs b/crates/recomp/tests/clif_ops.rs
-index 2be98cc..a78e92e 100644
+index 2be98cc..839cfae 100644
 --- a/crates/recomp/tests/clif_ops.rs
 +++ b/crates/recomp/tests/clif_ops.rs
 @@ -72,7 +72,16 @@ fn run_cases(cases: &[Case]) {
@@ -143,11 +1960,555 @@ index 2be98cc..a78e92e 100644
          let got = cpu[abi::OFF_X / 8 + 5];
          assert_eq!(got, case.expected(), "{:?}({:x?}) inputs {:x?}", case.op, case.args, case.inputs);
      }
+@@ -150,8 +159,8 @@ fn fp_operands_match_shared_semantics() {
+     for i in 0..3000 {
+         let fpcr = fpcrs[i % fpcrs.len()];
+         for (ops, double) in [
+-            (&[Op::FAdd32, Op::FSub32, Op::FMul32, Op::FDiv32, Op::FMulAdd32, Op::FCmp32, Op::FMax32, Op::FMin32, Op::FMinNm32, Op::FSqrt32, Op::FCvtSD][..], false),
+-            (&[Op::FAdd64, Op::FSub64, Op::FMul64, Op::FDiv64, Op::FMulAdd64, Op::FCmp64, Op::FMax64, Op::FMin64, Op::FSqrt64, Op::FCvtDS][..], true),
++            (&[Op::FAdd32, Op::FSub32, Op::FMul32, Op::FDiv32, Op::FMulAdd32, Op::FCmp32, Op::FMax32, Op::FMin32, Op::FMinNm32, Op::FMaxNm32, Op::FSqrt32, Op::FCvtSD, Op::FRecpStep32, Op::FRsqrtStep32, Op::FRecpEst32, Op::FRsqrtEst32][..], false),
++            (&[Op::FAdd64, Op::FSub64, Op::FMul64, Op::FDiv64, Op::FMulAdd64, Op::FCmp64, Op::FMax64, Op::FMin64, Op::FMinNm64, Op::FMaxNm64, Op::FSqrt64, Op::FCvtDS][..], true),
+         ] {
+             for &op in ops {
+                 let n = op.arity() - 1;
+@@ -208,7 +217,7 @@ fn flush_to_zero_edges_match_shared_semantics() {
+         let narrow = tiny64(f1, 895 + r % 5);
+         cases.push(Case { op: Op::FCvtDS, args: regs(2), inputs: [narrow, fpcr, 0, 0, 0] });
+         cases.push(Case { op: Op::FCvtSD, args: regs(2), inputs: [tiny32(f2, r % 3), fpcr, 0, 0, 0] });
+-        for op in [Op::FSqrt32, Op::FMax32, Op::FMin32] {
++        for op in [Op::FSqrt32, Op::FMax32, Op::FMin32, Op::FMinNm32, Op::FMaxNm32, Op::FRecpStep32, Op::FRsqrtStep32] {
+             let inputs = [tiny32(f1, r % 3), tiny32(f2, (r >> 3) % 3), fpcr, 0, 0];
+             let inputs = if op == Op::FSqrt32 { [inputs[0] & 0x7fff_ffff, fpcr, 0, 0, 0] } else { inputs };
+             cases.push(Case { op, args: regs(op.arity()), inputs });
+@@ -231,3 +240,35 @@ fn flush_to_zero_edges_match_shared_semantics() {
+     }
+     run_cases(&cases);
+ }
++
++#[test]
++fn step_results_near_zero_match_shared_semantics() {
++    // FRECPS/FRSQRTS with a*b close to 2 or 3, so the fused result is tiny.
++    let mut rng = Rng(0x57e9_0000_0000_0001);
++    let mut cases = Vec::new();
++    for i in 0..4000 {
++        let fpcr = [0u64, 1 << 24, 1 << 25][i % 3];
++        let a = f32::from_bits(((rng.next() >> 40) as u32 & 0x7f_ffff) | 0x3f80_0000);
++        for (op, k) in [(Op::FRecpStep32, 2.0f32), (Op::FRsqrtStep32, 3.0)] {
++            let b = (k / a).to_bits() as i64 + (rng.next() % 5) as i64 - 2;
++            cases.push(Case { op, args: regs(3), inputs: [a.to_bits() as u64, b as u64 & 0xffff_ffff, fpcr, 0, 0] });
++        }
++    }
++    run_cases(&cases);
++}
++
++#[test]
++fn division_edges_match_shared_semantics() {
++    let mut rng = Rng(0xd1_0000_0000_0001);
++    let mut cases = Vec::new();
++    let edges = [0u64, 1, u64::MAX, 1 << 63, 0x8000_0000, 0xffff_ffff, 0x7fff_ffff, 7];
++    for &a in &edges {
++        for &b in &edges {
++            for op in [Op::Udiv64, Op::Sdiv64, Op::Udiv32, Op::Sdiv32] {
++                cases.push(Case { op, args: regs(2), inputs: [a, b, 0, 0, 0] });
++                cases.push(Case { op, args: regs(2), inputs: [rng.next(), b, 0, 0, 0] });
++            }
++        }
++    }
++    run_cases(&cases);
++}
+diff --git a/crates/recomp/tests/fast_regs.rs b/crates/recomp/tests/fast_regs.rs
+index 221ef11..9239301 100644
+--- a/crates/recomp/tests/fast_regs.rs
++++ b/crates/recomp/tests/fast_regs.rs
+@@ -161,7 +161,8 @@ fn callee() -> Function {
+         Stmt::SetReg(0, op(Op::Add, vec![op(Op::Mul, vec![Expr::Reg(0), c(3)]), Expr::Reg(1)])),
+         Stmt::SetReg(2, op(Op::Xor, vec![Expr::Reg(2), Expr::Sp])),
+         Stmt::SetV { reg: 1, hi: true, value: op(Op::Add, vec![Expr::V { reg: 1, hi: false }, c(5)]) },
+-        Stmt::SetNzcv(c(0x6000_0000)),
++        // No NZCV write: AAPCS64 does not carry flags out of a call, and the
++        // fast path need not store a callee's flags at its return.
+         Stmt::SetSp(op(Op::Sub, vec![Expr::Sp, c(16)])),
+         Stmt::Return(Expr::Reg(30)),
+     ];
+@@ -202,11 +203,18 @@ impl State {
+         unsafe {
+             (base.add(abi::OFF_MEM) as *mut *mut u8).write_unaligned(self.mem.as_mut_ptr());
+             (base.add(abi::OFF_BUDGET) as *mut u32).write_unaligned(1 << 30);
++            // No runtime here: jumps out of a function return to the caller
++            // instead of tail-calling through the call-site cache.
++            (base.add(abi::OFF_TAIL_LIMIT) as *mut u64).write_unaligned(u64::MAX);
+             base.add(abi::OFF_HALTED).write(0);
+         }
+         f(self.cpu.as_mut_ptr());
+     }
+ 
++    fn pc(&self) -> u64 {
++        self.cpu[abi::OFF_PC / 8]
++    }
++
+     fn observed(&self) -> (Vec<u64>, Vec<u8>) {
+         (self.cpu[abi::OFF_X / 8..abi::OFF_NZCV / 8 + 2].to_vec(), self.mem.clone())
+     }
+@@ -238,7 +246,21 @@ fn fast_registers_match_memory_registers() {
+             let mut b = State { cpu: a.cpu.clone(), mem: a.mem.clone() };
+             a.run(slow[i]);
+             b.run(fast[i]);
+-            assert!(a.observed() == b.observed(), "function {i} run {run} differs:\n{f:#x?}");
++            // NZCV is not preserved across a return (AAPCS64), so the fast
++            // path may leave it unstored there; a run that left any other
++            // way must agree on it too.
++            let (mut ra, ma) = a.observed();
++            let (mut rb, mb) = b.observed();
++            if a.pc() == b.pc() && a.pc() == ra[30] && ra[30] == rb[30] {
++                let n = (abi::OFF_NZCV - abi::OFF_X) / 8;
++                ra[n] = 0;
++                rb[n] = 0;
++            }
++            if ra != rb || ma != mb {
++                let d: Vec<_> = (0..ra.len()).filter(|&k| ra[k] != rb[k]).map(|k| (k, ra[k], rb[k])).collect();
++                let m = (0..ma.len()).filter(|&k| ma[k] != mb[k]).count();
++                panic!("function {i} run {run} differs: pc {:#x}/{:#x} regs {d:x?} mem bytes {m}\n{f:#x?}", a.pc(), b.pc());
++            }
+         }
+     }
+ }
+diff --git a/crates/recomp/tests/flag_conds.rs b/crates/recomp/tests/flag_conds.rs
+new file mode 100644
+index 0000000..b559bd0
+--- /dev/null
++++ b/crates/recomp/tests/flag_conds.rs
+@@ -0,0 +1,97 @@
++//! Conditions read straight after a flag-setting instruction are computed
++//! from its operands (`cond_direct`); check every condition code against the
++//! packed-flags interpreter, in both register modes.
++
++use std::collections::BTreeSet;
++
++use cranelift_jit::{JITBuilder, JITModule};
++use kirikae_a64::{lift, ops};
++use kirikae_recomp::clif::{host_isa, Compiler};
++use kirikae_recomp::{Block, Function};
++use kirikae_rt::abi;
++
++fn jit(fast_regs: bool) -> Compiler<JITModule> {
++    let mut b = JITBuilder::with_isa(host_isa().unwrap(), cranelift_module::default_libcall_names());
++    for (name, ptr) in abi::helpers() {
++        b.symbol(name, ptr);
++    }
++    let mut c = Compiler::new(JITModule::new(b)).unwrap();
++    c.set_fast_regs(fast_regs);
++    c
++}
++
++/// `setter` sets the flags from x0, x1; then `csel x3, x4, x5, cc` and
++/// `cset x6, cc` (csinc x6, xzr, xzr, !cc) read them.
++fn function(entry: u64, setter: u32, cc: u32) -> Function {
++    let words = [
++        setter,
++        0x9a85_0083 | (cc << 12),
++        0x9a9f_07e6 | ((cc ^ 1) << 12),
++        0xd65f_03c0,
++    ];
++    let insns = words.iter().enumerate().map(|(i, w)| lift(entry + 4 * i as u64, *w)).collect();
++    Function { entry, blocks: vec![Block { start: entry, insns, next: entry + 16 }] }
++}
++
++fn reference(setter: u32, a: u64, b: u64) -> u64 {
++    let sf = setter >> 31 == 1;
++    let (x, y) = if sf { (a, b) } else { (a & 0xffff_ffff, b & 0xffff_ffff) };
++    let flags_add = |x: u64, y: u64, c: u64| if sf { ops::flags_add64(x, y, c) } else { ops::flags_add32(x, y, c) };
++    let logic = |r: u64| if sf { ops::flags_logic64(r) } else { ops::flags_logic32(r) };
++    match (setter >> 24) & 0x7f {
++        0x6b => flags_add(x, !y & if sf { u64::MAX } else { 0xffff_ffff }, 1),
++        0x2b => flags_add(x, y, 0),
++        0x6a => logic(x & y),
++        _ => unreachable!(),
++    }
++}
++
++#[test]
++fn conditions_after_flag_setters_match_packed_flags() {
++    // subs x2, x0, x1 / cmp; adds x2, x0, x1 / cmn; ands x2, x0, x1 / tst;
++    // and the 32-bit forms.
++    let setters = [0xeb01_0002u32, 0xab01_0002, 0xea01_0002, 0x6b01_0002, 0x2b01_0002, 0x6a01_0002, 0xeb01_001f, 0x6b01_001f];
++    let mut funcs = Vec::new();
++    for (i, &s) in setters.iter().enumerate() {
++        for cc in 0..16u32 {
++            funcs.push((s, cc, function(0x1_0000 + 0x100 * (i as u64 * 16 + cc as u64), s, cc)));
++        }
++    }
++    let entries: BTreeSet<u64> = funcs.iter().map(|f| f.2.entry).collect();
++    let values = [
++        0u64, 1, 2, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 0x1_0000_0000, 0x7fff_ffff_ffff_ffff,
++        0x8000_0000_0000_0000, u64::MAX, u64::MAX - 1, 0x1234_5678_9abc_def0, 0xffff_ffff_8000_0000,
++    ];
++    for fast in [false, true] {
++        let mut c = jit(fast);
++        let ids: Vec<_> = funcs.iter().map(|f| c.compile(&f.2, &entries).unwrap()).collect();
++        c.module.finalize_definitions().unwrap();
++        for ((setter, cc, _), id) in funcs.iter().zip(ids) {
++            let f: extern "C" fn(*mut u64) = unsafe { std::mem::transmute(c.module.get_finalized_function(id)) };
++            for &a in &values {
++                for &b in &values {
++                    let mut mem = vec![0u8; 64];
++                    let mut cpu = vec![0u64; 512];
++                    let x = abi::OFF_X / 8;
++                    cpu[x] = a;
++                    cpu[x + 1] = b;
++                    cpu[x + 4] = 0x4444;
++                    cpu[x + 5] = 0x5555;
++                    cpu[x + 30] = 0xdead_0000;
++                    let base = cpu.as_mut_ptr() as *mut u8;
++                    unsafe {
++                        (base.add(abi::OFF_MEM) as *mut *mut u8).write_unaligned(mem.as_mut_ptr());
++                        (base.add(abi::OFF_BUDGET) as *mut u32).write_unaligned(1 << 30);
++                    }
++                    f(cpu.as_mut_ptr());
++                    let flags = reference(*setter, a, b);
++                    let want = ops::cond(flags, *cc as u64);
++                    let inc = 1 - ops::cond(flags, (*cc ^ 1) as u64);
++                    let got = (cpu[x + 3], cpu[x + 6]);
++                    let expect = (if want != 0 { 0x4444 } else { 0x5555 }, inc);
++                    assert_eq!(got, expect, "setter {setter:#x} cc {cc} a {a:#x} b {b:#x} fast {fast}");
++                }
++            }
++        }
++    }
++}
+diff --git a/crates/recomp/tests/vector_regs.rs b/crates/recomp/tests/vector_regs.rs
+new file mode 100644
+index 0000000..2633f73
+--- /dev/null
++++ b/crates/recomp/tests/vector_regs.rs
+@@ -0,0 +1,239 @@
++//! Whole V registers are kept as 128-bit values and instructions that write
++//! both halves the same way are lowered as vector operations (`vpair` in
++//! clif.rs). Random AdvSIMD/FP words, lifted and compiled in both register
++//! modes, must match the IR evaluated directly.
++
++use std::collections::BTreeSet;
++
++use cranelift_jit::{JITBuilder, JITModule};
++use kirikae_a64::{lift, Expr, Insn, Stmt, SysReg};
++use kirikae_recomp::clif::{host_isa, Compiler};
++use kirikae_recomp::{Block, Function};
++use kirikae_rt::abi;
++use kirikae_rt::mem::ADDR_MASK;
++
++const MEM: usize = 1 << 20;
++
++struct Rng(u64);
++impl Rng {
++    fn next(&mut self) -> u64 {
++        self.0 ^= self.0 << 13;
++        self.0 ^= self.0 >> 7;
++        self.0 ^= self.0 << 17;
++        self.0
++    }
++}
++
++fn jit(fast_regs: bool) -> Compiler<JITModule> {
++    let mut b = JITBuilder::with_isa(host_isa().unwrap(), cranelift_module::default_libcall_names());
++    for (name, ptr) in abi::helpers() {
++        b.symbol(name, ptr);
++    }
++    let mut c = Compiler::new(JITModule::new(b)).unwrap();
++    c.set_fast_regs(fast_regs);
++    c
++}
++
++/// Plain IR, as `kirikae_rt::interp` evaluates it.
++struct Model {
++    x: [u64; 31],
++    sp: u64,
++    v: [[u64; 2]; 32],
++    fpcr: u64,
++    mem: Vec<u8>,
++}
++
++impl Model {
++    fn load(&self, size: u8, a: u64) -> u64 {
++        let a = (a & ADDR_MASK) as usize;
++        let mut b = [0u8; 8];
++        b[..size as usize].copy_from_slice(&self.mem[a..a + size as usize]);
++        u64::from_le_bytes(b)
++    }
++
++    fn eval(&self, e: &Expr, t: &[u64; 8]) -> u64 {
++        match e {
++            Expr::Const(v) => *v,
++            Expr::Reg(n) => self.x[*n as usize],
++            Expr::Sp => self.sp,
++            Expr::Tmp(n) => t[*n as usize],
++            Expr::Op(op, args) => {
++                let vals: Vec<u64> = args.iter().map(|a| self.eval(a, t)).collect();
++                op.eval(&vals)
++            }
++            Expr::Load { size, addr } => self.load(*size, self.eval(addr, t)),
++            Expr::SysReg(SysReg::Fpcr) => self.fpcr,
++            Expr::V { reg, hi } => self.v[*reg as usize][*hi as usize],
++            e => panic!("unsupported {e:?}"),
++        }
++    }
++
++    fn exec(&mut self, insn: &Insn) {
++        let mut t = [0u64; 8];
++        for s in &insn.stmts {
++            match s {
++                Stmt::Let(n, e) => t[*n as usize] = self.eval(e, &t),
++                Stmt::SetReg(n, e) => self.x[*n as usize] = self.eval(e, &t),
++                Stmt::SetSp(e) => self.sp = self.eval(e, &t),
++                Stmt::SetV { reg, hi, value } => self.v[*reg as usize][*hi as usize] = self.eval(value, &t),
++                Stmt::Store { size, addr, value } => {
++                    let a = (self.eval(addr, &t) & ADDR_MASK) as usize;
++                    let v = self.eval(value, &t).to_le_bytes();
++                    self.mem[a..a + *size as usize].copy_from_slice(&v[..*size as usize]);
++                }
++                s => panic!("unsupported {s:?}"),
++            }
++        }
++    }
++}
++
++fn simple(e: &Expr) -> bool {
++    match e {
++        Expr::Op(_, a) => a.iter().all(simple),
++        Expr::Load { addr, .. } => simple(addr),
++        Expr::SysReg(r) => *r == SysReg::Fpcr,
++        Expr::Nzcv => false,
++        _ => true,
++    }
++}
++
++/// Words whose IR the model above covers.
++fn usable(insn: &Insn) -> bool {
++    insn.stmts.iter().all(|s| match s {
++        Stmt::Let(_, e) | Stmt::SetReg(_, e) | Stmt::SetSp(e) | Stmt::SetV { value: e, .. } => simple(e),
++        Stmt::Store { addr, value, .. } => simple(addr) && simple(value),
++        _ => false,
++    }) && insn.stmts.iter().any(|s| matches!(s, Stmt::SetV { .. }))
++}
++
++/// A float lane: mostly ordinary numbers, sometimes special.
++fn lane(r: &mut Rng) -> u32 {
++    match r.next() % 8 {
++        0 => r.next() as u32,
++        1 => [0u32, 0x8000_0000, 0x7f80_0000, 0xff80_0000, 0x7fc0_0000, 0x80_0000, 1, 0x7f7f_ffff][(r.next() % 8) as usize],
++        _ => {
++            let f = (r.next() % 20000) as f32 / 100.0 - 100.0;
++            f.to_bits()
++        }
++    }
++}
++
++#[test]
++fn vector_instructions_match_the_ir() {
++    let mut r = Rng(0x5eed_0f_ae55_1234);
++    // AdvSIMD data processing, FP data processing and SIMD&FP loads/stores.
++    let classes: [(u32, u32); 4] = [(0x0e00_0000, 0x0e00_0000), (0x0c00_0000, 0x3e00_0000), (0x0d00_0000, 0x3e00_0000), (0x3c00_0000, 0x3e00_0000)];
++    let mut insns = Vec::new();
++    let mut seen = BTreeSet::new();
++    // Hot forms of the game, then random words.
++    let hot = [
++        0x6e24_dc42u32, 0x4fa4_9005, 0x4ea0_0886, 0x6e04_4090, 0x4ea7_d4a5, 0x4e25_d445, 0x3dc3_4580, 0x6e18_0402, 0xfd40_0282, 0xbd40_0a80,
++        0x4e20_cc20, 0x4ea1_1c20, 0x6e21_1c20, 0x4e21_1c20, 0x4f80_1020, 0x4e08_0420, 0x3d80_0020, 0xad40_0420, 0xad00_0420,
++    ];
++    let mut words: Vec<u32> = hot.to_vec();
++    // (fixed bits, random bits) of the forms the game uses most.
++    let forms: [(u32, u32); 11] = [
++        (0x0e20_0400, 0x60df_fbff), // three same (integer and FP)
++        (0x0f00_0000, 0x70ff_fbff), // by element
++        (0x0e00_0800, 0x40df_73ff), // zip/uzp/trn
++        (0x2e00_0000, 0x401f_7bff), // ext
++        (0x0e00_0400, 0x601f_7bff), // dup/ins/umov
++        (0x0e20_0800, 0x60df_f3ff), // two-reg misc
++        (0x3d00_0000, 0xc0ff_ffff), // ldr/str (unsigned offset)
++        (0x2c00_0000, 0xc3ff_ffff), // ldp/stp
++        (0x0c00_0000, 0x4040_ffff), // LD/ST multiple
++        (0x0f00_0400, 0x6007_fbff), // modified immediate
++        (0x1e20_0800, 0xc01f_f3ff), // scalar FP two-source
++    ];
++    while words.len() < 200_000 {
++        let w = if r.next() % 4 == 0 {
++            let (val, mask) = classes[(r.next() % 4) as usize];
++            (r.next() as u32 & !mask) | val
++        } else {
++            let (val, rand) = forms[(r.next() % forms.len() as u64) as usize];
++            (r.next() as u32 & rand) | val
++        };
++        words.push(w);
++    }
++    for w in words {
++        let addr = 0x1_0000 + 4 * insns.len() as u64;
++        let insn = lift(addr, w);
++        if usable(&insn) && seen.insert(w) {
++            insns.push((w, insn));
++        }
++        if insns.len() >= 6000 {
++            break;
++        }
++    }
++    assert!(insns.len() > 1000, "only {} usable words", insns.len());
++
++    let funcs: Vec<Function> = insns
++        .iter()
++        .map(|(_, i)| {
++            let ret = lift(i.addr + 4, 0xd65f_03c0);
++            Function { entry: i.addr, blocks: vec![Block { start: i.addr, insns: vec![i.clone(), ret], next: i.addr + 8 }] }
++        })
++        .collect();
++    // Each function needs its own address: they are one instruction apart.
++    let entries: BTreeSet<u64> = funcs.iter().map(|f| f.entry).collect();
++    let mut compiled = Vec::new();
++    for fast in [false, true] {
++        let mut c = jit(fast);
++        let ids: Vec<_> = funcs.iter().map(|f| c.compile(f, &entries).unwrap()).collect();
++        c.module.finalize_definitions().unwrap();
++        let ptrs: Vec<extern "C" fn(*mut u64)> =
++            ids.iter().map(|id| unsafe { std::mem::transmute(c.module.get_finalized_function(*id)) }).collect();
++        compiled.push((c, ptrs));
++    }
++
++    let base_mem: Vec<u8> = (0..MEM).map(|_| r.next() as u8).collect();
++    let mut failures = Vec::new();
++    for (k, (w, insn)) in insns.iter().enumerate() {
++        for run in 0..3 {
++            let fpcr = [0u64, 1 << 24, 1 << 24 | 1 << 25][run % 3];
++            let mut m = Model { x: [0; 31], sp: 0, v: [[0; 2]; 32], fpcr, mem: base_mem.clone() };
++            for x in &mut m.x {
++                *x = 0x2000 + (r.next() % 0x8000) & !7;
++            }
++            m.x[30] = insn.addr + 4;
++            m.sp = 0x9000;
++            for v in &mut m.v {
++                for h in v.iter_mut() {
++                    *h = lane(&mut r) as u64 | (lane(&mut r) as u64) << 32;
++                }
++            }
++            for (fast, (_, ptrs)) in compiled.iter().enumerate() {
++                let mut cpu = vec![0u64; 512];
++                let base = cpu.as_mut_ptr() as *mut u8;
++                let mut mem = m.mem.clone();
++                unsafe {
++                    for (i, x) in m.x.iter().enumerate() {
++                        (base.add(abi::OFF_X + 8 * i) as *mut u64).write_unaligned(*x);
++                    }
++                    (base.add(abi::OFF_SP) as *mut u64).write_unaligned(m.sp);
++                    for (i, v) in m.v.iter().enumerate() {
++                        (base.add(abi::OFF_V + 16 * i) as *mut [u64; 2]).write_unaligned(*v);
++                    }
++                    (base.add(abi::OFF_FPCR) as *mut u64).write_unaligned(fpcr);
++                    (base.add(abi::OFF_MEM) as *mut *mut u8).write_unaligned(mem.as_mut_ptr());
++                    (base.add(abi::OFF_BUDGET) as *mut u32).write_unaligned(1 << 30);
++                }
++                kirikae_rt::cpu::host_flush(fpcr & 1 << 24 != 0);
++                ptrs[k](cpu.as_mut_ptr());
++                kirikae_rt::cpu::host_flush(false);
++                let mut want = Model { x: m.x, sp: m.sp, v: m.v, fpcr, mem: m.mem.clone() };
++                want.exec(insn);
++                let got_v: Vec<[u64; 2]> =
++                    (0..32).map(|i| unsafe { (base.add(abi::OFF_V + 16 * i) as *const [u64; 2]).read_unaligned() }).collect();
++                let got_x: Vec<u64> = (0..31).map(|i| unsafe { (base.add(abi::OFF_X + 8 * i) as *const u64).read_unaligned() }).collect();
++                if got_v != want.v || got_x[..30] != want.x[..30] || mem != want.mem {
++                    let bad: Vec<_> = (0..32).filter(|&i| got_v[i] != want.v[i]).map(|i| (i, got_v[i], want.v[i])).collect();
++                    failures.push(format!("{w:08x} fast {fast} fpcr {fpcr:#x}: v {bad:x?} x-ok {} mem-ok {}", got_x[..30] == want.x[..30], mem == want.mem));
++                }
++            }
++        }
++    }
++    let n = failures.len();
++    failures.truncate(30);
++    assert!(n == 0, "{n} mismatches over {} words:\n{}", insns.len(), failures.join("\n"));
++}
+diff --git a/crates/rt/src/abi.rs b/crates/rt/src/abi.rs
+index b6ae9dd..d64565a 100644
+--- a/crates/rt/src/abi.rs
++++ b/crates/rt/src/abi.rs
+@@ -25,12 +25,30 @@ pub const OFF_EXCL_LO: usize = offset_of!(Cpu, excl_lo);
+ pub const OFF_EXCL_HI: usize = offset_of!(Cpu, excl_hi);
+ pub const OFF_BUDGET: usize = Cpu::OFF_BUDGET;
+ pub const OFF_MEM: usize = Cpu::OFF_MEM;
++pub const OFF_CALL_SITES: usize = Cpu::OFF_CALL_SITES;
++/// Generated code turns a jump out of a function into a host call of the
++/// target (a tail call) only while the host stack pointer is above the
++/// address here; below it, it returns and lets the caller dispatch, so chains
++/// of tail jumps cannot exhaust the host stack. `u64::MAX` disables them.
++pub const OFF_TAIL_LIMIT: usize = Cpu::OFF_TAIL_LIMIT;
++pub const OFF_ENTRIES_M1: usize = Cpu::OFF_ENTRIES_M1;
++
++/// Slots of the indirect call cache. A slot holds 1 + the index in the
++/// compiled-function table of the last target called from the sites that
++/// hash to it, or 0; generated code checks the entry's address before calling.
++pub const CALL_SITES: usize = 1 << 20;
++
++pub fn call_site(addr: u64) -> u64 {
++    (addr >> 2) & (CALL_SITES as u64 - 1)
++}
+ 
+ pub fn helpers() -> Vec<(&'static str, *const u8)> {
+     vec![
+         ("kirikae_svc", kirikae_svc as *const u8),
+         ("kirikae_undefined", kirikae_undefined as *const u8),
+         ("kirikae_call_indirect", kirikae_call_indirect as *const u8),
++        ("kirikae_call_site", kirikae_call_site as *const u8),
++        ("kirikae_tail_site", kirikae_tail_site as *const u8),
+         ("kirikae_poll_slow", kirikae_poll_slow as *const u8),
+         ("kirikae_sysreg", kirikae_sysreg as *const u8),
+         ("kirikae_set_sysreg", kirikae_set_sysreg as *const u8),
+@@ -55,6 +73,20 @@ pub extern "C" fn kirikae_call_indirect(c: &mut Cpu, ret: u64) {
+     crate::process::call_indirect(c, ret);
+ }
+ 
++/// An indirect call whose site cache missed: call it as
++/// `kirikae_call_indirect` and remember a compiled target in slot `site`.
++#[unsafe(no_mangle)]
++pub extern "C" fn kirikae_call_site(c: &mut Cpu, ret: u64, site: u64) {
++    crate::process::call_site(c, ret, site);
++}
++
++/// A tail jump to `c.pc` whose site cache missed: if compiled code is there,
++/// remember it in slot `site` and run it; otherwise return with `c.pc` as is.
++#[unsafe(no_mangle)]
++pub extern "C" fn kirikae_tail_site(c: &mut Cpu, site: u64) {
++    crate::process::tail_site(c, site);
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn kirikae_poll_slow(c: &mut Cpu) -> u32 {
+     c.refill_budget();
 diff --git a/crates/rt/src/cpu.rs b/crates/rt/src/cpu.rs
-index 163e36c..0b2a712 100644
+index 163e36c..3845a35 100644
 --- a/crates/rt/src/cpu.rs
 +++ b/crates/rt/src/cpu.rs
-@@ -174,7 +174,10 @@ impl Cpu {
+@@ -24,8 +24,15 @@ pub struct Cpu {
+     pub excl_hi: u64,
+     pub halted: bool,
+     budget: u32,
++    /// Generated code turns a jump out of a function into a host tail call
++    /// only while the host stack pointer is above this; see `set_tail_limit`.
++    tail_limit: u64,
+     pub(crate) sched_seen: u64,
+     mem: *mut u8,
++    /// Per-call-site caches of indirect call targets (`abi::CALL_SITES`)
++    /// and the compiled-function table less one entry, for generated code.
++    call_sites: *const std::sync::atomic::AtomicU32,
++    entries_m1: *const crate::abi::Entry,
+     pub(crate) process: &'static Process,
+     pub thread: Arc<KThread>,
+ }
+@@ -62,8 +69,11 @@ impl Cpu {
+             excl_hi: 0,
+             halted: false,
+             budget: crate::sched::POLL_INTERVAL,
++            tail_limit: u64::MAX,
+             sched_seen: 0,
+             mem: process.memory.base(),
++            call_sites: process.call_sites.as_ptr(),
++            entries_m1: process.entries().as_ptr().wrapping_sub(1),
+             process,
+             thread,
+         }
+@@ -174,7 +184,10 @@ impl Cpu {
      pub fn set_sysreg(&mut self, r: SysReg, value: u64) {
          match r {
              SysReg::TpidrEl0 => self.tpidr_el0 = value,
@@ -159,7 +2520,31 @@ index 163e36c..0b2a712 100644
              SysReg::Fpsr => self.fpsr = value,
              _ => {}
          }
-@@ -243,3 +246,48 @@ unsafe fn cas128(p: *mut u8, old: [u64; 2], new: [u64; 2]) -> bool {
+@@ -182,6 +195,9 @@ impl Cpu {
+ 
+     pub(crate) const OFF_BUDGET: usize = std::mem::offset_of!(Cpu, budget);
+     pub(crate) const OFF_MEM: usize = std::mem::offset_of!(Cpu, mem);
++    pub(crate) const OFF_TAIL_LIMIT: usize = std::mem::offset_of!(Cpu, tail_limit);
++    pub(crate) const OFF_CALL_SITES: usize = std::mem::offset_of!(Cpu, call_sites);
++    pub(crate) const OFF_ENTRIES_M1: usize = std::mem::offset_of!(Cpu, entries_m1);
+ 
+     pub(crate) fn refill_budget(&mut self) {
+         self.budget = crate::sched::POLL_INTERVAL;
+@@ -202,6 +218,13 @@ impl Cpu {
+         self.pc = HALT_PC;
+     }
+ 
++    /// Allows tail calls on the current host thread, whose stack is
++    /// `stack_size` bytes, keeping `reserve` bytes of it for everything else.
++    pub(crate) fn set_tail_limit(&mut self, stack_size: usize, reserve: usize) {
++        let here = &stack_size as *const usize as u64;
++        self.tail_limit = here.saturating_sub(stack_size.saturating_sub(reserve) as u64);
++    }
++
+     pub fn process(&self) -> &'static Process {
+         self.process
+     }
+@@ -243,3 +266,48 @@ unsafe fn cas128(p: *mut u8, old: [u64; 2], new: [u64; 2]) -> bool {
      }
      true
  }
@@ -1300,10 +3685,64 @@ index 267cfae..8dc09a1 100644
          STARTED.get_or_init(|| {
              let _ = std::thread::Builder::new().name("kirikae-gamepad".into()).spawn(run);
 diff --git a/crates/rt/src/process.rs b/crates/rt/src/process.rs
-index d3fadc8..8633d7b 100644
+index d3fadc8..8afc52c 100644
 --- a/crates/rt/src/process.rs
 +++ b/crates/rt/src/process.rs
-@@ -296,12 +296,13 @@ fn start_stats(p: &'static Process) {
+@@ -17,7 +17,7 @@ pub use crate::abi::{Entry, GuestFn};
+ pub const DEFAULT_STACK_SIZE: u64 = 0x10_0000;
+ pub const TLS_BASE: u64 = STACK_REGION_BASE + 0x8000_0000;
+ pub const TLS_SIZE: u64 = 0x200;
+-const LOOKUP_SLOTS: usize = 1 << 16;
++const LOOKUP_SLOTS: usize = 1 << 18;
+ 
+ #[derive(Default)]
+ pub struct Stats {
+@@ -86,6 +86,7 @@ pub struct Process {
+     stack_size: u64,
+     entries: &'static [Entry],
+     lookup_cache: Box<[AtomicU32]>,
++    pub(crate) call_sites: Box<[AtomicU32]>,
+     pub(crate) interp_cache: std::sync::RwLock<HashMap<u64, Arc<Insn>>>,
+     pub(crate) heap: Mutex<u64>,
+     pub(crate) physical: AtomicU64,
+@@ -123,6 +124,36 @@ impl Process {
+         Some(self.entries[i].func)
+     }
+ 
++    /// `lookup` limited to the cache: a hit is always a compiled function.
++    #[inline]
++    pub fn lookup_compiled_cached(&self, pc: u64) -> Option<GuestFn> {
++        let i = self.lookup_cache[((pc >> 2) ^ (pc >> 18)) as usize & (LOOKUP_SLOTS - 1)].load(Ordering::Relaxed);
++        if i == 0 {
++            return None;
++        }
++        let e = &self.entries[i as usize - 1];
++        (e.addr == pc).then_some(e.func)
++    }
++
++    pub(crate) fn entries(&self) -> &'static [Entry] {
++        self.entries
++    }
++
++    /// The index in `entries` of compiled code at `pc` (not HLE).
++    fn compiled_index(&self, pc: u64) -> Option<usize> {
++        if self.hle.owns(pc) {
++            return None;
++        }
++        let slot = &self.lookup_cache[((pc >> 2) ^ (pc >> 18)) as usize & (LOOKUP_SLOTS - 1)];
++        let i = slot.load(Ordering::Relaxed);
++        if i != 0 && self.entries[i as usize - 1].addr == pc {
++            return Some(i as usize - 1);
++        }
++        let i = self.entries.binary_search_by_key(&pc, |e| e.addr).ok()?;
++        slot.store(i as u32 + 1, Ordering::Relaxed);
++        Some(i)
++    }
++
+     pub fn lookup_compiled(&self, pc: u64) -> Option<GuestFn> {
+         let i = self.entries.binary_search_by_key(&pc, |e| e.addr).ok()?;
+         Some(self.entries[i].func)
+@@ -296,12 +327,13 @@ fn start_stats(p: &'static Process) {
                      eprintln!("kirikae:         µs per draw: {}; crops {} of {} calls copied, {} crop images made", parts.join(", "), r.crop_copies, r.crop_calls, r.crop_images);
                  }
                  eprintln!(
@@ -1318,8 +3757,104 @@ index d3fadc8..8633d7b 100644
                      r.patches,
                      r.ring_bytes >> 20,
                      r.cbuf_bytes >> 20,
+@@ -453,9 +485,52 @@ pub fn run_until(c: &mut Cpu, stop_pc: u64, stop_sp: u64) {
+ #[inline(never)]
+ pub fn call_indirect(c: &mut Cpu, ret: u64) {
+     let sp = c.sp;
++    // Most indirect calls (virtual calls) reach compiled code that returns
++    // straight to `ret`: call it without the dispatch loop.
++    if !crate::prof::on() && !c.halted {
++        let p = c.process();
++        if let Some(f) = p.lookup_compiled_cached(c.pc) {
++            p.stats.count_native();
++            f(c);
++            if c.halted || (c.pc == ret && c.sp >= sp) {
++                return;
++            }
++        }
++    }
+     run_until(c, ret, sp);
+ }
+ 
++/// `call_indirect` from a generated call site whose cache missed.
++#[inline(never)]
++pub fn call_site(c: &mut Cpu, ret: u64, site: u64) {
++    let sp = c.sp;
++    if !crate::prof::on() && !c.halted {
++        let p = c.process();
++        if let Some(i) = p.compiled_index(c.pc) {
++            p.call_sites[site as usize].store(i as u32 + 1, Ordering::Relaxed);
++            p.stats.count_native();
++            (p.entries[i].func)(c);
++            if c.halted || (c.pc == ret && c.sp >= sp) {
++                return;
++            }
++        }
++    }
++    run_until(c, ret, sp);
++}
++
++/// See `abi::kirikae_tail_site`.
++pub fn tail_site(c: &mut Cpu, site: u64) {
++    if crate::prof::on() || c.halted {
++        return;
++    }
++    let p = c.process();
++    if let Some(i) = p.compiled_index(c.pc) {
++        p.call_sites[site as usize].store(i as u32 + 1, Ordering::Relaxed);
++        p.stats.count_native();
++        (p.entries[i].func)(c);
++    }
++}
++
+ pub struct RunOptions {
+     pub capture_output: bool,
+ }
+@@ -515,6 +590,7 @@ pub fn run_executable(exe: &Executable, entries: &'static [Entry], opts: RunOpti
+         stack_size,
+         entries,
+         lookup_cache: (0..LOOKUP_SLOTS).map(|_| AtomicU32::new(0)).collect(),
++        call_sites: (0..crate::abi::CALL_SITES).map(|_| AtomicU32::new(0)).collect(),
+         interp_cache: std::sync::RwLock::new(HashMap::new()),
+         heap: Mutex::new(0),
+         physical: AtomicU64::new(0),
+@@ -540,8 +616,11 @@ pub fn run_executable(exe: &Executable, entries: &'static [Entry], opts: RunOpti
+         start: Instant::now(),
+     }));
+ 
+-    if std::env::var_os("KIRIKAE_STATS").is_some() {
+-        crate::prof::enable();
++    if let Some(v) = std::env::var_os("KIRIKAE_STATS") {
++        // `fps`: frame counts only, without the per-thread profiler's overhead.
++        if v != "fps" {
++            crate::prof::enable();
++        }
+         start_stats(process);
+     }
+     crate::nvn::install(process);
+@@ -625,3 +704,4 @@ pub fn program_main(package: &'static [u8], entries: &'static [Entry]) -> ! {
+         }
+     }
+ }
++
+diff --git a/crates/rt/src/prof.rs b/crates/rt/src/prof.rs
+index e3ed99d..9d74536 100644
+--- a/crates/rt/src/prof.rs
++++ b/crates/rt/src/prof.rs
+@@ -143,6 +143,11 @@ static SIMD_HIST: Mutex<Option<std::collections::HashMap<u32, u64>>> = Mutex::ne
+ pub fn count_simd(word: u32) {
+     if on() {
+         LOCAL.with(|l| l.simd.set(l.simd.get() + 1));
++        // Only take the histogram lock when it is wanted: every guest thread
++        // runs through here.
++        if !SIMD_HIST_ON.load(Ordering::Relaxed) {
++            return;
++        }
+         if let Some(h) = &mut *SIMD_HIST.lock().unwrap() {
+             *h.entry(word).or_default() += 1;
+         }
 diff --git a/crates/rt/src/sched.rs b/crates/rt/src/sched.rs
-index 662e06b..d8dafdc 100644
+index 662e06b..8878d5c 100644
 --- a/crates/rt/src/sched.rs
 +++ b/crates/rt/src/sched.rs
 @@ -12,11 +12,26 @@ pub const POLL_INTERVAL: u32 = 2048;
@@ -1390,7 +3925,15 @@ index 662e06b..d8dafdc 100644
              r.running = true;
          }
          self.publish(&st);
-@@ -738,7 +758,7 @@ mod tests {
+@@ -684,6 +704,7 @@ pub fn spawn(p: &'static Process, thread: Arc<KThread>, setup: impl FnOnce(&mut
+     std::thread::Builder::new().name(format!("guest-{}", thread.id)).stack_size(HOST_STACK).spawn(move || {
+         p.sched.gil.acquire(&thread);
+         let mut c = Cpu::new(p, thread.clone());
++        c.set_tail_limit(HOST_STACK, 32 << 20);
+         c.x[30] = HALT_PC;
+         c.tpidrro_el0 = thread.tls;
+         setup(&mut c);
+@@ -738,7 +759,7 @@ mod tests {
          let mut st = GilState::default();
          for t in threads {
              let seq = st.tick();
@@ -1399,7 +3942,7 @@ index 662e06b..d8dafdc 100644
          }
          st
      }
-@@ -774,6 +794,16 @@ mod tests {
+@@ -774,6 +795,16 @@ mod tests {
          assert_eq!(chosen(&mut st), [Some(3), Some(2), Some(1), None]);
      }
  

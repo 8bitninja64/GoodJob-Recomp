@@ -93,7 +93,8 @@ def main() -> int:
     ap.add_argument("--out", default=str(ROOT / "private" / "kk"))
     ap.add_argument("--profile", default="", help="profile of interpreted code (default: all runs merged)")
     ap.add_argument("--no-plugin", action="store_true")
-    ap.add_argument("--fast-regs", action="store_true", help="Kirikae --fast-regs: guest registers in variables")
+    ap.add_argument("--slow-regs", action="store_true",
+                    help="keep guest registers in memory (Kirikae without --fast-regs); the default --fast-regs is ~15%% faster")
     a = ap.parse_args()
 
     env = toolchain_env()
@@ -117,7 +118,7 @@ def main() -> int:
         as_toml = lambda p: str(p).replace("\\", "/")
         (plugin / "Cargo.toml").write_text(template.replace("{src}", as_toml(ROOT / "plugin" / "src")).replace("{rt}", as_toml(src.resolve() / "crates" / "rt")))
         cmd += ["--plugin", plugin]
-    if a.fast_regs:
+    if not a.slow_regs:
         cmd.append("--fast-regs")
     run(cmd, env=env)
     return 0
