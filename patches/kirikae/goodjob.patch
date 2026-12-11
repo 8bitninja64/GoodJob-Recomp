@@ -1,3 +1,75 @@
+diff --git a/crates/rt/src/display.rs b/crates/rt/src/display.rs
+index 8fdcb21..4bd9753 100644
+--- a/crates/rt/src/display.rs
++++ b/crates/rt/src/display.rs
+@@ -210,7 +210,7 @@ impl ApplicationHandler<Shown> for App {
+         if self.window.is_some() {
+             return;
+         }
+-        let attrs = Window::default_attributes().with_title(&self.title).with_inner_size(LogicalSize::new(1280.0, 720.0));
++        let attrs = Window::default_attributes().with_title(&self.title).with_inner_size(std::env::var("KIRIKAE_WINDOW_SIZE").ok().and_then(|v| v.split_once('x').and_then(|(w, h)| Some(LogicalSize::new(w.trim().parse::<f64>().ok()?, h.trim().parse::<f64>().ok()?)))).unwrap_or(LogicalSize::new(1280.0, 720.0)));
+         let window = match el.create_window(attrs) {
+             Ok(w) => Rc::new(w),
+             Err(e) => {
+diff --git a/crates/rt/src/input.rs b/crates/rt/src/input.rs
+index 267cfae..aa8625f 100644
+--- a/crates/rt/src/input.rs
++++ b/crates/rt/src/input.rs
+@@ -200,13 +200,53 @@ fn scripted() -> Option<PadState> {
+         (std::time::Instant::now(), steps)
+     });
+     let t = start.elapsed().as_secs_f64();
+-    steps.iter().filter(|s| (s.from..s.to).contains(&t)).map(|s| s.pad).reduce(|a, b| PadState {
++    let live = live_steps(t);
++    steps.iter().chain(live.iter()).filter(|s| (s.from..s.to).contains(&t)).map(|s| s.pad).reduce(|a, b| PadState {
+         buttons: a.buttons | b.buttons,
+         left: if b.left != (0, 0) { b.left } else { a.left },
+         right: if b.right != (0, 0) { b.right } else { a.right },
+     })
+ }
+ 
++/// `KIRIKAE_INPUT_FILE`: a file that test drivers append script items to while the game runs. Times in a
++/// line count from the moment the line is read (`0-2:LUP`, `0.5:A`). Lines are read once, as they appear.
++fn live_steps(now: f64) -> Vec<Step> {
++    use std::io::{Read, Seek, SeekFrom};
++    struct Live {
++        path: Option<std::path::PathBuf>,
++        offset: u64,
++        pending: String,
++        steps: Vec<Step>,
++    }
++    static LIVE: std::sync::Mutex<Option<Live>> = std::sync::Mutex::new(None);
++    let mut guard = LIVE.lock().unwrap();
++    let live = guard.get_or_insert_with(|| Live {
++        path: std::env::var_os("KIRIKAE_INPUT_FILE").map(Into::into),
++        offset: 0,
++        pending: String::new(),
++        steps: Vec::new(),
++    });
++    let Some(path) = live.path.clone() else { return Vec::new() };
++    if let Ok(mut f) = std::fs::File::open(&path)
++        && f.seek(SeekFrom::Start(live.offset)).is_ok()
++    {
++        let mut text = String::new();
++        if let Ok(n) = f.read_to_string(&mut text) {
++            live.offset += n as u64;
++            live.pending.push_str(&text);
++        }
++    }
++    while let Some(end) = live.pending.find('\n') {
++        let line: String = live.pending.drain(..=end).collect();
++        match parse_script(line.trim()) {
++            Ok(steps) => live.steps.extend(steps.into_iter().map(|s| Step { from: s.from + now, to: s.to + now, pad: s.pad })),
++            Err(e) => eprintln!("kirikae: KIRIKAE_INPUT_FILE line ignored: {e}"),
++        }
++    }
++    live.steps.retain(|s| s.to > now);
++    live.steps.iter().map(|s| Step { from: s.from, to: s.to, pad: s.pad }).collect()
++}
++
+ pub fn state() -> PadState {
+     let mut s = keyboard();
+     for g in [gamepad::poll(), scripted()].into_iter().flatten() {
 diff --git a/crates/rt/src/services/audio/out.rs b/crates/rt/src/services/audio/out.rs
 index bbe9be7..4b8e56b 100644
 --- a/crates/rt/src/services/audio/out.rs

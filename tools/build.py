@@ -76,7 +76,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--game", default=str(ROOT / "private" / "game"), help="folder with exefs/ and romfs/")
     ap.add_argument("--out", default=str(ROOT / "private" / "kk"))
-    ap.add_argument("--profile", default="", help="a run's game.profile to compile what it interpreted")
+    ap.add_argument("--profile", default="", help="profile of interpreted code (default: all runs merged)")
     ap.add_argument("--no-plugin", action="store_true")
     a = ap.parse_args()
 
@@ -87,8 +87,14 @@ def main() -> int:
     kirikae = Path(env["CARGO_TARGET_DIR"]) / "release" / ("kirikae.exe" if os.name == "nt" else "kirikae")
     env["KIRIKAE_RUNTIME"] = str(src / "crates" / "rt")
     cmd = [kirikae, "build", a.game, "-o", a.out]
-    if a.profile:
-        cmd += ["--profile", a.profile]
+    profile = a.profile
+    if not profile:
+        sys.path.insert(0, str(ROOT / "tools"))
+        from merge_profiles import merge
+        if (ROOT / "private" / "runs").exists():
+            profile = str(merge())
+    if profile:
+        cmd += ["--profile", profile]
     if not a.no_plugin and (ROOT / "plugin" / "Cargo.toml").exists():
         cmd += ["--plugin", ROOT / "plugin"]
     run(cmd, env=env)
