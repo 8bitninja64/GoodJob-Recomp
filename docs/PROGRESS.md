@@ -15,3 +15,8 @@ Milestones: discovered ✔ lifted ✔ compiled ✔ linked ✔ booted ✔ menu �
 - Profile-guided rebuild (`tools/build.py --profile private/runs/in2/game.profile`): interpreted calls 59 M → 12 k per 150 s run; 100 fps uncapped in a cutscene-heavy stretch.
 - Audio: the game (FMOD) plays through `audout:u`, not `audren`. Kirikae's WAV dump only covered audren; `patches/kirikae/goodjob.patch` adds `KIRIKAE_AUDIO_DUMP` to audout. Run au1/au2: non-silent signal through title (RMS ~700), menu/cutscene (RMS 1100–2800, peaks to 21k), level 1 (RMS ~550 steady); silences only during loads.
 - Run au2: scripted stick input moves the character around level 1, the camera follows, context prompts (HOLD, PICK UP, UNPLUG) and the hold-to-exit "TO MAIN MENU" bar appear. **Gameplay input works.**
+
+### Save data fix
+- Symptom: after finishing the tutorial, a new start replayed the intro. The SaveFile was 3 × 18 966 bytes: zeros, then the JSON twice.
+- Cause (Kirikae runtime): `fs/IFile` Write treated Horizon's `OpenMode_AllowAppend` as POSIX append and always wrote at the end of the file. On Horizon that flag only allows a write to grow the file; data still goes at the requested offset. Unity opens the save with Write|AllowAppend, resizes it and writes at 0, so each save was appended and the game read zeros at offset 0.
+- Fix in `patches/kirikae/goodjob.patch`: writes always go to their offset. Verified: repaired save loads straight to the floor select (no intro), and the game rewrites it in place (18 965 bytes, JSON at offset 0).

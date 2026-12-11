@@ -98,3 +98,27 @@ index bbe9be7..4b8e56b 100644
              next += Duration::from_secs_f64(frames.len() as f64 / f64::from(SAMPLE_RATE));
              std::thread::sleep(next.saturating_duration_since(Instant::now()));
              let mut s = out.state.lock().unwrap();
+diff --git a/crates/rt/src/services/fs.rs b/crates/rt/src/services/fs.rs
+index a494825..9c86022 100644
+--- a/crates/rt/src/services/fs.rs
++++ b/crates/rt/src/services/fs.rs
+@@ -418,6 +418,7 @@ impl Service for HostFs {
+ 
+ struct HostFile {
+     file: Mutex<File>,
++    #[allow(dead_code)] // OpenMode_AllowAppend: kept for reference, writes always go to their offset
+     append: bool,
+ }
+ 
+@@ -442,8 +443,9 @@ impl Service for HostFile {
+                 let (offset, size) = (req.u64(8), req.u64(16));
+                 let Some(a) = req.a.first() else { return Reply::err(OUT_OF_RANGE) };
+                 let data = p.memory.read(a.addr, size.min(a.size)).unwrap_or_default();
+-                let at = if self.append { SeekFrom::End(0) } else { SeekFrom::Start(offset) };
+-                io_result(f.seek(at).and_then(|_| f.write_all(&data)))
++                // Horizon's OpenMode_AllowAppend only lets a write grow the file: the data still goes at
++                // `offset`. It is not POSIX append mode, so writes are never redirected to the end.
++                io_result(f.seek(SeekFrom::Start(offset)).and_then(|_| f.write_all(&data)))
+             }
+             2 => io_result(f.flush()),
+             3 => io_result(f.set_len(req.u64(0))),
