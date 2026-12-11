@@ -1,5 +1,5 @@
 diff --git a/crates/rt/src/display.rs b/crates/rt/src/display.rs
-index 8fdcb21..4bd9753 100644
+index 8fdcb21..baa2f79 100644
 --- a/crates/rt/src/display.rs
 +++ b/crates/rt/src/display.rs
 @@ -210,7 +210,7 @@ impl ApplicationHandler<Shown> for App {
@@ -11,6 +11,20 @@ index 8fdcb21..4bd9753 100644
          let window = match el.create_window(attrs) {
              Ok(w) => Rc::new(w),
              Err(e) => {
+@@ -332,3 +332,13 @@ impl App {
+         }
+     }
+ }
++
++/// Display resolution reported to the guest (docked default 1920x1080);
++/// `KIRIKAE_DISPLAY_RES=WxH` overrides it for games that size their buffers from it.
++pub fn guest_display_size(default: (u32, u32)) -> (u32, u32) {
++    crate::env_var!("KIRIKAE_DISPLAY_RES")
++        .and_then(|v| v.to_str())
++        .and_then(|v| v.split_once('x'))
++        .and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?)))
++        .unwrap_or(default)
++}
 diff --git a/crates/rt/src/gpu/mod.rs b/crates/rt/src/gpu/mod.rs
 index b4cf8ba..2b3c36d 100644
 --- a/crates/rt/src/gpu/mod.rs
@@ -40,11 +54,195 @@ index b4cf8ba..2b3c36d 100644
                  let (start, size) = Self::block_rows(block_height_log2, width, y, lines);
                  gpu.cpu_access(base + start, size);
                  let surface = gpu.bytes(mem, base + start, size)?;
+diff --git a/crates/rt/src/gpu/vulkan/draw.rs b/crates/rt/src/gpu/vulkan/draw.rs
+index a65150b..060129c 100644
+--- a/crates/rt/src/gpu/vulkan/draw.rs
++++ b/crates/rt/src/gpu/vulkan/draw.rs
+@@ -239,6 +239,10 @@ impl Renderer {
+             .chain(targets.iter().flatten().map(|(k, _)| (k.width, k.height)))
+             .chain(depth.iter().map(|k| (k.width, k.height)))
+             .fold((u32::MAX, u32::MAX), |e, (w, h)| (e.0.min(w), e.1.min(h)));
++        // Resolution scaling: every attachment of a pass shares one scale (screen-sized targets and their depth).
++        let rs = targets.iter().flatten().map(|(k, _)| *k).chain(depth).map(|k| self.scale_of(k)).min().unwrap_or(1);
++        let guest_extent = extent;
++        let extent = (extent.0 * rs, extent.1 * rs);
+ 
+         let mut attribute_types = [Kind::Float; 32];
+         let mut attr_formats = [None; 32];
+@@ -471,7 +475,8 @@ impl Renderer {
+             let sy = f32::from_bits(regs[reg::VIEWPORT_SCALE + 1]);
+             let ox = f32::from_bits(regs[reg::VIEWPORT_SCALE + 3]);
+             let oy = f32::from_bits(regs[reg::VIEWPORT_SCALE + 4]);
+-            let viewport = vk::Viewport { x: ox - sx, y: oy - sy, width: 2.0 * sx, height: 2.0 * sy, min_depth: 0.0, max_depth: 1.0 };
++            let fs_ = rs as f32;
++            let viewport = vk::Viewport { x: (ox - sx) * fs_, y: (oy - sy) * fs_, width: 2.0 * sx * fs_, height: 2.0 * sy * fs_, min_depth: 0.0, max_depth: 1.0 };
+             let viewport = if viewport.width == 0.0 {
+                 vk::Viewport { x: 0.0, y: 0.0, width: extent.0 as f32, height: extent.1 as f32, min_depth: 0.0, max_depth: 1.0 }
+             } else {
+@@ -482,8 +487,8 @@ impl Renderer {
+             }
+             let scissor = if regs[reg::SCISSOR] & 1 == 1 {
+                 let (h, v) = (regs[reg::SCISSOR + 1], regs[reg::SCISSOR + 2]);
+-                let (x0, x1) = ((h & 0xffff).min(extent.0), (h >> 16).min(extent.0));
+-                let (y0, y1) = ((v & 0xffff).min(extent.1), (v >> 16).min(extent.1));
++                let (x0, x1) = ((h & 0xffff).min(guest_extent.0) * rs, (h >> 16).min(guest_extent.0) * rs);
++                let (y0, y1) = ((v & 0xffff).min(guest_extent.1) * rs, (v >> 16).min(guest_extent.1) * rs);
+                 vk::Rect2D { offset: vk::Offset2D { x: x0 as i32, y: y0 as i32 }, extent: vk::Extent2D { width: x1.saturating_sub(x0), height: y1.saturating_sub(y0) } }
+             } else {
+                 vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: extent.0, height: extent.1 } }
+diff --git a/crates/rt/src/gpu/vulkan/images.rs b/crates/rt/src/gpu/vulkan/images.rs
+index aa608c4..8bf440b 100644
+--- a/crates/rt/src/gpu/vulkan/images.rs
++++ b/crates/rt/src/gpu/vulkan/images.rs
+@@ -31,6 +31,8 @@ pub struct Image {
+     pub(super) drawn: Option<u64>,
+     pub(super) cleared: Option<u64>,
+     pub(super) clear_streak: u32,
++    /// Host pixels per guest pixel on each axis (resolution scaling); 1 for most images.
++    pub(super) scale: u32,
+ }
+ 
+ impl Image {
+@@ -85,6 +87,7 @@ impl Renderer {
+         } else {
+             usage
+         };
++        let scale = std::mem::replace(&mut self.scale_hint, 1).max(1);
+         let flags = if layers >= 6 && layers.is_multiple_of(6) && key.width == key.height {
+             vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::CUBE_COMPATIBLE
+         } else {
+@@ -94,7 +97,7 @@ impl Renderer {
+             .flags(flags)
+             .image_type(vk::ImageType::TYPE_2D)
+             .format(key.format)
+-            .extent(vk::Extent3D { width: key.width.max(1), height: key.height.max(1), depth: 1 })
++            .extent(vk::Extent3D { width: key.width.max(1) * scale, height: key.height.max(1) * scale, depth: 1 })
+             .mip_levels(levels.max(1))
+             .array_layers(layers.max(1))
+             .samples(vk::SampleCountFlags::TYPE_1)
+@@ -121,7 +124,7 @@ impl Renderer {
+             self.device.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &barrier);
+         }
+         self.clock += 1;
+-        self.images.insert(key, Image { image, memory, views: HashMap::default(), levels: levels.max(1), layers: layers.max(1), gpu_dirty: false, stamp: self.clock, source: None, drawn: None, cleared: None, clear_streak: 0 });
++        self.images.insert(key, Image { image, memory, views: HashMap::default(), levels: levels.max(1), layers: layers.max(1), gpu_dirty: false, stamp: self.clock, source: None, drawn: None, cleared: None, clear_streak: 0, scale });
+         if key.cpu & DERIVED == 0 {
+             self.generation += 1;
+             self.forget_textures(key.cpu, layers > 1);
+@@ -252,10 +255,15 @@ impl Renderer {
+                     .image_extent(vk::Extent3D { width: *w, height: *h, depth: 1 }),
+             );
+         }
+-        let image = self.images[&key].image;
++        let layers = levels.len().div_ceil(per_layer.max(1)) as u32;
++        let stand_in = if self.scale_of(key) > 1 { self.scaled_upload_begin(key, layers) } else { None };
++        let image = stand_in.map_or(self.images[&key].image, |s| s.0);
+         self.barrier();
+         unsafe { self.device.cmd_copy_buffer_to_image(self.cmd, self.ring.buffer, image, vk::ImageLayout::GENERAL, &regions) };
+         self.barrier();
++        if let Some(s) = stand_in {
++            self.scaled_upload_end(key, layers, s);
++        }
+         self.stats.uploads += 1;
+         self.clock += 1;
+         self.images.get_mut(&key).unwrap().stamp = self.clock;
+@@ -265,7 +273,11 @@ impl Renderer {
+     pub fn surface_image(&mut self, gpu: &Gpu, mem: &GuestMemory, s: &Surface, upload: bool) -> Option<(ImageKey, ColorFormat)> {
+         let fmt = formats::color_target(s.format)?;
+         let cpu = gpu.translate(s.va)?;
++        if s.pitch.is_none() && self.scalable(s.width, s.height) {
++            self.scale_hint = self.res_scale;
++        }
+         let (key, created) = self.target_image(cpu, fmt.vk, s.width, s.height)?;
++        self.scale_hint = 1;
+         if created && upload && key.width == s.width && key.height == s.height
+             && let Some(data) = read_surface(gpu, mem, s, fmt.bytes) {
+                 self.upload(key, &[(s.width, s.height, data)]);
+@@ -328,7 +340,12 @@ impl Renderer {
+         if w == 0 || h == 0 {
+             return None;
+         }
+-        Some(self.target_image(cpu, format, w, h)?.0)
++        if self.scalable(w, h) {
++            self.scale_hint = self.res_scale;
++        }
++        let key = self.target_image(cpu, format, w, h).map(|t| t.0);
++        self.scale_hint = 1;
++        key
+     }
+ 
+     pub fn clear_depth(&mut self, gpu: &Gpu, regs: &[u32], depth: bool, stencil: bool) {
+@@ -345,6 +362,7 @@ impl Renderer {
+             return;
+         }
+         let Some(area) = clear_area(regs, key) else { return };
++        let area = area.map(|r| scale_rect(r, self.scale_of(key)));
+         self.begin();
+         self.end_rendering();
+         let depth = f32::from_bits(regs[0x364]).clamp(0.0, 1.0);
+@@ -388,6 +406,7 @@ impl Renderer {
+     pub fn clear(&mut self, gpu: &Gpu, mem: &GuestMemory, regs: &[u32], s: &Surface, color: [u32; 4]) {
+         let Some((key, fmt)) = self.surface_image(gpu, mem, s, false) else { return };
+         let Some(area) = clear_area(regs, key) else { return };
++        let area = area.map(|r| scale_rect(r, self.scale_of(key)));
+         self.begin();
+         self.end_rendering();
+         let value = match fmt.kind {
+@@ -444,7 +463,8 @@ impl Renderer {
+         self.begin();
+         self.end_rendering();
+         let sub = vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+-        let clamp = |v: f32, max: u32| (v.round() as i32).clamp(0, max as i32);
++        let (ss, ds) = (self.scale_of(sk) as f32, self.scale_of(dk) as i32);
++        let clamp = |v: f32, max: u32| ((v * ss).round() as i32).clamp(0, (max as f32 * ss) as i32);
+         let region = [vk::ImageBlit::default()
+             .src_subresource(sub)
+             .src_offsets([
+@@ -453,8 +473,8 @@ impl Renderer {
+             ])
+             .dst_subresource(sub)
+             .dst_offsets([
+-                vk::Offset3D { x: dst_rect[0].clamp(0, dst.width as i32), y: dst_rect[1].clamp(0, dst.height as i32), z: 0 },
+-                vk::Offset3D { x: dst_rect[2].clamp(0, dst.width as i32), y: dst_rect[3].clamp(0, dst.height as i32), z: 1 },
++                vk::Offset3D { x: dst_rect[0].clamp(0, dst.width as i32) * ds, y: dst_rect[1].clamp(0, dst.height as i32) * ds, z: 0 },
++                vk::Offset3D { x: dst_rect[2].clamp(0, dst.width as i32) * ds, y: dst_rect[3].clamp(0, dst.height as i32) * ds, z: 1 },
+             ])];
+         let (si, di) = (self.images[&sk].image, self.images[&dk].image);
+         let filter = if linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
+@@ -557,6 +577,10 @@ pub(super) fn same_class(a: vk::Format, b: vk::Format) -> bool {
+ const CLEAR_FLAGS: usize = 0x43e;
+ const CLEAR_SCISSOR: u32 = 0x100;
+ 
++fn scale_rect(r: vk::Rect2D, s: u32) -> vk::Rect2D {
++    vk::Rect2D { offset: vk::Offset2D { x: r.offset.x * s as i32, y: r.offset.y * s as i32 }, extent: vk::Extent2D { width: r.extent.width * s, height: r.extent.height * s } }
++}
++
+ fn clear_area(regs: &[u32], key: ImageKey) -> Option<Option<vk::Rect2D>> {
+     if regs[CLEAR_FLAGS] & CLEAR_SCISSOR == 0 || regs[reg::SCISSOR] & 1 == 0 {
+         return Some(None);
 diff --git a/crates/rt/src/gpu/vulkan/mod.rs b/crates/rt/src/gpu/vulkan/mod.rs
-index 98d04f4..c711251 100644
+index 98d04f4..66cf7c3 100644
 --- a/crates/rt/src/gpu/vulkan/mod.rs
 +++ b/crates/rt/src/gpu/vulkan/mod.rs
-@@ -153,6 +153,7 @@ pub struct RenderStats {
+@@ -22,6 +22,7 @@ mod textures;
+ mod tiling;
+ mod volumes;
+ mod lines;
++mod scale;
+ 
+ pub use images::{Surface, color_surface};
+ pub use present::Presented;
+@@ -88,6 +89,9 @@ pub struct Renderer {
+     readback: Option<(vk::Buffer, vk::DeviceMemory, u64, *mut u8)>,
+     readback_coherent: bool,
+     anisotropy: bool,
++    res_scale: u32,
++    scale_hint: u32,
++    full_readback: bool,
+     shader_writes: HashMap<u64, bool>,
+     skip_noop: bool,
+     depth_clamp: bool,
+@@ -153,6 +157,7 @@ pub struct RenderStats {
      pub batches: u64,
      pub waits: u64,
      pub resolves: u64,
@@ -52,7 +250,17 @@ index 98d04f4..c711251 100644
      pub patches: u64,
      pub crop_images: u64,
      pub written_back: u64,
-@@ -527,4 +528,9 @@ impl Renderer {
+@@ -470,6 +475,9 @@ impl Renderer {
+             readback: None,
+             readback_coherent: true,
+             anisotropy: supported.sampler_anisotropy == vk::TRUE,
++            res_scale: scale::configured(),
++            scale_hint: 1,
++            full_readback: false,
+             shader_writes: HashMap::default(),
+             skip_noop: crate::env_var!("KIRIKAE_KEEP_NOOP_DRAWS").is_none(),
+             depth_clamp: supported.depth_clamp == vk::TRUE,
+@@ -527,4 +535,9 @@ impl Renderer {
      fn at(&self, cpu: u64) -> &[ImageKey] {
          self.by_cpu.get(&cpu).map_or(&[], |v| v.as_slice())
      }
@@ -62,8 +270,45 @@ index 98d04f4..c711251 100644
 +        self.at(cpu).iter().map(|k| (k.format, k.width, k.height, self.images[k].gpu_dirty)).collect()
 +    }
  }
+diff --git a/crates/rt/src/gpu/vulkan/present.rs b/crates/rt/src/gpu/vulkan/present.rs
+index d6621bb..5fc77ca 100644
+--- a/crates/rt/src/gpu/vulkan/present.rs
++++ b/crates/rt/src/gpu/vulkan/present.rs
+@@ -77,9 +77,16 @@ impl Renderer {
+             .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+             .image(target)
+             .subresource_range(range)];
+-        let (w, h) = (width.min(key.width) as i32, height.min(key.height) as i32);
+-        let (x0, x1) = if flip_h { (extent.width as i32, 0) } else { (0, extent.width as i32) };
+-        let (y0, y1) = if flip_v { (extent.height as i32, 0) } else { (0, extent.height as i32) };
++        let s = self.scale_of(key);
++        let (w, h) = ((width.min(key.width) * s) as i32, (height.min(key.height) * s) as i32);
++        // KIRIKAE_KEEP_ASPECT=1: fit the picture inside the window with black bars instead of stretching it.
++        let keep = crate::env_var!("KIRIKAE_KEEP_ASPECT").is_some_and(|v| v != "0") && w > 0 && h > 0;
++        let (ew, eh) = (extent.width as i64, extent.height as i64);
++        let (bw, bh) = if !keep { (ew, eh) } else if ew * h as i64 > eh * w as i64 { (eh * w as i64 / h as i64, eh) } else { (ew, ew * h as i64 / w as i64) };
++        let (bx, by) = (((ew - bw) / 2) as i32, ((eh - bh) / 2) as i32);
++        let bars = (bw, bh) != (ew, eh);
++        let (x0, x1) = if flip_h { (bx + bw as i32, bx) } else { (bx, bx + bw as i32) };
++        let (y0, y1) = if flip_v { (by + bh as i32, by) } else { (by, by + bh as i32) };
+         let sub = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+         let region = [vk::ImageBlit::default()
+             .src_subresource(sub)
+@@ -97,6 +104,12 @@ impl Renderer {
+         unsafe {
+             let d = &self.device;
+             d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &to_dst);
++            if bars {
++                let black = vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] };
++                d.cmd_clear_color_image(self.cmd, target, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &black, &[range]);
++                let after = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
++                d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &after, &[], &[]);
++            }
+             d.cmd_blit_image(self.cmd, source, vk::ImageLayout::GENERAL, target, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region, vk::Filter::LINEAR);
+             if let Some(buffer) = readback {
+                 let to_src = [vk::ImageMemoryBarrier::default()
 diff --git a/crates/rt/src/gpu/vulkan/readback.rs b/crates/rt/src/gpu/vulkan/readback.rs
-index 038ef74..0b82afd 100644
+index 038ef74..db8bf5d 100644
 --- a/crates/rt/src/gpu/vulkan/readback.rs
 +++ b/crates/rt/src/gpu/vulkan/readback.rs
 @@ -24,6 +24,34 @@ impl Renderer {
@@ -101,6 +346,314 @@ index 038ef74..0b82afd 100644
      pub(super) fn read_image(&mut self, key: ImageKey) -> Option<Vec<u32>> {
          let start = std::time::Instant::now();
          let r = self.read_image_inner(key);
+@@ -38,14 +66,18 @@ impl Renderer {
+ 
+     pub(super) fn read_raw(&mut self, key: ImageKey, layers: u32) -> Option<Vec<u8>> {
+         let bpp = bytes_per_pixel(key.format)?;
+-        let size = (key.width * key.height * bpp) as u64 * layers as u64;
++        let full = if self.full_readback { self.scale_of(key) } else { 1 };
++        let size = (key.width * full * key.height * full * bpp) as u64 * layers as u64;
+         let (buffer, ptr) = self.readback_buffer(size)?;
+         self.begin();
+         self.end_rendering();
+         let region = [vk::BufferImageCopy::default()
+             .image_subresource(vk::ImageSubresourceLayers { aspect_mask: aspect_of(key.format) & !vk::ImageAspectFlags::STENCIL, mip_level: 0, base_array_layer: 0, layer_count: layers })
+-            .image_extent(vk::Extent3D { width: key.width, height: key.height, depth: 1 })];
+-        let image = self.images[&key].image;
++            .image_extent(vk::Extent3D { width: key.width * full, height: key.height * full, depth: 1 })];
++        let image = match if full > 1 { None } else { self.downscaled(key, layers) } {
++            Some(small) => small,
++            None => self.images[&key].image,
++        };
+         unsafe { self.device.cmd_copy_image_to_buffer(self.cmd, image, vk::ImageLayout::GENERAL, buffer, &region) };
+         self.barrier();
+         self.finish();
+@@ -69,7 +101,12 @@ impl Renderer {
+             .collect();
+         for key in keys {
+             let layers = if crate::env_var!("KIRIKAE_TARGET_DUMP_RAW").is_some() { self.images[&key].layers } else { 1 };
+-            let Some(raw) = self.read_raw(key, layers) else { continue };
++            self.full_readback = crate::env_var!("KIRIKAE_TARGET_DUMP_FULL").is_some();
++            let raw = self.read_raw(key, layers);
++            self.full_readback = false;
++            let Some(raw) = raw else { continue };
++            let s = if crate::env_var!("KIRIKAE_TARGET_DUMP_FULL").is_some() { self.scale_of(key) } else { 1 };
++            let key = ImageKey { width: key.width * s, height: key.height * s, ..key };
+             if crate::env_var!("KIRIKAE_TARGET_DUMP_RAW").is_some() {
+                 let name = format!("f{tag:06}_{:x}_{:?}_{}x{}.raw", key.cpu, key.format, key.width, key.height);
+                 let _ = std::fs::write(dir.join(name), &raw);
+diff --git a/crates/rt/src/gpu/vulkan/scale.rs b/crates/rt/src/gpu/vulkan/scale.rs
+new file mode 100644
+index 0000000..689cac3
+--- /dev/null
++++ b/crates/rt/src/gpu/vulkan/scale.rs
+@@ -0,0 +1,150 @@
++//! Resolution scaling (`KIRIKAE_RES_SCALE=N`, 1..=8): render targets the size of the screen, or an
++//! exact fraction of it, are created N times larger on the host. Guest-visible sizes stay as the game set
++//! them; viewports, scissors, clears, copies, uploads and readbacks convert at the edges.
++
++use ash::vk;
++
++use super::images::{ImageKey, aspect_of};
++use super::submit::Garbage;
++use super::{Renderer, find_memory};
++
++pub(super) fn configured() -> u32 {
++    crate::env_var!("KIRIKAE_RES_SCALE").and_then(|v| v.to_str()).and_then(|v| v.trim().parse().ok()).unwrap_or(1u32).clamp(1, 8)
++}
++
++impl Renderer {
++    pub(super) fn scale_of(&self, key: ImageKey) -> u32 {
++        self.images.get(&key).map_or(1, |i| i.scale)
++    }
++
++    /// True for render target sizes worth scaling: the docked screen or an exact power-of-two fraction of it
++    /// (bloom and blur chains), give or take the rounding of odd halves.
++    pub(super) fn scalable(&self, width: u32, height: u32) -> bool {
++        if self.res_scale <= 1 {
++            return false;
++        }
++        let (sw, sh) = crate::display::guest_display_size((1920, 1080));
++        (0..5).any(|k| {
++            let d = 1u32 << k;
++            (sw / d).abs_diff(width) <= 1 && (sh / d).abs_diff(height) <= 1 && width >= 64
++        })
++    }
++
++    /// One temporary unscaled image of `format`, not tracked as guest memory; freed through the garbage list.
++    fn scratch_image(&mut self, format: vk::Format, width: u32, height: u32, layers: u32) -> Option<(vk::Image, vk::DeviceMemory)> {
++        let info = vk::ImageCreateInfo::default()
++            .image_type(vk::ImageType::TYPE_2D)
++            .format(format)
++            .extent(vk::Extent3D { width: width.max(1), height: height.max(1), depth: 1 })
++            .mip_levels(1)
++            .array_layers(layers.max(1))
++            .samples(vk::SampleCountFlags::TYPE_1)
++            .tiling(vk::ImageTiling::OPTIMAL)
++            .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST)
++            .initial_layout(vk::ImageLayout::UNDEFINED);
++        let image = unsafe { self.device.create_image(&info, None).ok()? };
++        let req = unsafe { self.device.get_image_memory_requirements(image) };
++        let ty = find_memory(&self.mem_props, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
++        let memory = unsafe { self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty), None).ok()? };
++        unsafe { self.device.bind_image_memory(image, memory, 0).ok()? };
++        let barrier = [vk::ImageMemoryBarrier::default()
++            .old_layout(vk::ImageLayout::UNDEFINED)
++            .new_layout(vk::ImageLayout::GENERAL)
++            .image(image)
++            .subresource_range(vk::ImageSubresourceRange { aspect_mask: aspect_of(format), base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: vk::REMAINING_ARRAY_LAYERS })
++            .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
++        unsafe {
++            self.device.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &barrier);
++        }
++        Some((image, memory))
++    }
++
++    fn drop_scratch(&mut self, image: vk::Image, memory: vk::DeviceMemory) {
++        self.garbage.push(Garbage::Image { image, memory, views: Vec::new() });
++    }
++
++    fn filter_for(format: vk::Format) -> vk::Filter {
++        let int = matches!(
++            format,
++            vk::Format::R8_UINT | vk::Format::R8_SINT | vk::Format::R16_UINT | vk::Format::R16_SINT | vk::Format::R32_UINT | vk::Format::R32_SINT
++                | vk::Format::R8G8_UINT | vk::Format::R16G16_UINT | vk::Format::R32G32_UINT | vk::Format::R8G8B8A8_UINT | vk::Format::R8G8B8A8_SINT
++                | vk::Format::R16G16B16A16_UINT | vk::Format::R16G16B16A16_SINT | vk::Format::R32G32B32A32_UINT | vk::Format::R32G32B32A32_SINT
++                | vk::Format::A2B10G10R10_UINT_PACK32
++        );
++        if int || aspect_of(format) != vk::ImageAspectFlags::COLOR { vk::Filter::NEAREST } else { vk::Filter::LINEAR }
++    }
++
++    /// Copies a `width`x`height` (guest pixels) region between two images that may have different scales.
++    #[allow(clippy::too_many_arguments)]
++    pub(super) fn copy_scaled(&mut self, src: ImageKey, src_sub: vk::ImageSubresourceLayers, from: (i32, i32), dst: ImageKey, dst_sub: vk::ImageSubresourceLayers, to: (i32, i32), width: u32, height: u32) {
++        let (ss, ds) = (self.scale_of(src), self.scale_of(dst));
++        let (si, di) = (self.images[&src].image, self.images[&dst].image);
++        if ss == ds {
++            let s = ss as i32;
++            let region = [vk::ImageCopy::default()
++                .src_subresource(src_sub)
++                .src_offset(vk::Offset3D { x: from.0 * s, y: from.1 * s, z: 0 })
++                .dst_subresource(dst_sub)
++                .dst_offset(vk::Offset3D { x: to.0 * s, y: to.1 * s, z: 0 })
++                .extent(vk::Extent3D { width: width * ss, height: height * ss, depth: 1 })];
++            unsafe { self.device.cmd_copy_image(self.cmd, si, vk::ImageLayout::GENERAL, di, vk::ImageLayout::GENERAL, &region) };
++            return;
++        }
++        let (ss, ds, w, h) = (ss as i32, ds as i32, width as i32, height as i32);
++        let region = [vk::ImageBlit::default()
++            .src_subresource(src_sub)
++            .src_offsets([vk::Offset3D { x: from.0 * ss, y: from.1 * ss, z: 0 }, vk::Offset3D { x: (from.0 + w) * ss, y: (from.1 + h) * ss, z: 1 }])
++            .dst_subresource(dst_sub)
++            .dst_offsets([vk::Offset3D { x: to.0 * ds, y: to.1 * ds, z: 0 }, vk::Offset3D { x: (to.0 + w) * ds, y: (to.1 + h) * ds, z: 1 }])];
++        let filter = Self::filter_for(src.format);
++        unsafe { self.device.cmd_blit_image(self.cmd, si, vk::ImageLayout::GENERAL, di, vk::ImageLayout::GENERAL, &region, filter) };
++    }
++
++    /// Before an upload of guest-sized data into a scaled image: an unscaled stand-in to upload into.
++    pub(super) fn scaled_upload_begin(&mut self, key: ImageKey, layers: u32) -> Option<(vk::Image, vk::DeviceMemory)> {
++        self.scratch_image(key.format, key.width, key.height, layers)
++    }
++
++    /// After that upload: stretch the stand-in over the scaled image and free it.
++    pub(super) fn scaled_upload_end(&mut self, key: ImageKey, layers: u32, stand_in: (vk::Image, vk::DeviceMemory)) {
++        let s = self.scale_of(key) as i32;
++        let aspect = aspect_of(key.format);
++        let sub = vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: layers.max(1) };
++        let (w, h) = (key.width as i32, key.height as i32);
++        let region = [vk::ImageBlit::default()
++            .src_subresource(sub)
++            .src_offsets([vk::Offset3D::default(), vk::Offset3D { x: w, y: h, z: 1 }])
++            .dst_subresource(sub)
++            .dst_offsets([vk::Offset3D::default(), vk::Offset3D { x: w * s, y: h * s, z: 1 }])];
++        let di = self.images[&key].image;
++        self.barrier();
++        unsafe { self.device.cmd_blit_image(self.cmd, stand_in.0, vk::ImageLayout::GENERAL, di, vk::ImageLayout::GENERAL, &region, vk::Filter::NEAREST) };
++        self.barrier();
++        self.drop_scratch(stand_in.0, stand_in.1);
++    }
++
++    /// For a readback of a scaled image: an unscaled copy of it (box filtered colour, nearest depth),
++    /// valid until the next submit's garbage collection. None when `key` is not scaled.
++    pub(super) fn downscaled(&mut self, key: ImageKey, layers: u32) -> Option<vk::Image> {
++        let s = self.scale_of(key) as i32;
++        if s <= 1 {
++            return None;
++        }
++        self.begin();
++        self.end_rendering();
++        let (image, memory) = self.scratch_image(key.format, key.width, key.height, layers)?;
++        let sub = vk::ImageSubresourceLayers { aspect_mask: aspect_of(key.format), mip_level: 0, base_array_layer: 0, layer_count: layers.max(1) };
++        let (w, h) = (key.width as i32, key.height as i32);
++        let region = [vk::ImageBlit::default()
++            .src_subresource(sub)
++            .src_offsets([vk::Offset3D::default(), vk::Offset3D { x: w * s, y: h * s, z: 1 }])
++            .dst_subresource(sub)
++            .dst_offsets([vk::Offset3D::default(), vk::Offset3D { x: w, y: h, z: 1 }])];
++        let si = self.images[&key].image;
++        self.barrier();
++        unsafe { self.device.cmd_blit_image(self.cmd, si, vk::ImageLayout::GENERAL, image, vk::ImageLayout::GENERAL, &region, Self::filter_for(key.format)) };
++        self.barrier();
++        self.drop_scratch(image, memory);
++        Some(image)
++    }
++}
+diff --git a/crates/rt/src/gpu/vulkan/textures.rs b/crates/rt/src/gpu/vulkan/textures.rs
+index 69e549f..bc4963e 100644
+--- a/crates/rt/src/gpu/vulkan/textures.rs
++++ b/crates/rt/src/gpu/vulkan/textures.rs
+@@ -305,6 +305,7 @@ impl Renderer {
+                     self.retired.push(k);
+                 }
+             }
++            self.scale_hint = self.scale_of(src);
+             self.create_image(key, 1, 1).map_err(|e| format!("image: {e:?}"))?;
+             self.stats.crop_images += 1;
+         }
+@@ -312,10 +313,8 @@ impl Renderer {
+         self.begin();
+         self.end_rendering();
+         let sub = vk::ImageSubresourceLayers { aspect_mask: aspect_of(src.format), mip_level: 0, base_array_layer: 0, layer_count: 1 };
+-        let region = [vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D { width, height, depth: 1 })];
+-        let (si, di) = (self.images[&src].image, self.images[&key].image);
+         self.barrier();
+-        unsafe { self.device.cmd_copy_image(self.cmd, si, vk::ImageLayout::GENERAL, di, vk::ImageLayout::GENERAL, &region) };
++        self.copy_scaled(src, sub, (0, 0), key, sub, (0, 0), width, height);
+         self.barrier();
+         self.clock += 1;
+         self.images.get_mut(&key).unwrap().stamp = self.clock;
+@@ -335,17 +334,22 @@ impl Renderer {
+         if self.images.get(&key).is_some_and(|i| i.levels != levels || i.layers != layers) {
+             self.destroy_image(key);
+         }
++        if self.images.get(&key).is_some_and(|i| i.scale != self.scale_of(src)) {
++            self.destroy_image(key);
++        }
+         if !self.images.contains_key(&key) {
++            self.scale_hint = self.scale_of(src);
+             self.create_image(key, levels, layers).map_err(|e| format!("image: {e:?}"))?;
+         }
+         self.stats.crop_copies += 1;
+         self.begin();
+         self.end_rendering();
+         let aspect = aspect_of(src.format);
++        let fs = self.scale_of(src);
+         let regions: Vec<vk::ImageCopy> = (0..levels)
+             .map(|m| {
+                 let sub = vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: m, base_array_layer: 0, layer_count: layers };
+-                vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D { width: (src.width >> m).max(1), height: (src.height >> m).max(1), depth: 1 })
++                vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D { width: ((src.width * fs) >> m).max(1), height: ((src.height * fs) >> m).max(1), depth: 1 })
+             })
+             .collect();
+         let (si, di) = (self.images[&src].image, self.images[&key].image);
+@@ -367,11 +371,16 @@ impl Renderer {
+         if self.images.get(&key).is_some_and(|i| i.layers != layers) {
+             self.destroy_image(key);
+         }
++        if self.images.get(&key).is_some_and(|i| i.scale != self.scale_of(src)) {
++            self.destroy_image(key);
++        }
+         if !self.images.contains_key(&key) {
++            self.scale_hint = self.scale_of(src);
+             self.create_image(key, 1, layers).map_err(|e| format!("image: {e:?}"))?;
+         }
++        let ts = self.scale_of(src);
+         let bytes = bytes_per_pixel(format).ok_or("depth copy format")? as u64;
+-        let size = src.width as u64 * src.height as u64 * layers as u64 * bytes;
++        let size = (src.width * ts) as u64 * (src.height * ts) as u64 * layers as u64 * bytes;
+         self.begin();
+         self.end_rendering();
+         let offset = self.ring_alloc(size, 16).ok_or("depth copy too large")?.0;
+@@ -379,7 +388,7 @@ impl Renderer {
+             [vk::BufferImageCopy::default()
+                 .buffer_offset(offset)
+                 .image_subresource(vk::ImageSubresourceLayers { aspect_mask, mip_level: 0, base_array_layer: 0, layer_count: layers })
+-                .image_extent(vk::Extent3D { width: src.width, height: src.height, depth: 1 })]
++                .image_extent(vk::Extent3D { width: src.width * ts, height: src.height * ts, depth: 1 })]
+         };
+         let (si, di, buffer) = (self.images[&src].image, self.images[&key].image, self.ring.buffer);
+         self.barrier();
+@@ -447,10 +456,15 @@ impl Renderer {
+             let (layer, level) = (i as u32 / levels, i as u32 % levels);
+             let from = vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+             let to = vk::ImageSubresourceLayers { mip_level: level, base_array_layer: layer, ..from };
+-            let extent = vk::Extent3D { width: (header.width >> level).max(1), height: (header.height >> level).max(1), depth: 1 };
+-            let region = [vk::ImageCopy::default().src_subresource(from).dst_subresource(to).extent(extent)];
+-            let si = self.images[src].image;
+-            unsafe { self.device.cmd_copy_image(self.cmd, si, vk::ImageLayout::GENERAL, dst, vk::ImageLayout::GENERAL, &region) };
++            let (w, h) = ((header.width >> level).max(1), (header.height >> level).max(1));
++            if self.scale_of(*src) == 1 {
++                let extent = vk::Extent3D { width: w, height: h, depth: 1 };
++                let region = [vk::ImageCopy::default().src_subresource(from).dst_subresource(to).extent(extent)];
++                let si = self.images[src].image;
++                unsafe { self.device.cmd_copy_image(self.cmd, si, vk::ImageLayout::GENERAL, dst, vk::ImageLayout::GENERAL, &region) };
++            } else {
++                self.copy_scaled(*src, from, (0, 0), key, to, (0, 0), w, h);
++            }
+         }
+         self.barrier();
+         self.clock += 1;
+@@ -507,6 +521,9 @@ impl Renderer {
+             _ => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+         };
+         let filter = |l: bool| if l { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
++        // KIRIKAE_ANISOTROPY=N raises anisotropic filtering of mipmapped, linearly filtered colour samplers.
++        let forced = crate::env_var!("KIRIKAE_ANISOTROPY").and_then(|v| v.to_str()).and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
++        let aniso = if forced > 1 && s.min_linear && s.mip >= 2 && s.compare.is_none() { (s.max_anisotropy as u32).max(forced) } else { s.max_anisotropy as u32 };
+         let info = vk::SamplerCreateInfo::default()
+             .mag_filter(filter(s.mag_linear))
+             .min_filter(filter(s.min_linear))
+@@ -519,8 +536,8 @@ impl Renderer {
+             .mip_lod_bias(s.lod_bias as f32 / 256.0)
+             .min_lod(s.min_lod as f32 / 256.0)
+             .max_lod(if s.mip == 1 { 0.25 } else { (s.max_lod as f32 / 256.0).max(s.min_lod as f32 / 256.0) })
+-            .anisotropy_enable(s.max_anisotropy > 1 && self.anisotropy)
+-            .max_anisotropy(s.max_anisotropy.min(16) as f32)
++            .anisotropy_enable(aniso > 1 && self.anisotropy)
++            .max_anisotropy(aniso.min(16) as f32)
+             .border_color(border_color(&s.border));
+         let v = unsafe { self.device.create_sampler(&info, None).unwrap() };
+         self.samplers.insert(*s, v);
 diff --git a/crates/rt/src/input.rs b/crates/rt/src/input.rs
 index 267cfae..8dc09a1 100644
 --- a/crates/rt/src/input.rs
@@ -494,6 +1047,22 @@ index d3fadc8..8633d7b 100644
                      r.patches,
                      r.ring_bytes >> 20,
                      r.cbuf_bytes >> 20,
+diff --git a/crates/rt/src/services/am/applet.rs b/crates/rt/src/services/am/applet.rs
+index 98c1730..427e8bd 100644
+--- a/crates/rt/src/services/am/applet.rs
++++ b/crates/rt/src/services/am/applet.rs
+@@ -89,7 +89,10 @@ impl Service for CommonStateGetter {
+             6 => Reply::ok().u32(PERFORMANCE_MODE),
+             8 => Reply::ok().u8(0),
+             9 => Reply::ok().u8(1),
+-            60 => Reply::ok().u32(1920).u32(1080),
++            60 => {
++                let (w, h) = crate::display::guest_display_size((1920, 1080));
++                Reply::ok().u32(w).u32(h)
++            }
+             61 => Reply::ok().copy_handle(c.process().create_event(false)),
+             66 => Reply::ok(),
+             300 => Reply::ok().u32(1),
 diff --git a/crates/rt/src/services/am/library.rs b/crates/rt/src/services/am/library.rs
 index d4872fe..848c79b 100644
 --- a/crates/rt/src/services/am/library.rs
@@ -688,3 +1257,31 @@ index 6feabb0..b0624ed 100644
  struct ActiveVibrationDeviceList;
  
  impl Service for ActiveVibrationDeviceList {
+diff --git a/crates/rt/src/services/omm.rs b/crates/rt/src/services/omm.rs
+index a192f6a..595d2fb 100644
+--- a/crates/rt/src/services/omm.rs
++++ b/crates/rt/src/services/omm.rs
+@@ -61,7 +61,10 @@ impl Service for Omm {
+             9 | 15..=18 | 21 | 24 | 25 => Reply::ok(),
+             10 => Reply::ok(),
+             30 => Reply::ok().u32(Omm::policy(None)),
+-            11 => Reply::ok().u32(DISPLAY_WIDTH).u32(DISPLAY_HEIGHT),
++            11 => {
++                let (w, h) = crate::display::guest_display_size((DISPLAY_WIDTH, DISPLAY_HEIGHT));
++                Reply::ok().u32(w).u32(h)
++            }
+             12 => event(c, "omm.resolution-event"),
+             13 => Reply::ok(),
+             14 => Reply::ok().u8(0),
+@@ -83,7 +86,10 @@ impl Service for Omm {
+                 Omm::audio_mode(Some(req.u32(0)));
+                 Reply::ok()
+             }
+-            50 => Reply::ok().u32(DISPLAY_WIDTH).u32(DISPLAY_HEIGHT),
++            50 => {
++                let (w, h) = crate::display::guest_display_size((DISPLAY_WIDTH, DISPLAY_HEIGHT));
++                Reply::ok().u32(w).u32(h)
++            }
+             300 | 301 => Reply::ok().u32(0),
+             500 | 501 | 900 => Reply::ok(),
+             502..=504 => Reply::ok().u32(0),

@@ -4,6 +4,12 @@
 //! runs on measured time (the level stopwatch keeps real time uncapped), so presenting every vsync
 //! gives 60 fps without speeding the game up. Choose with `GOODJOB_FPS=60` or a `goodjob.cfg` next to
 //! the executable containing `fps = 60`.
+//!
+//! Graphics (also from `goodjob.cfg`; an environment variable of the same meaning wins):
+//! - `resolution_scale = 2` renders the screen-sized targets at 2x (3840x2160), `3` at 5760x3240, up to 8
+//!   (`KIRIKAE_RES_SCALE`); the result is filtered down to the window, so it also smooths edges.
+//! - `anisotropy = 16` raises texture filtering of mipmapped textures (`KIRIKAE_ANISOTROPY`).
+//! - `keep_aspect = 1` (default) keeps 16:9 with black bars in other window shapes (`KIRIKAE_KEEP_ASPECT`).
 
 use std::sync::OnceLock;
 
@@ -37,7 +43,24 @@ fn pace_interval(_p: &Process, asked: u32) -> u32 {
 
 fn presented(_p: &Process) {}
 
+/// Copies a `goodjob.cfg` setting into the runtime's environment variable unless that is already set.
+fn setting(key: &str, var: &str, default: Option<&str>) {
+    if std::env::var_os(var).is_some() {
+        return;
+    }
+    if let Some(v) = config_value(key).or_else(|| default.map(str::to_string)) {
+        // Runs in `install`, before the runtime starts any thread or reads these variables.
+        unsafe { std::env::set_var(var, v) };
+    }
+}
+
 pub fn install() {
+    setting("resolution_scale", "KIRIKAE_RES_SCALE", None);
+    setting("anisotropy", "KIRIKAE_ANISOTROPY", None);
+    setting("keep_aspect", "KIRIKAE_KEEP_ASPECT", Some("1"));
+    if let Ok(s) = std::env::var("KIRIKAE_RES_SCALE") && s.trim() != "1" {
+        eprintln!("goodjob: resolution scale {}", s.trim());
+    }
     if fps() == 60 {
         eprintln!("goodjob: 60 fps mode");
     }

@@ -61,7 +61,7 @@ try {
 
     $cfg = Join-Path $Out 'goodjob.cfg'
     if (!(Test-Path -LiteralPath $cfg)) {
-        Set-Content -LiteralPath $cfg -Encoding ascii -Value "# Good Job! PC settings`r`n# fps = 60 presents every frame (the Switch game runs at 30).`r`nfps = 30"
+        Set-Content -LiteralPath $cfg -Encoding ascii -Value "# Good Job! PC settings`r`n# fps = 60 presents every frame (the Switch game runs at 30).`r`nfps = 30`r`n# resolution_scale = 2 renders at 2x (3840x2160); anisotropy = 16 sharper angled textures.`r`n# resolution_scale = 1`r`n# anisotropy = 16"
     }
     if (!$KeepBuild) {
         Step 'Removing build intermediates'

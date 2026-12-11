@@ -51,7 +51,7 @@ powershell -ExecutionPolicy Bypass -File tools\setup.ps1 -Nsp "path\to\Good Job.
 ```
 
 Nothing has to be installed first: missing tools (Git, Python, Rust, hactool, and Microsoft's C++
-compiler when Visual Studio is absent � you are asked to accept its licence) are fetched as pinned,
+compiler when Visual Studio is absent — you are asked to accept its licence) are fetched as pinned,
 checked portable copies and deleted again afterwards. About 4 minutes on an 8-core PC (more the
 first time tools are fetched). The result is `GoodJob\game.exe` with `goodjob.cfg`. That exe contains
 the game: keep it to yourself.
@@ -67,3 +67,23 @@ tools/setup.sh --nsp "path/to/Good Job.nsp" --keys path/to/prod.keys
 The Switch game runs at 30 fps. Its logic uses measured time, so it can present every frame instead:
 create `goodjob.cfg` next to `game.exe` containing `fps = 60` (or set `GOODJOB_FPS=60`). On a CPU that
 cannot hold 60 the game still runs at normal speed, just below 60 fps.
+
+## Graphics settings
+
+Also in `goodjob.cfg` (one `key = value` per line, `#` starts a comment):
+
+| Setting | Values | Effect |
+|---|---|---|
+| `resolution_scale` | 1 (default) to 8 | Renders the game's screen-sized images at N× 1920x1080 (2 = 3840x2160, 3 = 5760x3240). Sharper on high-resolution screens; on a 1080p screen it acts as supersampling and smooths edges. Same as `KIRIKAE_RES_SCALE`. |
+| `anisotropy` | 1 to 16 | Raises texture filtering on surfaces seen at an angle. Same as `KIRIKAE_ANISOTROPY`. |
+| `keep_aspect` | 1 (default) or 0 | 1 keeps the 16:9 picture with black bars when the window has another shape; 0 stretches it. Same as `KIRIKAE_KEEP_ASPECT`. |
+
+Example:
+
+```
+fps = 60
+resolution_scale = 2
+anisotropy = 16
+```
+
+On the test PC (RTX 3070 Laptop) 2× costs no measurable frame rate: the game is limited by the CPU, not the GPU.

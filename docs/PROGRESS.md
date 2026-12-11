@@ -57,3 +57,10 @@ Milestones: discovered ✔ lifted ✔ compiled ✔ linked ✔ booted ✔ menu �
 
 ### Level 701 Assembly Line (run f7)
 - Floor 7 hub renders; 701 entered: "Construct the mini-bots 0/3", conveyor belts, robot arm with translucent red light beam, parts on the belt; no visual faults seen in the intro or first seconds of play.
+
+### Graphics options: resolution scale, anisotropy, aspect (2026-12-11)
+- The game renders natively at 1920x1080 (HDR R11G11B10 scene, D24S8 depth, bloom chain 960x540 → 240x135). Unity on Switch fixes that size: reporting a 3840x2160 display (`KIRIKAE_DISPLAY_RES`, am 60 / omm 11, 50) changes nothing (run td4).
+- Patch: `KIRIKAE_RES_SCALE=N` (gpu/vulkan/scale.rs). Block-linear render targets the size of the screen or a power-of-two fraction of it (≥64 px wide) are created N× larger; viewport, scissor, render area and clear rectangles are scaled; copies between images of different scales blit; uploads go through an unscaled stand-in; readbacks (frame dumps, copy-engine reads, `KIRIKAE_TARGET_DUMP`) blit down to guest size first (box filter for colour, nearest for depth/integer). Present blits the large image into the window, so on a 1080p window it is 4× supersampling. Small targets (goo masks 48x48–96x94, UI atlases, LUTs) and pitch-linear targets stay 1×.
+- Verified at 2×: targets are 3840x2160 (run rs2, `KIRIKAE_TARGET_DUMP_FULL=1`); title, menu, credits, floor-0 select, floor-4 hub and level 401 render correctly with smoother edges (runs hub1/hub2 side by side, g4); level 401 copy-engine goo reads keep working (3498 reads, no errors); hub uncapped 88 fps at both 1× and 2×, level 401 48–60 fps (same as 1×). kirikae-rt tests 210/210; Linux (WSL) compiles.
+- `KIRIKAE_ANISOTROPY=N` raises anisotropic filtering of mipmapped linear colour samplers. `KIRIKAE_KEEP_ASPECT=1` letterboxes the picture in non-16:9 windows (verified in an 800x600 window, run win43).
+- Player setting: `goodjob.cfg` keys `resolution_scale`, `anisotropy`, `keep_aspect` (default 1); the plugin copies them into those variables at start.

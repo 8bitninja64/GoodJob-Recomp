@@ -88,7 +88,7 @@ def main() -> int:
             env["KIRIKAE_HEADLESS"] = "1"
         log = open(run / "run.log", "wb")
         flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-        p = subprocess.Popen([a.exe], cwd=run, env=env, stdout=log, stderr=subprocess.STDOUT, creationflags=flags)
+        p = subprocess.Popen([str(Path(a.exe).resolve())], cwd=run, env=env, stdout=log, stderr=subprocess.STDOUT, creationflags=flags)
         (run / "pid").write_text(str(p.pid))
         print("started pid", p.pid)
         return 0
