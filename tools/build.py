@@ -109,8 +109,13 @@ def main() -> int:
             profile = str(merge())
     if profile:
         cmd += ["--profile", profile]
-    if not a.no_plugin and (ROOT / "plugin" / "Cargo.toml").exists():
-        cmd += ["--plugin", ROOT / "plugin"]
+    if not a.no_plugin and (ROOT / "plugin" / "Cargo.toml.in").exists():
+        plugin = Path(a.out).resolve() / "goodjob-plugin"
+        plugin.mkdir(parents=True, exist_ok=True)
+        template = (ROOT / "plugin" / "Cargo.toml.in").read_text()
+        as_toml = lambda p: str(p).replace("\\", "/")
+        (plugin / "Cargo.toml").write_text(template.replace("{src}", as_toml(ROOT / "plugin" / "src")).replace("{rt}", as_toml(src.resolve() / "crates" / "rt")))
+        cmd += ["--plugin", plugin]
     run(cmd, env=env)
     return 0
 

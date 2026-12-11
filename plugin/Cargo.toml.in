@@ -1,0 +1,13 @@
+# Template: tools/build.py writes the real Cargo.toml next to the build output, with the path of the
+# Kirikae runtime it builds against.
+[package]
+name = "goodjob-plugin"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "{src}/lib.rs"
+
+[dependencies]
+kirikae-rt = { path = '{rt}' }

@@ -40,3 +40,9 @@ L/R = E/U, ZL/ZR = Q/O, + = Enter, − = Backspace. The first XInput controller 
 
 Project code: MIT. Kirikae: MIT OR Apache-2.0. *Good Job!* is © Nintendo / Paladin Studios; this is an
 unofficial fan project not affiliated with either.
+
+## 60 fps mode
+
+The Switch game runs at 30 fps. Its logic uses measured time, so it can present every frame instead:
+create `goodjob.cfg` next to `game.exe` containing `fps = 60` (or set `GOODJOB_FPS=60`). On a CPU that
+cannot hold 60 the game still runs at normal speed, just below 60 fps.

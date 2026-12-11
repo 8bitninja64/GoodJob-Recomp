@@ -37,3 +37,11 @@ Milestones: discovered ✔ lifted ✔ compiled ✔ linked ✔ booted ✔ menu �
 - Fix (patch): `Side::read` for block-linear sources asks the renderer (`read_drawn_rows`) for the rows of a GPU-drawn colour image at that address first; falls back to guest memory. `KIRIKAE_NO_DMA_IMAGE_READ=1` turns it off for A/B tests; the exit stats count "copy-engine image reads".
 - Verified (run g2): counter rises 0% → 2% → 3% while mopping; fps unchanged (28-30 capped, 47-70 uncapped, worst frame ~80 ms, same as before); kirikae-rt tests 210/210.
 - Test save: `private/fixtures/all_unlocked` (floor1_hub + CheatSaveData allFloors/allLevelsUnlockedByCheat) opens floors 0-9; all nine floors render in the elevator view.
+
+### Floor hub sweep (run h1)
+- With the all_unlocked save, the elevator visited floors 1-9 in one session: every hub loads and renders (Finance, Logistics, Recreation, Research, Marketing, Manufacturing, Robotics, Executive, Penthouse); no errors in the log. RomFS has no video files (FMOD banks + asset bundles only), so no video decoder is needed.
+
+### 60 fps mode (game plugin)
+- `plugin/` is a Kirikae plugin crate (GameHooks): with `GOODJOB_FPS=60` or `goodjob.cfg` (`fps = 60`) it turns the game's swap interval 2 into 1. `tools/build.py` writes the plugin's Cargo.toml (from `plugin/Cargo.toml.in`) into `<out>/goodjob-plugin` with the runtime path it builds against.
+- Speed check: uncapped (~50 fps, run u1) the level stopwatch went 00:04 → 00:35 in 30.5 s wall; in 60 fps mode (run s60, 44-54 fps on this PC in level 401) 00:04 → 00:34 in ~30 s. Game logic is time-based, so higher frame rates do not speed the game up.
+- Default stays 30 fps (accuracy first).
