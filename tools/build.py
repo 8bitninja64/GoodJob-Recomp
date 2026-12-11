@@ -13,6 +13,7 @@ Needs Git, Python 3, Rust (cargo) and, on Windows, the MSVC build tools. If carg
 ../_Tools/rust exists, that toolchain is used.
 """
 import argparse
+import hashlib
 import os
 import shutil
 import subprocess
@@ -62,7 +63,19 @@ def prepare_kirikae(src: Path) -> None:
             sys.exit(f"{src} has local changes and is not at {KIRIKAE_COMMIT}; commit or stash them first")
         run(["git", "-C", src, "fetch", "origin"])
         run(["git", "-C", src, "checkout", KIRIKAE_COMMIT])
-    for patch in sorted((ROOT / "patches" / "kirikae").glob("*.patch")):
+    patches = sorted((ROOT / "patches" / "kirikae").glob("*.patch"))
+    marker = src / ".git" / "goodjob-patches"
+    want = "\n".join(f"{p.name} {hashlib.sha256(p.read_bytes()).hexdigest()}" for p in patches)
+    def tree_hash() -> str:
+        diff = subprocess.run(["git", "-C", src, "diff"], capture_output=True).stdout
+        return hashlib.sha256(diff).hexdigest()
+
+    if marker.exists():
+        old_want, _, old_tree = marker.read_text().rpartition("\ntree ")
+        if old_want != want and old_tree == tree_hash():
+            # Untouched since we patched it, with an older patch: back to the pinned commit, patch again.
+            run(["git", "-C", src, "checkout", "--", "."])
+    for patch in patches:
         check = subprocess.run(["git", "-C", src, "apply", "--check", patch], capture_output=True)
         if check.returncode == 0:
             run(["git", "-C", src, "apply", patch])
@@ -70,6 +83,7 @@ def prepare_kirikae(src: Path) -> None:
             rev = subprocess.run(["git", "-C", src, "apply", "--check", "--reverse", patch], capture_output=True)
             if rev.returncode != 0:
                 sys.exit(f"patch {patch.name} applies neither forward nor in reverse to {src}")
+    marker.write_text(want + "\ntree " + tree_hash())
 
 
 def main() -> int:
