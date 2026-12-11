@@ -739,7 +739,7 @@ index c014160..c2f7760 100644
          let mut comps = Vec::new();
          for (k, c) in coords.into_iter().enumerate() {
 diff --git a/crates/recomp/src/clif.rs b/crates/recomp/src/clif.rs
-index 75d28d6..5f84cf1 100644
+index 75d28d6..72e2173 100644
 --- a/crates/recomp/src/clif.rs
 +++ b/crates/recomp/src/clif.rs
 @@ -58,14 +58,30 @@ fn cpu_flags() -> MemFlagsData {
@@ -1279,7 +1279,67 @@ index 75d28d6..5f84cf1 100644
      fn leave(&mut self) {
          self.flush();
          self.b.ins().jump(self.ret, &[]);
-@@ -688,6 +1030,13 @@ impl Lower<'_, '_> {
+@@ -633,6 +975,41 @@ impl Lower<'_, '_> {
+         self.b.ins().iadd(self.mem, masked)
+     }
+ 
++    /// Host pointer and constant offset for a scalar access. For `base +
++    /// small constant` only the base is masked (shared by every access
++    /// through the same base) and the constant becomes the instruction's
++    /// offset; that differs from masking the sum only when the address wraps
++    /// past 0 or 2^ADDR_BITS, which lands in the runtime's guard pages.
++    fn host_offset(&mut self, addr: Value) -> (Value, i32) {
++        if let Some((base, off)) = self.base_plus_const(addr) {
++            return (self.host(base), off as i32);
++        }
++        (self.host(addr), 0)
++    }
++
++    fn base_plus_const(&self, v: Value) -> Option<(Value, i64)> {
++        use ir::{InstructionData, Opcode, ValueDef};
++        let dfg = &self.b.func.dfg;
++        let ValueDef::Result(inst, 0) = dfg.value_def(v) else { return None };
++        let konst = |x: Value| match dfg.value_def(x) {
++            ValueDef::Result(i, 0) => match dfg.insts[i] {
++                InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => Some(imm.bits()),
++                _ => None,
++            },
++            _ => None,
++        };
++        let (base, off) = match dfg.insts[inst] {
++            InstructionData::Binary { opcode: Opcode::Iadd, args: [a, b] } => match (konst(a), konst(b)) {
++                (_, Some(c)) => (a, c),
++                (Some(c), _) => (b, c),
++                _ => return None,
++            },
++            InstructionData::Binary { opcode: Opcode::Isub, args: [a, b] } => (a, konst(b)?.checked_neg()?),
++            _ => return None,
++        };
++        (dfg.value_type(base) == I64 && off.abs() < kirikae_rt::mem::MAX_ACCESS_OFFSET).then_some((base, off))
++    }
++
+     fn call_op(&mut self, op: Op, args: &[Value]) -> Value {
+         let mut v = vec![self.b.ins().iconst(I32, op.index() as i64)];
+         v.extend_from_slice(args);
+@@ -653,12 +1030,12 @@ impl Lower<'_, '_> {
+             Expr::V { reg, hi } => self.read(v_slot(*reg, *hi)),
+             Expr::Load { size, addr } => {
+                 let a = self.expr(addr, t);
+-                let p = self.host(a);
++                let (p, o) = self.host_offset(a);
+                 match size {
+-                    8 => self.b.ins().load(I64, guest_flags(), p, 0),
+-                    4 => self.b.ins().uload32(guest_flags(), p, 0),
+-                    2 => self.b.ins().uload16(I64, guest_flags(), p, 0),
+-                    _ => self.b.ins().uload8(I64, guest_flags(), p, 0),
++                    8 => self.b.ins().load(I64, guest_flags(), p, o),
++                    4 => self.b.ins().uload32(guest_flags(), p, o),
++                    2 => self.b.ins().uload16(I64, guest_flags(), p, o),
++                    _ => self.b.ins().uload8(I64, guest_flags(), p, o),
+                 }
+             }
+             Expr::SysReg(SysReg::Fpcr) => self.load_cpu(abi::OFF_FPCR),
+@@ -688,6 +1065,13 @@ impl Lower<'_, '_> {
              Some(Expr::Const(v)) => Some(*v),
              _ => None,
          };
@@ -1293,7 +1353,7 @@ index 75d28d6..5f84cf1 100644
          match op {
              Op::Ubfm64 | Op::Ubfm32 | Op::Sbfm64 | Op::Sbfm32 | Op::Bfm64 | Op::Bfm32 | Op::Extr64 | Op::Extr32 | Op::Cond => {
                  if let Some(v) = self.op_with_immediates(op, args, t, &k) {
-@@ -793,6 +1142,18 @@ impl Lower<'_, '_> {
+@@ -793,6 +1177,18 @@ impl Lower<'_, '_> {
              | Op::FCmp64 => {
                  let fpcr = *v.last().unwrap();
                  let (r, ok) = self.fp_scalar(op, &v);
@@ -1312,7 +1372,7 @@ index 75d28d6..5f84cf1 100644
                  let double = fp_double(op);
                  let n = fp_inputs(op);
                  let no_fz = self.no_flush(fpcr);
-@@ -805,6 +1166,20 @@ impl Lower<'_, '_> {
+@@ -805,6 +1201,20 @@ impl Lower<'_, '_> {
                  };
                  self.fp_or_call(op, &v, r, ok)
              }
@@ -1333,7 +1393,7 @@ index 75d28d6..5f84cf1 100644
              Op::FAdd32x2 | Op::FSub32x2 | Op::FMul32x2 | Op::FMulAdd32x2 => {
                  let fpcr = *v.last().unwrap();
                  let lanes: Vec<(Value, Value)> = v[..v.len() - 1].iter().map(|&x| self.lanes32(x)).collect();
-@@ -818,6 +1193,16 @@ impl Lower<'_, '_> {
+@@ -818,6 +1228,16 @@ impl Lower<'_, '_> {
                  let hi: Vec<Value> = lanes.iter().map(|l| l.1).collect();
                  let (r_lo, ok_lo) = self.fp_scalar(one, &lo);
                  let (r_hi, ok_hi) = self.fp_scalar(one, &hi);
@@ -1350,7 +1410,7 @@ index 75d28d6..5f84cf1 100644
                  let fz_lo = self.flush_free(&lo, Some(r_lo), false);
                  let fz_hi = self.flush_free(&hi, Some(r_hi), false);
                  let r_hi = self.b.ins().ishl_imm_u(r_hi, 32);
-@@ -835,6 +1220,15 @@ impl Lower<'_, '_> {
+@@ -835,6 +1255,15 @@ impl Lower<'_, '_> {
                  let r = if widen { self.b.ins().fpromote(types::F64, f) } else { self.b.ins().fdemote(types::F32, f) };
                  let ordered = self.b.ins().fcmp(FloatCC::Ordered, r, r);
                  let bits = self.float_as_bits(r, widen);
@@ -1366,7 +1426,7 @@ index 75d28d6..5f84cf1 100644
                  let input_ok = self.flush_free(&[v[0]], None, !widen);
                  let fz_ok = if widen {
                      input_ok
-@@ -847,6 +1241,41 @@ impl Lower<'_, '_> {
+@@ -847,6 +1276,41 @@ impl Lower<'_, '_> {
                  let ok = self.b.ins().band(ordered, fz_ok);
                  self.fp_or_call(op, &v, bits, ok)
              }
@@ -1408,7 +1468,7 @@ index 75d28d6..5f84cf1 100644
              Op::FToInt32 | Op::FToInt64 | Op::FFromInt32 | Op::FFromInt64 => match k(1) {
                  Some(mode) => match self.fp_convert(op, v[0], mode) {
                      Some(r) => r,
-@@ -858,6 +1287,364 @@ impl Lower<'_, '_> {
+@@ -858,6 +1322,364 @@ impl Lower<'_, '_> {
          }
      }
  
@@ -1773,7 +1833,7 @@ index 75d28d6..5f84cf1 100644
      fn bits_as_float(&mut self, v: Value, double: bool) -> Value {
          if double {
              self.b.ins().bitcast(types::F64, MemFlagsData::new(), v)
-@@ -876,12 +1663,54 @@ impl Lower<'_, '_> {
+@@ -876,12 +1698,54 @@ impl Lower<'_, '_> {
          }
      }
  
@@ -1828,7 +1888,7 @@ index 75d28d6..5f84cf1 100644
      fn no_flush(&mut self, fpcr: Value) -> Value {
          let fz = self.b.ins().band_imm_u(fpcr, 1 << 24);
          self.b.ins().icmp_imm_u(IntCC::Equal, fz, 0)
-@@ -1165,7 +1994,10 @@ impl Lower<'_, '_> {
+@@ -1165,7 +2029,10 @@ impl Lower<'_, '_> {
          let saved = self.cache.as_ref().map(|c| c.state);
          if let Some(&blk) = self.blocks.get(&target) {
              self.edge(target);
@@ -1840,7 +1900,7 @@ index 75d28d6..5f84cf1 100644
                  let reload = self.cache.as_ref().map_or(0, |c| c.entry[&target].valid);
                  self.poll_then(blk, &[], reload);
              } else {
-@@ -1173,13 +2005,90 @@ impl Lower<'_, '_> {
+@@ -1173,13 +2040,90 @@ impl Lower<'_, '_> {
              }
          } else {
              self.set_pc_const(target);
@@ -1932,7 +1992,7 @@ index 75d28d6..5f84cf1 100644
      fn after_call(&mut self, ret_addr: u64) {
          let pc = self.load_cpu(abi::OFF_PC);
          let wrong = self.b.ins().icmp_imm_u(IntCC::NotEqual, pc, ret_addr as i64);
-@@ -1197,6 +2106,9 @@ impl Lower<'_, '_> {
+@@ -1197,6 +2141,9 @@ impl Lower<'_, '_> {
      }
  
      fn insn(&mut self, insn: &Insn) -> bool {
@@ -1942,7 +2002,7 @@ index 75d28d6..5f84cf1 100644
          let mut t: Temps = [None; 8];
          for s in &insn.stmts {
              match s {
-@@ -1209,10 +2121,32 @@ impl Lower<'_, '_> {
+@@ -1209,10 +2156,32 @@ impl Lower<'_, '_> {
                      let v = self.expr(e, &t);
                      self.write(SP_SLOT, v);
                  }
@@ -1979,7 +2039,25 @@ index 75d28d6..5f84cf1 100644
                  Stmt::SetV { reg, hi, value } => {
                      let v = self.expr(value, &t);
                      self.write(v_slot(*reg, *hi), v);
-@@ -1260,6 +2194,7 @@ impl Lower<'_, '_> {
+@@ -1225,12 +2194,12 @@ impl Lower<'_, '_> {
+                 Stmt::Store { size, addr, value } => {
+                     let a = self.expr(addr, &t);
+                     let v = self.expr(value, &t);
+-                    let p = self.host(a);
++                    let (p, o) = self.host_offset(a);
+                     match size {
+-                        8 => self.b.ins().store(guest_flags(), v, p, 0),
+-                        4 => self.b.ins().istore32(guest_flags(), v, p, 0),
+-                        2 => self.b.ins().istore16(guest_flags(), v, p, 0),
+-                        _ => self.b.ins().istore8(guest_flags(), v, p, 0),
++                        8 => self.b.ins().store(guest_flags(), v, p, o),
++                        4 => self.b.ins().istore32(guest_flags(), v, p, o),
++                        2 => self.b.ins().istore16(guest_flags(), v, p, o),
++                        _ => self.b.ins().istore8(guest_flags(), v, p, o),
+                     };
+                 }
+                 Stmt::Monitor { addr, lo, hi } => {
+@@ -1260,6 +2229,7 @@ impl Lower<'_, '_> {
                  Stmt::Svc(imm) => {
                      let next = insn.next();
                      self.set_pc_const(next);
@@ -1987,7 +2065,7 @@ index 75d28d6..5f84cf1 100644
                      self.sync();
                      let imm = self.b.ins().iconst(I32, *imm as i64);
                      self.b.ins().call(self.h.svc, &[self.cpu, imm]);
-@@ -1284,6 +2219,7 @@ impl Lower<'_, '_> {
+@@ -1284,6 +2254,7 @@ impl Lower<'_, '_> {
                  Stmt::Return(e) => {
                      let v = self.expr(e, &t);
                      self.set_pc(v);
@@ -1995,7 +2073,7 @@ index 75d28d6..5f84cf1 100644
                      self.leave();
                      return true;
                  }
-@@ -1327,8 +2263,7 @@ impl Lower<'_, '_> {
+@@ -1327,8 +2298,7 @@ impl Lower<'_, '_> {
                      let v = self.expr(e, &t);
                      self.set_pc(v);
                      self.sync();
@@ -2005,7 +2083,7 @@ index 75d28d6..5f84cf1 100644
                      self.after_call(insn.next());
                      return true;
                  }
-@@ -1391,6 +2326,7 @@ pub fn compile_program(
+@@ -1391,6 +2361,7 @@ pub fn compile_program(
      let done = AtomicUsize::new(0);
      let instructions = AtomicUsize::new(0);
      let failure: Mutex<Option<String>> = Mutex::new(None);
@@ -2013,7 +2091,7 @@ index 75d28d6..5f84cf1 100644
      let obj_path = |i: usize| dir.join(format!("chunk{i:05}.obj"));
  
      std::thread::scope(|scope| {
-@@ -1406,6 +2342,15 @@ pub fn compile_program(
+@@ -1406,6 +2377,15 @@ pub fn compile_program(
                          c.set_fast_regs(fast_regs);
                          for &entry in chunks[i] {
                              let f = build_function(space, entry, entries);
@@ -2955,6 +3033,25 @@ index 8fdcb21..baa2f79 100644
 +        .and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?)))
 +        .unwrap_or(default)
 +}
+diff --git a/crates/rt/src/fault.rs b/crates/rt/src/fault.rs
+index 3464944..e57e398 100644
+--- a/crates/rt/src/fault.rs
++++ b/crates/rt/src/fault.rs
+@@ -23,10 +23,12 @@ pub fn current_cpu() -> Option<*const Cpu> {
+ 
+ fn report(host_addr: usize) {
+     let base = BASE.load(Ordering::Relaxed);
+-    if base == 0 || host_addr < base || host_addr as u64 - base as u64 > ADDR_MASK + 0x10000 {
++    let guard = crate::mem::GUARD;
++    if base == 0 || host_addr < base.saturating_sub(guard) || host_addr as u64 > base as u64 + ADDR_MASK + guard as u64 {
+         return;
+     }
+-    let guest = (host_addr - base) as u64;
++    // Below the guest space: an address that wrapped below 0.
++    let guest = (host_addr as u64).wrapping_sub(base as u64);
+     let cpu = CPU.with(|c| c.get());
+     // SAFETY: the guest thread is stopped inside this fault; only fields are read.
+     let msg = match unsafe { cpu.as_ref() } {
 diff --git a/crates/rt/src/gpu/mod.rs b/crates/rt/src/gpu/mod.rs
 index b4cf8ba..2b3c36d 100644
 --- a/crates/rt/src/gpu/mod.rs
@@ -4135,6 +4232,42 @@ index 267cfae..8dc09a1 100644
          static STARTED: OnceLock<()> = OnceLock::new();
          STARTED.get_or_init(|| {
              let _ = std::thread::Builder::new().name("kirikae-gamepad".into()).spawn(run);
+diff --git a/crates/rt/src/mem.rs b/crates/rt/src/mem.rs
+index dfbdad6..5cfa83a 100644
+--- a/crates/rt/src/mem.rs
++++ b/crates/rt/src/mem.rs
+@@ -7,8 +7,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
+ pub const ADDR_BITS: u32 = 39;
+ pub const ADDR_MASK: u64 = (1 << ADDR_BITS) - 1;
+ pub const PAGE: u64 = 0x1000;
+-const GUARD: usize = 0x10000;
+-const RESERVE: usize = (1usize << ADDR_BITS) + GUARD;
++/// Inaccessible host memory on both sides of the guest address space.
++/// Recompiled code masks only the base register of an access and adds a
++/// constant offset smaller than this (`MAX_ACCESS_OFFSET`) afterwards, so an
++/// address that wraps past 0 or 2^ADDR_BITS faults here instead.
++pub const GUARD: usize = 0x10_0000;
++/// Largest constant offset recompiled code adds after masking (see `GUARD`),
++/// leaving room for the access size.
++pub const MAX_ACCESS_OFFSET: i64 = (GUARD as i64) / 2;
++const RESERVE: usize = (1usize << ADDR_BITS) + 2 * GUARD;
+ 
+ pub mod state {
+     pub const FREE: u32 = 0x00;
+@@ -85,10 +92,11 @@ unsafe impl Sync for GuestMemory {}
+ 
+ impl GuestMemory {
+     pub fn new() -> io::Result<GuestMemory> {
+-        let base = unsafe { sys::reserve(RESERVE) };
+-        if base.is_null() {
++        let reserved = unsafe { sys::reserve(RESERVE) };
++        if reserved.is_null() {
+             return Err(io::Error::last_os_error());
+         }
++        let base = unsafe { reserved.add(GUARD) };
+         Ok(GuestMemory { base, mapped: Mutex::new(BTreeMap::new()), unmaps: AtomicU64::new(0) })
+     }
+ 
 diff --git a/crates/rt/src/process.rs b/crates/rt/src/process.rs
 index d3fadc8..8afc52c 100644
 --- a/crates/rt/src/process.rs
