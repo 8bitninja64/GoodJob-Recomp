@@ -10,7 +10,7 @@
 - Shared core/codegen: Kirikae (Rust, Cranelift) — same recompiler and runtime on Windows and Linux.
 - Windows-only dependencies: none in this repo; Kirikae runtime uses winit/Vulkan/cpal (cross-platform), XInput on Windows, evdev on Linux.
 - Linux runtime backend: upstream Kirikae X11/Wayland + ALSA.
-- CI/WSL2 test environment: WSL2 Ubuntu planned (headless smoke run).
+- WSL2 test environment: Ubuntu 26.04 — native build and headless smoke runs pass (llvmpipe, so no Linux performance numbers yet).
 - Note: Proton success is not a native Linux result; WSL2 is not SteamOS hardware validation.
 
 ## Player setup scripts (2026-12-11)
