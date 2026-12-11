@@ -41,6 +41,21 @@ L/R = E/U, ZL/ZR = Q/O, + = Enter, − = Backspace. The first XInput controller 
 Project code: MIT. Kirikae: MIT OR Apache-2.0. *Good Job!* is © Nintendo / Paladin Studios; this is an
 unofficial fan project not affiliated with either.
 
+## Making the game (players)
+
+You need your own copy of Good Job! (an NSP dumped from your Switch) and the `prod.keys` from your own
+console. Then, from this folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\setup.ps1 -Nsp "path\to\Good Job.nsp" -Keys "path\to\prod.keys"
+```
+
+Nothing has to be installed first: missing tools (Git, Python, Rust, hactool, and Microsoft's C++
+compiler when Visual Studio is absent � you are asked to accept its licence) are fetched as pinned,
+checked portable copies and deleted again afterwards. About 4 minutes on an 8-core PC (more the
+first time tools are fetched). The result is `GoodJob\game.exe` with `goodjob.cfg`. That exe contains
+the game: keep it to yourself.
+
 ## 60 fps mode
 
 The Switch game runs at 30 fps. Its logic uses measured time, so it can present every frame instead:

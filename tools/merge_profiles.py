@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Merge every run's interpreter profile into private/profile/merged.profile (used by tools/build.py)."""
+"""Merge the shipped profile (profiles/goodjob.profile) and every run's interpreter profile into private/profile/merged.profile (used by tools/build.py)."""
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -8,7 +8,7 @@ OUT = ROOT / "private" / "profile" / "merged.profile"
 
 def merge() -> Path:
     counts: dict[str, int] = {}
-    sources = [OUT] + sorted((ROOT / "private" / "runs").glob("*/game.profile"))
+    sources = [ROOT / "profiles" / "goodjob.profile", OUT] + sorted((ROOT / "private" / "runs").glob("*/game.profile"))
     for f in sources:
         if not f.exists():
             continue

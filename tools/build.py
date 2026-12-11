@@ -106,8 +106,7 @@ def main() -> int:
     if not profile:
         sys.path.insert(0, str(ROOT / "tools"))
         from merge_profiles import merge
-        if (ROOT / "private" / "runs").exists():
-            profile = str(merge())
+        profile = str(merge())
     if profile:
         cmd += ["--profile", profile]
     if not a.no_plugin and (ROOT / "plugin" / "Cargo.toml.in").exists():
