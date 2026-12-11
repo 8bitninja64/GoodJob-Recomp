@@ -2,8 +2,8 @@
 
 | Target | Compile | Smoke | Gameplay | Last tested | Command/evidence | Blockers |
 |---|---|---|---|---|---|---|
-| Windows x86-64 | Yes | Yes (boot→title→menu→level 1) | First level loads; input/completion untested | 2026-12-11 | `tools/run.py in2` | — |
-| Linux x86-64 | Not tested | Not tested | Not tested | — | — | — |
+| Windows x86-64 | Yes | Yes | Tutorial played; all 9 floor hubs; levels 101 and 401 played (goo counter fixed); co-op 2 players (scripted); saves persist | 2026-12-11 | runs c1, g2, h1; `tools/setup.ps1` | Level completion not yet seen end to end |
+| Linux x86-64 (WSL2) | Yes | Yes (headless, llvmpipe: title/menu) | Not tested (no GPU in WSL) | 2026-12-11 | `tools/setup.sh`, `tools/linux/smoke.sh` | Real Linux GPU/controller untested; rumble no-op on Linux |
 | SteamOS hardware | Not tested | Not tested | Not tested | — | — | — |
 
 ## Architecture and portability
