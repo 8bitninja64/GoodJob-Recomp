@@ -1,3 +1,6 @@
 # Blockers
 
-None recorded yet (not proof of absence).
+None blocking play on Windows. Open items that need the user or hardware:
+- Physical controllers (co-op with real pads, rumble) — none attached during the overnight session.
+- Accepting the MSVC Build Tools licence to test the no-Visual-Studio path of setup.ps1.
+- Linux GPU hardware (WSL has llvmpipe only).
