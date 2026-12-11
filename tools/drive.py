@@ -60,6 +60,7 @@ def main() -> int:
     ap.add_argument("--window", action="store_true")
     ap.add_argument("--save-from", default="")
     ap.add_argument("--p2", action="store_true", help="start: add player 2 (input2.txt); send: input for player 2")
+    ap.add_argument("--env", action="append", default=[], help="start: extra K=V environment")
     ap.add_argument("--exe", default=str(ROOT / "private" / "kk" / "game.exe"))
     a = ap.parse_args()
     run = run_dir(a.label)
@@ -77,6 +78,7 @@ def main() -> int:
                    KIRIKAE_FRAME_DUMP_EVERY=str(a.every), KIRIKAE_INPUT_FILE=str(run / "input.txt"),
                    KIRIKAE_PROFILE=str(run / "game.profile"), KIRIKAE_COVERAGE=str(run / "game.coverage.json"),
                    KIRIKAE_MUTE="1")
+        env.update(kv.split("=", 1) for kv in a.env)
         if a.p2:
             (run / "input2.txt").write_text("")
             env["KIRIKAE_INPUT_FILE_P2"] = str(run / "input2.txt")

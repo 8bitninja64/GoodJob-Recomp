@@ -11,6 +11,96 @@ index 8fdcb21..4bd9753 100644
          let window = match el.create_window(attrs) {
              Ok(w) => Rc::new(w),
              Err(e) => {
+diff --git a/crates/rt/src/gpu/mod.rs b/crates/rt/src/gpu/mod.rs
+index b4cf8ba..2b3c36d 100644
+--- a/crates/rt/src/gpu/mod.rs
++++ b/crates/rt/src/gpu/mod.rs
+@@ -643,6 +643,10 @@ impl Gpu {
+         let src_pitch_layout = launch >> 7 & 1 == 1;
+         let dst_pitch_layout = launch >> 8 & 1 == 1;
+         if !(src_pitch_layout && dst_pitch_layout) {
++            if std::env::var_os("KIRIKAE_TRACE_DMA").is_some() && !src_pitch_layout {
++                let images = self.translate(src).and_then(|c| self.with_renderer(|r| r.images_at(c)));
++                eprintln!("gpu: dma from block-linear {src:#x} to {} {dst:#x} len {len:#x} lines {lines} bytes {in_bytes}/{out_bytes} origin {:#x} width {}: images {images:?}", if dst_pitch_layout { "pitch" } else { "block-linear" }, regs[0x1ca + 5], regs[0x1cb]);
++            }
+             if trace() {
+                 eprintln!("gpu: dma block-linear launch {launch:#x} src {src:#x} dst {dst:#x} pitch {pitch_in:#x}/{pitch_out:#x} len {len:#x} lines {lines} regs {:x?}", &regs[0x1c0..0x1d0]);
+             }
+@@ -771,6 +775,13 @@ impl Side {
+                 Some(out)
+             }
+             Side::BlockLinear { base, block_height_log2, width, x, y } => {
++                // A surface the GPU drew lives in a Vulkan image; guest memory has only stale CPU data.
++                if std::env::var_os("KIRIKAE_NO_DMA_IMAGE_READ").is_none()
++                    && let Some(cpu) = gpu.translate(base)
++                    && let Some(Some(rows)) = gpu.with_renderer(|r| r.read_drawn_rows(cpu, width, x, y, len, lines))
++                {
++                    return Some(rows);
++                }
+                 let (start, size) = Self::block_rows(block_height_log2, width, y, lines);
+                 gpu.cpu_access(base + start, size);
+                 let surface = gpu.bytes(mem, base + start, size)?;
+diff --git a/crates/rt/src/gpu/vulkan/mod.rs b/crates/rt/src/gpu/vulkan/mod.rs
+index 98d04f4..c711251 100644
+--- a/crates/rt/src/gpu/vulkan/mod.rs
++++ b/crates/rt/src/gpu/vulkan/mod.rs
+@@ -153,6 +153,7 @@ pub struct RenderStats {
+     pub batches: u64,
+     pub waits: u64,
+     pub resolves: u64,
++    pub dma_image_reads: u64,
+     pub patches: u64,
+     pub crop_images: u64,
+     pub written_back: u64,
+@@ -527,4 +528,9 @@ impl Renderer {
+     fn at(&self, cpu: u64) -> &[ImageKey] {
+         self.by_cpu.get(&cpu).map_or(&[], |v| v.as_slice())
+     }
++
++    /// Images at `cpu` (format, size, drawn by the GPU), for diagnostics.
++    pub fn images_at(&self, cpu: u64) -> Vec<(vk::Format, u32, u32, bool)> {
++        self.at(cpu).iter().map(|k| (k.format, k.width, k.height, self.images[k].gpu_dirty)).collect()
++    }
+ }
+diff --git a/crates/rt/src/gpu/vulkan/readback.rs b/crates/rt/src/gpu/vulkan/readback.rs
+index 038ef74..0b82afd 100644
+--- a/crates/rt/src/gpu/vulkan/readback.rs
++++ b/crates/rt/src/gpu/vulkan/readback.rs
+@@ -24,6 +24,34 @@ impl Renderer {
+         Some(out)
+     }
+ 
++    /// Rows of a colour image the GPU drew at `cpu`, for a copy engine read of that surface: guest memory
++    /// has only what the CPU last wrote there. `row_bytes` is the surface width in bytes; `x` and `len` count
++    /// bytes, `y` and `lines` rows. None when no such image covers the region.
++    pub fn read_drawn_rows(&mut self, cpu: u64, row_bytes: u64, x: u64, y: u64, len: u64, lines: u64) -> Option<Vec<u8>> {
++        let key = self
++            .at(cpu)
++            .iter()
++            .copied()
++            .filter(|k| {
++                let bpp = bytes_per_pixel(k.format).unwrap_or(0) as u64;
++                self.images[k].gpu_dirty
++                    && aspect_of(k.format) == vk::ImageAspectFlags::COLOR
++                    && bpp > 0
++                    && k.width as u64 * bpp >= row_bytes.max(x + len)
++                    && k.height as u64 >= y + lines
++            })
++            .min_by_key(|k| (k.width as u64 * bytes_per_pixel(k.format).unwrap_or(0) as u64 != row_bytes, std::cmp::Reverse(self.images[k].stamp)))?;
++        let stride = (key.width * bytes_per_pixel(key.format)?) as u64;
++        let raw = self.read_raw(key, 1)?;
++        self.stats.dma_image_reads += 1;
++        let mut out = Vec::with_capacity((len * lines) as usize);
++        for l in 0..lines {
++            let at = ((y + l) * stride + x) as usize;
++            out.extend_from_slice(raw.get(at..at + len as usize)?);
++        }
++        Some(out)
++    }
++
+     pub(super) fn read_image(&mut self, key: ImageKey) -> Option<Vec<u32>> {
+         let start = std::time::Instant::now();
+         let r = self.read_image_inner(key);
 diff --git a/crates/rt/src/input.rs b/crates/rt/src/input.rs
 index 267cfae..5265f2d 100644
 --- a/crates/rt/src/input.rs
@@ -322,6 +412,25 @@ index 267cfae..5265f2d 100644
          static STARTED: OnceLock<()> = OnceLock::new();
          STARTED.get_or_init(|| {
              let _ = std::thread::Builder::new().name("kirikae-gamepad".into()).spawn(run);
+diff --git a/crates/rt/src/process.rs b/crates/rt/src/process.rs
+index d3fadc8..8633d7b 100644
+--- a/crates/rt/src/process.rs
++++ b/crates/rt/src/process.rs
+@@ -296,12 +296,13 @@ fn start_stats(p: &'static Process) {
+                     eprintln!("kirikae:         µs per draw: {}; crops {} of {} calls copied, {} crop images made", parts.join(", "), r.crop_copies, r.crop_calls, r.crop_images);
+                 }
+                 eprintln!(
+-                    "kirikae:         vulkan: {:.1}s of GPU work, {} frames through the swapchain, {} batches, {} fence waits, {} storage resolves, {} storage patches, {} MiB uploaded ({} MiB constant buffers, {} MiB vertex streams), {} MiB from the buffer cache ({} of {} MiB in VRAM), {} MiB written back",
++                    "kirikae:         vulkan: {:.1}s of GPU work, {} frames through the swapchain, {} batches, {} fence waits, {} storage resolves, {} copy-engine image reads, {} storage patches, {} MiB uploaded ({} MiB constant buffers, {} MiB vertex streams), {} MiB from the buffer cache ({} of {} MiB in VRAM), {} MiB written back",
+                     r.gpu_time.as_secs_f64(),
+                     r.presents,
+                     r.batches,
+                     r.waits,
+                     r.resolves,
++                    r.dma_image_reads,
+                     r.patches,
+                     r.ring_bytes >> 20,
+                     r.cbuf_bytes >> 20,
 diff --git a/crates/rt/src/services/am/library.rs b/crates/rt/src/services/am/library.rs
 index d4872fe..848c79b 100644
 --- a/crates/rt/src/services/am/library.rs

@@ -30,3 +30,10 @@ Milestones: discovered ✔ lifted ✔ compiled ✔ linked ✔ booted ✔ menu �
 ### Rumble
 - hid 201/206 (SendVibrationValue/Values) were stubs. Patch decodes VibrationDeviceHandle (npad, device) + VibrationValue and drives the player's XInput motors (low band → heavy motor, high band → light motor, strongest of the two Joy-Con halves, curve (a+√a)/2, `KIRIKAE_RUMBLE_GAIN`, `KIRIKAE_NO_RUMBLE=1`). Linux: no-op for now.
 - Verified by trace (`KIRIKAE_TRACE_RUMBLE=2`): handles 0x00000003/0x00010003 (Pro Controller, npad 0, devices 0/1), idle value 0@160 Hz/0@320 Hz, the Settings → Rumble toggle sends non-zero 160 Hz pulses. Not felt on a physical pad yet (none connected).
+
+### Goo counter (level 401) — copy-engine reads of GPU-drawn images
+- Symptom: in 401 "Goo Production" the mop clears goo on screen but "CLEAN UP THE GOO" stays at 0% (run fl), so the level cannot be finished.
+- Cause: the game counts goo with `AsyncGPUReadback` + `CountGooPixelsJob` (IL2CPP metadata). On NVN the readback is a copy-engine (DMA, class 0xb0b5) copy from a block-linear render target to pitch memory. Kirikae read the source from guest memory, but a render target drawn on the GPU lives only in a Vulkan image (`gpu_dirty`); guest memory held stale data. `KIRIKAE_TRACE_DMA=1` showed every block-linear DMA source was such an image (48x48, 96x94, 64x55 RGBA8 sRGB).
+- Fix (patch): `Side::read` for block-linear sources asks the renderer (`read_drawn_rows`) for the rows of a GPU-drawn colour image at that address first; falls back to guest memory. `KIRIKAE_NO_DMA_IMAGE_READ=1` turns it off for A/B tests; the exit stats count "copy-engine image reads".
+- Verified (run g2): counter rises 0% → 2% → 3% while mopping; fps unchanged (28-30 capped, 47-70 uncapped, worst frame ~80 ms, same as before); kirikae-rt tests 210/210.
+- Test save: `private/fixtures/all_unlocked` (floor1_hub + CheatSaveData allFloors/allLevelsUnlockedByCheat) opens floors 0-9; all nine floors render in the elevator view.
