@@ -12,7 +12,7 @@ index 8fdcb21..4bd9753 100644
              Ok(w) => Rc::new(w),
              Err(e) => {
 diff --git a/crates/rt/src/input.rs b/crates/rt/src/input.rs
-index 267cfae..17577af 100644
+index 267cfae..5265f2d 100644
 --- a/crates/rt/src/input.rs
 +++ b/crates/rt/src/input.rs
 @@ -186,13 +186,16 @@ fn parse_script(s: &str) -> Result<Vec<Step>, String> {
@@ -37,7 +37,7 @@ index 267cfae..17577af 100644
                  Vec::new()
              }
              Err(_) => Vec::new(),
-@@ -200,25 +203,105 @@ fn scripted() -> Option<PadState> {
+@@ -200,25 +203,131 @@ fn scripted() -> Option<PadState> {
          (std::time::Instant::now(), steps)
      });
      let t = start.elapsed().as_secs_f64();
@@ -66,7 +66,7 @@ index 267cfae..17577af 100644
 +        offset: u64,
 +        pending: String,
 +        steps: Vec<Step>,
-+    }
+     }
 +    static LIVE: [std::sync::Mutex<Option<Live>>; 2] = [std::sync::Mutex::new(None), std::sync::Mutex::new(None)];
 +    let Some(cell) = LIVE.get(player) else { return Vec::new() };
 +    let mut guard = cell.lock().unwrap();
@@ -92,7 +92,7 @@ index 267cfae..17577af 100644
 +            Ok(steps) => live.steps.extend(steps.into_iter().map(|s| Step { from: s.from + now, to: s.to + now, pad: s.pad })),
 +            Err(e) => eprintln!("kirikae: KIRIKAE_INPUT_FILE line ignored: {e}"),
 +        }
-     }
++    }
 +    live.steps.retain(|s| s.to > now);
 +    live.steps.iter().map(|s| Step { from: s.from, to: s.to, pad: s.pad }).collect()
 +}
@@ -110,6 +110,32 @@ index 267cfae..17577af 100644
      s
  }
  
++/// Rumble for a player's gamepad: the Switch's HD rumble has a low and a high band per device (left/right
++/// Joy-Con half); the strongest of each band drives the XInput heavy (left) and light (right) motor.
++pub fn rumble(player: usize, device: usize, low: f32, high: f32) {
++    static LEVELS: std::sync::Mutex<[[(f32, f32); 2]; 4]> = std::sync::Mutex::new([[(0.0, 0.0); 2]; 4]);
++    if std::env::var_os("KIRIKAE_NO_RUMBLE").is_some_and(|v| v != "0") || player >= 4 {
++        return;
++    }
++    let (l, h) = {
++        let mut levels = LEVELS.lock().unwrap();
++        levels[player][device.min(1)] = (low.clamp(0.0, 1.0), high.clamp(0.0, 1.0));
++        let d = levels[player];
++        (d[0].0.max(d[1].0), d[0].1.max(d[1].1))
++    };
++    // Linear HD rumble amplitudes feel weak on Xbox-style motors: lift the low end like emulators do.
++    let gain = std::env::var("KIRIKAE_RUMBLE_GAIN").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).max(0.0);
++    let curve = |a: f32| ((a + a.sqrt()) * 0.5 * gain).clamp(0.0, 1.0);
++    let (l, h) = (curve(l), curve(h));
++    if std::env::var_os("KIRIKAE_TRACE_RUMBLE").is_some() {
++        eprintln!("kirikae: rumble player {} device {device}: low {low:.2} high {high:.2} -> motors {l:.2} {h:.2}", player + 1);
++    }
++    let pad_index = if keyboard_alone() { player.checked_sub(1) } else { Some(player) };
++    if let Some(i) = pad_index {
++        gamepad::set_rumble(i, l, h);
++    }
++}
++
 +fn keyboard_alone() -> bool {
 +    std::env::var("KIRIKAE_KEYBOARD_ALONE").is_ok_and(|v| v != "0")
 +}
@@ -151,7 +177,62 @@ index 267cfae..17577af 100644
  #[cfg(windows)]
  mod gamepad {
      use std::ffi::{c_char, c_void};
-@@ -305,6 +388,36 @@ mod gamepad {
+@@ -241,6 +350,7 @@ mod gamepad {
+     }
+ 
+     type GetState = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
++    type SetState = unsafe extern "system" fn(u32, *mut [u16; 2]) -> u32;
+ 
+     unsafe extern "system" {
+         fn LoadLibraryA(name: *const c_char) -> *mut c_void;
+@@ -249,6 +359,9 @@ mod gamepad {
+ 
+     struct Pads {
+         get_state: Option<GetState>,
++        set_state: Option<SetState>,
++        /// XInput slot of the Nth connected pad.
++        slots: [usize; 4],
+         connected: [bool; 4],
+         last_scan: Option<Instant>,
+     }
+@@ -273,6 +386,36 @@ mod gamepad {
+         None
+     }
+ 
++    fn load_set() -> Option<SetState> {
++        for dll in [c"xinput1_4.dll", c"xinput1_3.dll", c"xinput9_1_0.dll"] {
++            // SAFETY: NUL-terminated names; XInputSetState has this signature in every XInput version.
++            unsafe {
++                let module = LoadLibraryA(dll.as_ptr());
++                if module.is_null() {
++                    continue;
++                }
++                let f = GetProcAddress(module, c"XInputSetState".as_ptr());
++                if !f.is_null() {
++                    return Some(std::mem::transmute::<*mut c_void, SetState>(f));
++                }
++            }
++        }
++        None
++    }
++
++    /// Sets the motors of the Nth connected pad (0.0-1.0 each).
++    pub fn set_rumble(index: usize, low: f32, high: f32) {
++        let pads = PADS.lock().unwrap();
++        let Some(pads) = pads.as_ref() else { return };
++        let (Some(set_state), Some(&slot)) = (pads.set_state, pads.slots.get(index)) else { return };
++        if !pads.connected.get(slot).copied().unwrap_or(false) {
++            return;
++        }
++        let mut v = [(low * 65535.0) as u16, (high * 65535.0) as u16];
++        // SAFETY: `v` is a valid XINPUT_VIBRATION (two u16 motor speeds).
++        unsafe { set_state(slot as u32, &mut v) };
++    }
++
+     fn axis(v: i16, dead: i32) -> i32 {
+         let v = (v as i32).clamp(-STICK_MAX, STICK_MAX);
+         if v.abs() < dead { 0 } else { v }
+@@ -305,9 +448,40 @@ mod gamepad {
          PadState { buttons, left: (axis(s.lx, 7849), axis(s.ly, 7849)), right: (axis(s.rx, 8689), axis(s.ry, 8689)) }
      }
  
@@ -159,7 +240,7 @@ index 267cfae..17577af 100644
 +    pub fn poll_all() -> [Option<PadState>; 4] {
 +        let mut out = [None; 4];
 +        let mut pads = PADS.lock().unwrap();
-+        let pads = pads.get_or_insert_with(|| Pads { get_state: load(), connected: [false; 4], last_scan: None });
++        let pads = pads.get_or_insert_with(|| Pads { get_state: load(), set_state: load_set(), slots: [0; 4], connected: [false; 4], last_scan: None });
 +        let Some(get_state) = pads.get_state else { return out };
 +        let scan = pads.last_scan.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
 +        if scan {
@@ -178,8 +259,9 @@ index 267cfae..17577af 100644
 +        }
 +        // Connected pads first, so player 2 is the second pad whatever its slot.
 +        let mut packed = [None; 4];
-+        for (k, p) in out.into_iter().flatten().enumerate() {
++        for (k, (slot, p)) in out.into_iter().enumerate().filter_map(|(i, p)| p.map(|p| (i, p))).enumerate() {
 +            packed[k] = Some(p);
++            pads.slots[k] = slot;
 +        }
 +        packed
 +    }
@@ -187,8 +269,12 @@ index 267cfae..17577af 100644
 +    #[allow(dead_code)]
      pub fn poll() -> Option<PadState> {
          let mut pads = PADS.lock().unwrap();
-         let pads = pads.get_or_insert_with(|| Pads { get_state: load(), connected: [false; 4], last_scan: None });
-@@ -338,13 +451,21 @@ mod gamepad {
+-        let pads = pads.get_or_insert_with(|| Pads { get_state: load(), connected: [false; 4], last_scan: None });
++        let pads = pads.get_or_insert_with(|| Pads { get_state: load(), set_state: load_set(), slots: [0; 4], connected: [false; 4], last_scan: None });
+         let get_state = pads.get_state?;
+         let scan = pads.last_scan.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
+         if scan {
+@@ -338,13 +512,21 @@ mod gamepad {
  
      use super::{button, PadState, STICK_MAX};
  
@@ -212,7 +298,7 @@ index 267cfae..17577af 100644
          const MAP: [(Button, u64); 16] = [
              (Button::DPadUp, button::UP),
              (Button::DPadDown, button::DOWN),
-@@ -363,7 +484,6 @@ mod gamepad {
+@@ -363,7 +545,6 @@ mod gamepad {
              (Button::West, button::Y),
              (Button::North, button::X),
          ];
@@ -220,7 +306,7 @@ index 267cfae..17577af 100644
          let buttons = MAP.iter().filter(|(b, _)| pad.is_pressed(*b)).fold(0, |acc, (_, n)| acc | n);
          let stick = |x: Axis, y: Axis| (axis(pad.value(x), 0.24), axis(pad.value(y), 0.24));
          Some(PadState { buttons, left: stick(Axis::LeftStickX, Axis::LeftStickY), right: stick(Axis::RightStickX, Axis::RightStickY) })
-@@ -380,11 +500,11 @@ mod gamepad {
+@@ -380,11 +561,13 @@ mod gamepad {
          loop {
              gilrs.next_event_blocking(Some(Duration::from_millis(8)));
              while gilrs.next_event().is_some() {}
@@ -230,6 +316,8 @@ index 267cfae..17577af 100644
      }
  
 -    pub fn poll() -> Option<PadState> {
++    pub fn set_rumble(_index: usize, _low: f32, _high: f32) {}
++
 +    pub fn poll_all() -> [Option<PadState>; 4] {
          static STARTED: OnceLock<()> = OnceLock::new();
          STARTED.get_or_init(|| {
@@ -304,7 +392,7 @@ index a494825..9c86022 100644
              2 => io_result(f.flush()),
              3 => io_result(f.set_len(req.u64(0))),
 diff --git a/crates/rt/src/services/hid.rs b/crates/rt/src/services/hid.rs
-index 6feabb0..a343b53 100644
+index 6feabb0..b0624ed 100644
 --- a/crates/rt/src/services/hid.rs
 +++ b/crates/rt/src/services/hid.rs
 @@ -124,6 +124,8 @@ struct Npads {
@@ -383,3 +471,48 @@ index 6feabb0..a343b53 100644
          if changed.is_empty() {
              return;
          }
+@@ -372,7 +425,20 @@ impl Service for Hid {
+         match req.cmd {
+             0 => Reply::ok().object(Arc::new(AppletResource)),
+             1 | 11 | 21 | 31 | 40 | 66 | 67 | 68 | 69 | 82 | 103 | 104 | 109 | 122 | 123 | 124 | 125 | 128 | 129 | 130 | 131
+-            | 132 | 133 | 201 | 206 | 1000 => crate::services::stub::plain_ok(),
++            | 132 | 133 | 1000 => crate::services::stub::plain_ok(),
++            201 => {
++                vibrate(req.u32(0), &req.data[4.min(req.data.len())..]);
++                Reply::ok()
++            }
++            206 => {
++                let p = c.process();
++                let read = |i: usize| req.in_buf(i).and_then(|b| p.memory.read(b.addr, b.size.min(0x400))).unwrap_or_default();
++                let (handles, values) = (read(0), read(1));
++                for (h, v) in handles.chunks_exact(4).zip(values.chunks_exact(16)) {
++                    vibrate(u32::from_le_bytes(h.try_into().unwrap()), v);
++                }
++                Reply::ok()
++            }
+             100 => {
+                 SUPPORTED_STYLES.store(req.u32(0), Relaxed);
+                 npads(c).tick(c.process());
+@@ -416,6 +482,22 @@ impl Service for Hid {
+     }
+ }
+ 
++/// A VibrationDeviceHandle (type, npad id, device index) and a VibrationValue (amp low, freq low, amp high,
++/// freq high) sent to the player's gamepad.
++fn vibrate(handle: u32, value: &[u8]) {
++    let f = |i: usize| value.get(i * 4..i * 4 + 4).map_or(0.0, |b| f32::from_le_bytes(b.try_into().unwrap()));
++    let npad = (handle >> 8) & 0xff;
++    let device = ((handle >> 16) & 0xff) as usize;
++    let player = match npad {
++        0x20 | 0x10 => 0,
++        id => id as usize,
++    };
++    if std::env::var_os("KIRIKAE_TRACE_RUMBLE").is_some_and(|v| v == "2") {
++        eprintln!("kirikae: vibration handle {handle:#010x}: {:.2}@{:.0}Hz {:.2}@{:.0}Hz", f(0), f(1), f(2), f(3));
++    }
++    crate::input::rumble(player, device, f(0), f(2));
++}
++
+ struct ActiveVibrationDeviceList;
+ 
+ impl Service for ActiveVibrationDeviceList {

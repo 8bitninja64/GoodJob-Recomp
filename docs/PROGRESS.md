@@ -26,3 +26,7 @@ Milestones: discovered ✔ lifted ✔ compiled ✔ linked ✔ booted ✔ menu �
 - Patch: per-player input (`input::state_for`, `player_count`): player 1 = keyboard + test scripts + first gamepad, player N = Nth gamepad (XInput on Windows, gilrs on Linux); `KIRIKAE_KEYBOARD_ALONE=1` makes the keyboard its own player; `KIRIKAE_PLAYERS=n` forces a count; `KIRIKAE_INPUT_P2` / `KIRIKAE_INPUT_FILE_P2` script player 2 for tests. HID writes Pro Controllers at NpadId 1-3 for the extra players; the controller applet reports the real count.
 - Verified (run c1, `tools/drive.py start c1 --p2`): Co-op Play → floor 1 spawns two workers; each moves only with its own input. kirikae-rt unit tests 210/210 pass. Single-player path unchanged (extra slots appear only with more than one player).
 - Not yet tested with two physical controllers (none connected to this PC overnight).
+
+### Rumble
+- hid 201/206 (SendVibrationValue/Values) were stubs. Patch decodes VibrationDeviceHandle (npad, device) + VibrationValue and drives the player's XInput motors (low band → heavy motor, high band → light motor, strongest of the two Joy-Con halves, curve (a+√a)/2, `KIRIKAE_RUMBLE_GAIN`, `KIRIKAE_NO_RUMBLE=1`). Linux: no-op for now.
+- Verified by trace (`KIRIKAE_TRACE_RUMBLE=2`): handles 0x00000003/0x00010003 (Pro Controller, npad 0, devices 0/1), idle value 0@160 Hz/0@320 Hz, the Settings → Rumble toggle sends non-zero 160 Hz pulses. Not felt on a physical pad yet (none connected).
