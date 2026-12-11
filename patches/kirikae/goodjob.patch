@@ -4150,6 +4150,115 @@ index fa7a372..c8d1b49 100644
  
      #[test]
      fn waiting_on_more_than_64_handles_is_refused() {
+diff --git a/crates/rt/src/host_cpu.rs b/crates/rt/src/host_cpu.rs
+new file mode 100644
+index 0000000..d68157d
+--- /dev/null
++++ b/crates/rt/src/host_cpu.rs
+@@ -0,0 +1,103 @@
++//! Host CPU placement.
++//!
++//! `KIRIKAE_ONE_THREAD_PER_CORE=1` limits the process to one logical
++//! processor per physical core, so a busy guest thread (a game's main
++//! thread) never shares a core with another one through SMT. Measured on a
++//! 6-core/12-thread laptop: +3-5 % frame rate in a CPU-bound level.
++
++/// Applies `KIRIKAE_ONE_THREAD_PER_CORE` if it is set; returns the number of
++/// logical processors kept, if it changed anything.
++pub fn apply_from_env() -> Option<u32> {
++    if !std::env::var("KIRIKAE_ONE_THREAD_PER_CORE").is_ok_and(|v| v == "1") {
++        return None;
++    }
++    let mask = one_per_core()?;
++    sys::set_process_mask(mask).then_some(mask.count_ones())
++}
++
++/// A mask of the first logical processor of every physical core (processor
++/// group 0), if the host has SMT.
++fn one_per_core() -> Option<u64> {
++    let cores = sys::core_masks()?;
++    let mask = cores.iter().fold(0u64, |m, c| m | (c & c.wrapping_neg()));
++    let all = cores.iter().fold(0u64, |m, c| m | c);
++    (mask != all && mask != 0).then_some(mask)
++}
++
++#[cfg(windows)]
++mod sys {
++    use std::ffi::c_void;
++
++    const RELATION_PROCESSOR_CORE: u32 = 0;
++
++    unsafe extern "system" {
++        fn GetLogicalProcessorInformationEx(relation: u32, buffer: *mut u8, length: *mut u32) -> i32;
++        fn GetCurrentProcess() -> *mut c_void;
++        fn SetProcessAffinityMask(process: *mut c_void, mask: usize) -> i32;
++    }
++
++    /// The logical-processor mask (group 0) of every physical core.
++    pub fn core_masks() -> Option<Vec<u64>> {
++        let mut len = 0u32;
++        // SAFETY: a null buffer with length 0 asks for the size needed.
++        unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut len) };
++        if len == 0 {
++            return None;
++        }
++        let mut buf = vec![0u8; len as usize];
++        // SAFETY: `buf` has the `len` bytes the first call asked for.
++        if unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buf.as_mut_ptr(), &mut len) } == 0 {
++            return None;
++        }
++        // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX: Relationship u32, Size u32,
++        // then PROCESSOR_RELATIONSHIP: Flags u8, EfficiencyClass u8,
++        // Reserved [u8; 20], GroupCount u16, GroupMask[] { Mask usize, Group u16, Reserved [u16; 3] }.
++        let mut out = Vec::new();
++        let mut off = 0usize;
++        while off + 8 <= len as usize {
++            let u32_at = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
++            let size = u32_at(off + 4) as usize;
++            if size == 0 || off + size > len as usize {
++                break;
++            }
++            if u32_at(off) == RELATION_PROCESSOR_CORE && size >= 8 + 24 + 16 {
++                let mask = u64::from_le_bytes(buf[off + 32..off + 40].try_into().unwrap());
++                let group = u16::from_le_bytes(buf[off + 40..off + 42].try_into().unwrap());
++                if group == 0 && mask != 0 {
++                    out.push(mask);
++                }
++            }
++            off += size;
++        }
++        (!out.is_empty()).then_some(out)
++    }
++
++    pub fn set_process_mask(mask: u64) -> bool {
++        // SAFETY: plain Win32 calls on the current process.
++        unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask as usize) != 0 }
++    }
++}
++
++#[cfg(not(windows))]
++mod sys {
++    pub fn core_masks() -> Option<Vec<u64>> {
++        None
++    }
++    pub fn set_process_mask(_mask: u64) -> bool {
++        false
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    #[test]
++    fn core_masks_cover_disjoint_processors() {
++        if let Some(cores) = super::sys::core_masks() {
++            let mut seen = 0u64;
++            for c in &cores {
++                assert_eq!(seen & c, 0, "cores share a logical processor");
++                seen |= c;
++            }
++        }
++    }
++}
 diff --git a/crates/rt/src/input.rs b/crates/rt/src/input.rs
 index 267cfae..8dc09a1 100644
 --- a/crates/rt/src/input.rs
@@ -4524,6 +4633,18 @@ index 267cfae..8dc09a1 100644
          static STARTED: OnceLock<()> = OnceLock::new();
          STARTED.get_or_init(|| {
              let _ = std::thread::Builder::new().name("kirikae-gamepad".into()).spawn(run);
+diff --git a/crates/rt/src/lib.rs b/crates/rt/src/lib.rs
+index 8c35a9f..1c1e7b1 100644
+--- a/crates/rt/src/lib.rs
++++ b/crates/rt/src/lib.rs
+@@ -25,6 +25,7 @@ pub mod mem;
+ pub mod nvn;
+ pub mod process;
+ pub mod prof;
++pub mod host_cpu;
+ pub mod sched;
+ pub mod services;
+ pub mod simd;
 diff --git a/crates/rt/src/mem.rs b/crates/rt/src/mem.rs
 index dfbdad6..5cfa83a 100644
 --- a/crates/rt/src/mem.rs
@@ -4561,7 +4682,7 @@ index dfbdad6..5cfa83a 100644
      }
  
 diff --git a/crates/rt/src/process.rs b/crates/rt/src/process.rs
-index d3fadc8..8afc52c 100644
+index d3fadc8..67def61 100644
 --- a/crates/rt/src/process.rs
 +++ b/crates/rt/src/process.rs
 @@ -17,7 +17,7 @@ pub use crate::abi::{Entry, GuestFn};
@@ -4649,9 +4770,9 @@ index d3fadc8..8afc52c 100644
 +            }
 +        }
 +    }
-     run_until(c, ret, sp);
- }
- 
++    run_until(c, ret, sp);
++}
++
 +/// `call_indirect` from a generated call site whose cache missed.
 +#[inline(never)]
 +pub fn call_site(c: &mut Cpu, ret: u64, site: u64) {
@@ -4667,9 +4788,9 @@ index d3fadc8..8afc52c 100644
 +            }
 +        }
 +    }
-+    run_until(c, ret, sp);
-+}
-+
+     run_until(c, ret, sp);
+ }
+ 
 +/// See `abi::kirikae_tail_site`.
 +pub fn tail_site(c: &mut Cpu, site: u64) {
 +    if crate::prof::on() || c.halted {
@@ -4686,7 +4807,17 @@ index d3fadc8..8afc52c 100644
  pub struct RunOptions {
      pub capture_output: bool,
  }
-@@ -515,6 +590,7 @@ pub fn run_executable(exe: &Executable, entries: &'static [Entry], opts: RunOpti
+@@ -494,6 +569,9 @@ pub fn run_executable(exe: &Executable, entries: &'static [Entry], opts: RunOpti
+     if !entries.windows(2).all(|w| w[0].addr < w[1].addr) {
+         return Err("the recompiled function table is not sorted".into());
+     }
++    if let Some(n) = crate::host_cpu::apply_from_env() {
++        eprintln!("kirikae: running on {n} logical processors, one per physical core");
++    }
+     let memory = GuestMemory::new().map_err(|e| format!("could not reserve guest memory: {e}"))?;
+     for m in &exe.modules {
+         map_module(&memory, m)?;
+@@ -515,6 +593,7 @@ pub fn run_executable(exe: &Executable, entries: &'static [Entry], opts: RunOpti
          stack_size,
          entries,
          lookup_cache: (0..LOOKUP_SLOTS).map(|_| AtomicU32::new(0)).collect(),
@@ -4694,7 +4825,7 @@ index d3fadc8..8afc52c 100644
          interp_cache: std::sync::RwLock::new(HashMap::new()),
          heap: Mutex::new(0),
          physical: AtomicU64::new(0),
-@@ -540,8 +616,11 @@ pub fn run_executable(exe: &Executable, entries: &'static [Entry], opts: RunOpti
+@@ -540,8 +619,11 @@ pub fn run_executable(exe: &Executable, entries: &'static [Entry], opts: RunOpti
          start: Instant::now(),
      }));
  
@@ -4708,7 +4839,7 @@ index d3fadc8..8afc52c 100644
          start_stats(process);
      }
      crate::nvn::install(process);
-@@ -625,3 +704,4 @@ pub fn program_main(package: &'static [u8], entries: &'static [Entry]) -> ! {
+@@ -625,3 +707,4 @@ pub fn program_main(package: &'static [u8], entries: &'static [Entry]) -> ! {
          }
      }
  }

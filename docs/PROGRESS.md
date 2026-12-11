@@ -77,3 +77,27 @@ Milestones: discovered ✔ lifted ✔ compiled ✔ linked ✔ booted ✔ menu �
 - Verified: level 703 at 2× loads, ~29 fps, mixer ~12 %; floor 9 level at 2× loads (several runs), ~16.5 fps. Before: both froze on the loading screen at 1× and 2×.
 - Remaining: in the floor 9 level the Unity main thread needs ~57 ms native per frame (heavy SIMD helper use), so it runs ~16 fps.
 
+
+### 60 fps in every level (2026-12-11/12)
+Goal: a locked 60 in 60 fps mode (`fps = 60`). The heaviest level is floor 9 "Gather the Executives"; measured at 1× on the dev laptop (i7-10750H, 6 cores/12 threads, throttles under load), `KIRIKAE_STATS=fps`, after ~110 s once the level runs.
+
+| Step (Kirikae patch) | Floor 9 fps (60 fps mode) |
+|---|---|
+| Start of this work (after the load-hang fix) | ~16 |
+| NEON lifting, 128-bit vector registers, lazy flags, call-site cache, tail calls (da0668a) | 51-54 |
+| Small leaf functions inlined, System V guest calls, register-planner fix (cff75af) | 54-56 |
+| Mask only the base register of guest accesses, guard pages both sides (32e8566) | 56-58 |
+| Hot functions placed together in game.exe (`profiles/goodjob.hot`) (5c33c94) | 57-58 |
+| Slow paths moved out as cold blocks (496eeaa) | 57-59, uncapped 61-64 |
+| Frame limiter keeps its schedule after a late frame (97afa83) | 58-59 |
+| Register cache holds a guest register across blocks only if read soon (2062fd0) | 58-59.6; no limit 60-62 |
+| FRSQRTE inlined (Unity job workers called it ~3 M/s) (741aa44) | same; workers cheaper |
+| Optional one thread per core (opt-in) | +0-1 |
+
+- Level 703 "Machine Learning" (heaviest before floor 9): a steady 60.0 fps, 150-170 without the limit (run l703).
+- Same build: level 101 (`tools/bench_level101.input`) 60.0 fps, 148-195 uncapped; floor hubs 1, 4, 6, 8 60.0 fps, 108-150 uncapped (runs b101, hub1-hub8).
+- `KIRIKAE_ONE_THREAD_PER_CORE=1` / `goodjob.cfg one_thread_per_core = 1` keeps one logical processor per physical core. Floor 9 back to back: 57.8-59.0 with it, 57.4-58.8 without, worst frames longer; so it stays off by default.
+- Floor 9 frames over 45 ms in the level were only the frame dumps of the measuring runs; about a third of its frames take 18-25 ms, so the frame time varies a lot around 16 ms.
+- Floor 9 is bound by the Unity main thread's recompiled code (~15 ms per frame); its hottest instructions wait on guest data loads (pointer chasing through game objects). Not the render thread (removing its core wait changed nothing) and not helpers (~160 k op calls/s).
+- Method: relink with a linker map (`cargo rustc ... -C link-arg=/MAP:`), sample one guest thread's RIP from outside, attribute to `kirikae_g_<guest address>`; `tools/hot_list.py` turns such samples into the hot list. `KIRIKAE_HITCH_MS=<ms>` logs long frames; `KIRIKAE_SIMD_HIST=<file>` writes interpreted SIMD words and op-helper counts.
+- Measurement noise: other work on the PC (builds) drops fps by 10-40 % for minutes; compare runs back to back and repeat.

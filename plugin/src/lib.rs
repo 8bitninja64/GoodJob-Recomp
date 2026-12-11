@@ -10,6 +10,10 @@
 //!   (`KIRIKAE_RES_SCALE`); the result is filtered down to the window, so it also smooths edges.
 //! - `anisotropy = 16` raises texture filtering of mipmapped textures (`KIRIKAE_ANISOTROPY`).
 //! - `keep_aspect = 1` (default) keeps 16:9 with black bars in other window shapes (`KIRIKAE_KEEP_ASPECT`).
+//!
+//! CPU: `one_thread_per_core = 1` runs the game on one logical processor per physical core, so its main
+//! thread never shares a core through SMT (`KIRIKAE_ONE_THREAD_PER_CORE`). Off by default: on a 6-core
+//! laptop it gave under 1 fps in the busiest level and slightly longer worst frames.
 
 use std::sync::OnceLock;
 
@@ -58,6 +62,7 @@ pub fn install() {
     setting("resolution_scale", "KIRIKAE_RES_SCALE", None);
     setting("anisotropy", "KIRIKAE_ANISOTROPY", None);
     setting("keep_aspect", "KIRIKAE_KEEP_ASPECT", Some("1"));
+    setting("one_thread_per_core", "KIRIKAE_ONE_THREAD_PER_CORE", None);
     if let Ok(s) = std::env::var("KIRIKAE_RES_SCALE") && s.trim() != "1" {
         eprintln!("goodjob: resolution scale {}", s.trim());
     }

@@ -68,6 +68,11 @@ The Switch game runs at 30 fps. Its logic uses measured time, so it can present 
 create `goodjob.cfg` next to `game.exe` containing `fps = 60` (or set `GOODJOB_FPS=60`). On a CPU that
 cannot hold 60 the game still runs at normal speed, just below 60 fps.
 
+On the test laptop (Core i7-10750H, 6 cores) every level checked holds 60 except the floor 9 level
+"Gather the Executives", the busiest one, which runs 58-60 fps. If a level runs a little below 60 on
+a CPU with more threads than cores, `one_thread_per_core = 1` may help slightly (it keeps the game's
+main thread off a shared core).
+
 ## Graphics settings
 
 Also in `goodjob.cfg` (one `key = value` per line, `#` starts a comment):
@@ -77,6 +82,7 @@ Also in `goodjob.cfg` (one `key = value` per line, `#` starts a comment):
 | `resolution_scale` | 1 (default) to 8 | Renders the game's screen-sized images at N× 1920x1080 (2 = 3840x2160, 3 = 5760x3240). Sharper on high-resolution screens; on a 1080p screen it acts as supersampling and smooths edges. Same as `KIRIKAE_RES_SCALE`. |
 | `anisotropy` | 1 to 16 | Raises texture filtering on surfaces seen at an angle. Same as `KIRIKAE_ANISOTROPY`. |
 | `keep_aspect` | 1 (default) or 0 | 1 keeps the 16:9 picture with black bars when the window has another shape; 0 stretches it. Same as `KIRIKAE_KEEP_ASPECT`. |
+| `one_thread_per_core` | 0 (default) or 1 | 1 runs the game on one logical processor per physical CPU core. Same as `KIRIKAE_ONE_THREAD_PER_CORE`. |
 
 Example:
 
