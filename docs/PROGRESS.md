@@ -50,3 +50,10 @@ Milestones: discovered ✔ lifted ✔ compiled ✔ linked ✔ booted ✔ menu �
 - Stats (run s60, level 401): one global guest lock; main game thread ~15 ms native per frame, render thread ~5 ms, two job workers ~4 ms each. Bound by generated-code speed on the main thread, not GPU (8 s GPU work in ~140 s).
 - `--fast-regs` (Kirikae codegen option, `tools/build.py --fast-regs`): floor-1 hub uncapped 86-87 fps vs 89-90 fps default — no gain, not used.
 - Copy-engine image reads cost ~3.9 s "reading back" per ~140 s run (each waits for the GPU); acceptable, a candidate if levels with many readbacks hitch.
+
+### Level 303 Swimming Pool (run f3)
+- Entered from the floor 3 hub: objective "Gather the pool toys 0/30", HUD/timer fine; translucent pool water with visible steps, floating mattress, wall fade when the worker walks behind a wall: all render correctly.
+- Doors: walk into the frame from the hub side and push through; the level banner text animates in (a shot taken early shows only the number).
+
+### Level 701 Assembly Line (run f7)
+- Floor 7 hub renders; 701 entered: "Construct the mini-bots 0/3", conveyor belts, robot arm with translucent red light beam, parts on the belt; no visual faults seen in the intro or first seconds of play.
