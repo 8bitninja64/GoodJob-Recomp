@@ -12,15 +12,37 @@ index 8fdcb21..4bd9753 100644
              Ok(w) => Rc::new(w),
              Err(e) => {
 diff --git a/crates/rt/src/input.rs b/crates/rt/src/input.rs
-index 267cfae..aa8625f 100644
+index 267cfae..17577af 100644
 --- a/crates/rt/src/input.rs
 +++ b/crates/rt/src/input.rs
-@@ -200,13 +200,53 @@ fn scripted() -> Option<PadState> {
+@@ -186,13 +186,16 @@ fn parse_script(s: &str) -> Result<Vec<Step>, String> {
+     Ok(steps)
+ }
+ 
+-fn scripted() -> Option<PadState> {
+-    static SCRIPT: std::sync::OnceLock<(std::time::Instant, Vec<Step>)> = std::sync::OnceLock::new();
+-    let (start, steps) = SCRIPT.get_or_init(|| {
+-        let steps = match std::env::var("KIRIKAE_INPUT").map(|s| parse_script(&s)) {
++fn scripted(player: usize) -> Option<PadState> {
++    type Script = (std::time::Instant, Vec<Step>);
++    static SCRIPTS: [std::sync::OnceLock<Script>; 2] = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
++    let slot = SCRIPTS.get(player)?;
++    let (start, steps) = slot.get_or_init(|| {
++        let var = if player == 0 { "KIRIKAE_INPUT" } else { "KIRIKAE_INPUT_P2" };
++        let steps = match std::env::var(var).map(|s| parse_script(&s)) {
+             Ok(Ok(steps)) => steps,
+             Ok(Err(e)) => {
+-                eprintln!("kirikae: KIRIKAE_INPUT ignored: {e}");
++                eprintln!("kirikae: {var} ignored: {e}");
+                 Vec::new()
+             }
+             Err(_) => Vec::new(),
+@@ -200,25 +203,105 @@ fn scripted() -> Option<PadState> {
          (std::time::Instant::now(), steps)
      });
      let t = start.elapsed().as_secs_f64();
 -    steps.iter().filter(|s| (s.from..s.to).contains(&t)).map(|s| s.pad).reduce(|a, b| PadState {
-+    let live = live_steps(t);
++    let live = live_steps(player, t);
 +    steps.iter().chain(live.iter()).filter(|s| (s.from..s.to).contains(&t)).map(|s| s.pad).reduce(|a, b| PadState {
          buttons: a.buttons | b.buttons,
          left: if b.left != (0, 0) { b.left } else { a.left },
@@ -28,9 +50,16 @@ index 267cfae..aa8625f 100644
      })
  }
  
+-pub fn state() -> PadState {
+-    let mut s = keyboard();
+-    for g in [gamepad::poll(), scripted()].into_iter().flatten() {
+-        s.buttons |= g.buttons;
+-        let pick = |a: i32, b: i32| if b.abs() > a.abs() { b } else { a };
+-        s.left = (pick(s.left.0, g.left.0), pick(s.left.1, g.left.1));
+-        s.right = (pick(s.right.0, g.right.0), pick(s.right.1, g.right.1));
 +/// `KIRIKAE_INPUT_FILE`: a file that test drivers append script items to while the game runs. Times in a
 +/// line count from the moment the line is read (`0-2:LUP`, `0.5:A`). Lines are read once, as they appear.
-+fn live_steps(now: f64) -> Vec<Step> {
++fn live_steps(player: usize, now: f64) -> Vec<Step> {
 +    use std::io::{Read, Seek, SeekFrom};
 +    struct Live {
 +        path: Option<std::path::PathBuf>,
@@ -38,10 +67,11 @@ index 267cfae..aa8625f 100644
 +        pending: String,
 +        steps: Vec<Step>,
 +    }
-+    static LIVE: std::sync::Mutex<Option<Live>> = std::sync::Mutex::new(None);
-+    let mut guard = LIVE.lock().unwrap();
++    static LIVE: [std::sync::Mutex<Option<Live>>; 2] = [std::sync::Mutex::new(None), std::sync::Mutex::new(None)];
++    let Some(cell) = LIVE.get(player) else { return Vec::new() };
++    let mut guard = cell.lock().unwrap();
 +    let live = guard.get_or_insert_with(|| Live {
-+        path: std::env::var_os("KIRIKAE_INPUT_FILE").map(Into::into),
++        path: std::env::var_os(if player == 0 { "KIRIKAE_INPUT_FILE" } else { "KIRIKAE_INPUT_FILE_P2" }).map(Into::into),
 +        offset: 0,
 +        pending: String::new(),
 +        steps: Vec::new(),
@@ -62,14 +92,165 @@ index 267cfae..aa8625f 100644
 +            Ok(steps) => live.steps.extend(steps.into_iter().map(|s| Step { from: s.from + now, to: s.to + now, pad: s.pad })),
 +            Err(e) => eprintln!("kirikae: KIRIKAE_INPUT_FILE line ignored: {e}"),
 +        }
-+    }
+     }
 +    live.steps.retain(|s| s.to > now);
 +    live.steps.iter().map(|s| Step { from: s.from, to: s.to, pad: s.pad }).collect()
 +}
 +
- pub fn state() -> PadState {
-     let mut s = keyboard();
-     for g in [gamepad::poll(), scripted()].into_iter().flatten() {
++fn merge(mut s: PadState, g: PadState) -> PadState {
++    s.buttons |= g.buttons;
++    let pick = |a: i32, b: i32| if b.abs() > a.abs() { b } else { a };
++    s.left = (pick(s.left.0, g.left.0), pick(s.left.1, g.left.1));
++    s.right = (pick(s.right.0, g.right.0), pick(s.right.1, g.right.1));
++    s
++}
++
++fn finish(mut s: PadState) -> PadState {
+     s.buttons |= stick_bits(s.left, button::STICK_L_LEFT) | stick_bits(s.right, button::STICK_R_LEFT);
+     s
+ }
+ 
++fn keyboard_alone() -> bool {
++    std::env::var("KIRIKAE_KEYBOARD_ALONE").is_ok_and(|v| v != "0")
++}
++
++/// How many players are connected: `KIRIKAE_PLAYERS` (1-4) when set, otherwise one per connected gamepad
++/// (at least one; the keyboard counts as its own player with `KIRIKAE_KEYBOARD_ALONE=1`), plus player 2
++/// whenever a `KIRIKAE_INPUT_P2`/`KIRIKAE_INPUT_FILE_P2` test script is given.
++pub fn player_count() -> usize {
++    if let Some(n) = std::env::var("KIRIKAE_PLAYERS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
++        return n.clamp(1, 4);
++    }
++    let pads = gamepad::poll_all().iter().filter(|p| p.is_some()).count();
++    let mut n = if keyboard_alone() { pads + 1 } else { pads.max(1) };
++    if std::env::var_os("KIRIKAE_INPUT_P2").is_some() || std::env::var_os("KIRIKAE_INPUT_FILE_P2").is_some() {
++        n = n.max(2);
++    }
++    n.min(4)
++}
++
++/// Player 1 (index 0) is the keyboard, the test scripts and the first gamepad; player N+1 is the next
++/// gamepad (with `KIRIKAE_KEYBOARD_ALONE=1` the keyboard is player 1 alone and gamepads start at player 2).
++pub fn state_for(player: usize) -> PadState {
++    let pads: Vec<PadState> = gamepad::poll_all().into_iter().flatten().collect();
++    let pad_index = if keyboard_alone() { player.checked_sub(1) } else { Some(player) };
++    let mut s = if player == 0 { keyboard() } else { PadState::default() };
++    if let Some(g) = pad_index.and_then(|i| pads.get(i)) {
++        s = merge(s, *g);
++    }
++    if let Some(g) = scripted(player) {
++        s = merge(s, g);
++    }
++    finish(s)
++}
++
++pub fn state() -> PadState {
++    state_for(0)
++}
++
+ #[cfg(windows)]
+ mod gamepad {
+     use std::ffi::{c_char, c_void};
+@@ -305,6 +388,36 @@ mod gamepad {
+         PadState { buttons, left: (axis(s.lx, 7849), axis(s.ly, 7849)), right: (axis(s.rx, 8689), axis(s.ry, 8689)) }
+     }
+ 
++    /// Every XInput slot, in slot order (connected pads only are Some).
++    pub fn poll_all() -> [Option<PadState>; 4] {
++        let mut out = [None; 4];
++        let mut pads = PADS.lock().unwrap();
++        let pads = pads.get_or_insert_with(|| Pads { get_state: load(), connected: [false; 4], last_scan: None });
++        let Some(get_state) = pads.get_state else { return out };
++        let scan = pads.last_scan.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
++        if scan {
++            pads.last_scan = Some(Instant::now());
++        }
++        for i in 0..4 {
++            if !pads.connected[i] && !scan {
++                continue;
++            }
++            let mut st = XInputState::default();
++            // SAFETY: `st` is a valid XINPUT_STATE for the call to fill.
++            pads.connected[i] = unsafe { get_state(i as u32, &mut st) } == 0;
++            if pads.connected[i] {
++                out[i] = Some(convert(&st));
++            }
++        }
++        // Connected pads first, so player 2 is the second pad whatever its slot.
++        let mut packed = [None; 4];
++        for (k, p) in out.into_iter().flatten().enumerate() {
++            packed[k] = Some(p);
++        }
++        packed
++    }
++
++    #[allow(dead_code)]
+     pub fn poll() -> Option<PadState> {
+         let mut pads = PADS.lock().unwrap();
+         let pads = pads.get_or_insert_with(|| Pads { get_state: load(), connected: [false; 4], last_scan: None });
+@@ -338,13 +451,21 @@ mod gamepad {
+ 
+     use super::{button, PadState, STICK_MAX};
+ 
+-    static STATE: Mutex<Option<PadState>> = Mutex::new(None);
++    static STATE: Mutex<[Option<PadState>; 4]> = Mutex::new([None; 4]);
+ 
+     fn axis(v: f32, dead: f32) -> i32 {
+         if v.abs() < dead { 0 } else { (v.clamp(-1.0, 1.0) * STICK_MAX as f32) as i32 }
+     }
+ 
+-    fn read(gilrs: &Gilrs) -> Option<PadState> {
++    fn read_all(gilrs: &Gilrs) -> [Option<PadState>; 4] {
++        let mut out = [None; 4];
++        for (k, (id, _)) in gilrs.gamepads().filter(|(_, g)| g.is_connected()).take(4).enumerate() {
++            out[k] = read(&gilrs.gamepad(id));
++        }
++        out
++    }
++
++    fn read(pad: &gilrs::Gamepad) -> Option<PadState> {
+         const MAP: [(Button, u64); 16] = [
+             (Button::DPadUp, button::UP),
+             (Button::DPadDown, button::DOWN),
+@@ -363,7 +484,6 @@ mod gamepad {
+             (Button::West, button::Y),
+             (Button::North, button::X),
+         ];
+-        let (_, pad) = gilrs.gamepads().find(|(_, g)| g.is_connected())?;
+         let buttons = MAP.iter().filter(|(b, _)| pad.is_pressed(*b)).fold(0, |acc, (_, n)| acc | n);
+         let stick = |x: Axis, y: Axis| (axis(pad.value(x), 0.24), axis(pad.value(y), 0.24));
+         Some(PadState { buttons, left: stick(Axis::LeftStickX, Axis::LeftStickY), right: stick(Axis::RightStickX, Axis::RightStickY) })
+@@ -380,11 +500,11 @@ mod gamepad {
+         loop {
+             gilrs.next_event_blocking(Some(Duration::from_millis(8)));
+             while gilrs.next_event().is_some() {}
+-            *STATE.lock().unwrap() = read(&gilrs);
++            *STATE.lock().unwrap() = read_all(&gilrs);
+         }
+     }
+ 
+-    pub fn poll() -> Option<PadState> {
++    pub fn poll_all() -> [Option<PadState>; 4] {
+         static STARTED: OnceLock<()> = OnceLock::new();
+         STARTED.get_or_init(|| {
+             let _ = std::thread::Builder::new().name("kirikae-gamepad".into()).spawn(run);
+diff --git a/crates/rt/src/services/am/library.rs b/crates/rt/src/services/am/library.rs
+index d4872fe..848c79b 100644
+--- a/crates/rt/src/services/am/library.rs
++++ b/crates/rt/src/services/am/library.rs
+@@ -126,8 +126,10 @@ impl LibraryAppletAccessor {
+     fn output(&self) -> Option<Vec<u8>> {
+         match self.id {
+             APPLET_CONTROLLER => {
+-                let mut v = vec![1, 0, 0, 0];
+-                v.extend_from_slice(&NPAD_HANDHELD.to_le_bytes());
++                let players = crate::input::player_count();
++                let mut v = vec![players as u8, 0, 0, 0];
++                let id = if players > 1 { 0u32 } else { NPAD_HANDHELD };
++                v.extend_from_slice(&id.to_le_bytes());
+                 v.extend_from_slice(&0u32.to_le_bytes());
+                 Some(v)
+             }
 diff --git a/crates/rt/src/services/audio/out.rs b/crates/rt/src/services/audio/out.rs
 index bbe9be7..4b8e56b 100644
 --- a/crates/rt/src/services/audio/out.rs
@@ -122,3 +303,83 @@ index a494825..9c86022 100644
              }
              2 => io_result(f.flush()),
              3 => io_result(f.set_len(req.u64(0))),
+diff --git a/crates/rt/src/services/hid.rs b/crates/rt/src/services/hid.rs
+index 6feabb0..a343b53 100644
+--- a/crates/rt/src/services/hid.rs
++++ b/crates/rt/src/services/hid.rs
+@@ -124,6 +124,8 @@ struct Npads {
+ #[derive(Default)]
+ struct Inner {
+     connected: Option<(usize, &'static Style)>,
++    /// Pro Controllers for players 2-4 (NpadId 1-3), present only with more than one player.
++    extra: [bool; 4],
+     sampling: u64,
+     tail: [u64; 10],
+     count: [u64; 10],
+@@ -245,6 +247,50 @@ impl Npads {
+     }
+ }
+ 
++impl Npads {
++    /// Players 2-4: each gets a Pro Controller at NpadId 1-3 while it is present and the game accepts it.
++    fn update_extra(&self, pads: &[PadState], write: &mut dyn FnMut(u64, &[u8])) -> Vec<u32> {
++        let mut st = self.inner.lock().unwrap();
++        let mut changed = Vec::new();
++        let styles = SUPPORTED_STYLES.load(Relaxed);
++        let ids = SUPPORTED_IDS.load(Relaxed);
++        let main = st.connected.map(|(i, _)| i);
++        let sampling = st.sampling;
++        for i in 1..4 {
++            let allowed = (styles == 0 || styles & STYLE_FULL_KEY != 0) && (ids == 0 || ids & (1 << i) != 0);
++            let want = allowed && i < pads.len() && main != Some(i);
++            if want != st.extra[i] {
++                write_header(write, i, want.then_some(&FULL_KEY));
++                changed.push(npad_id(i));
++                st.extra[i] = want;
++            } else if !want {
++                continue;
++            }
++            let tail = (st.tail[i] + 1) % LIFO_ENTRIES;
++            let count = (st.count[i] + 1).min(LIFO_ENTRIES - 1);
++            st.tail[i] = tail;
++            st.count[i] = count;
++            let base = NPAD + i as u64 * NPAD_ENTRY;
++            let pad = if want { pads[i] } else { PadState::default() };
++            let live = common_storage(sampling, &pad, if want { FULL_KEY.attributes } else { 0 });
++            let idle = common_storage(sampling, &PadState::default(), 0);
++            for lifo in 0..7 {
++                let at = base + field::LIFOS + lifo as u64 * field::LIFO_SIZE;
++                let data = if want && (lifo == FULL_KEY.lifo || lifo == field::SYSTEM_EXT_LIFO) { &live } else { &idle };
++                write(at + 0x20 + tail * COMMON_STORAGE, data);
++                write(at, &lifo_header(tail, count));
++            }
++            for lifo in 0..6 {
++                let at = base + field::SIX_AXIS_LIFOS + lifo as u64 * field::SIX_AXIS_LIFO_SIZE;
++                let on = want && FULL_KEY.six_axis.contains(&lifo);
++                write(at + 0x20 + tail * SIX_AXIS_STORAGE, &six_axis_storage(sampling, on));
++                write(at, &lifo_header(tail, count));
++            }
++        }
++        changed
++    }
++}
++
+ fn write_header(write: &mut dyn FnMut(u64, &[u8]), index: usize, style: Option<&Style>) {
+     let base = NPAD + index as u64 * NPAD_ENTRY;
+     let mut h = [0u8; 0x28];
+@@ -300,7 +346,14 @@ impl Npads {
+ 
+     fn tick(&self, p: &Process) {
+         let mut write = |off: u64, bytes: &[u8]| self.memory.write(&p.memory, off, bytes);
+-        let changed = self.update(&crate::input::state(), wanted(), &mut write);
++        let mut changed = self.update(&crate::input::state(), wanted(), &mut write);
++        let players = crate::input::player_count();
++        let pads: Vec<PadState> = (0..players).map(crate::input::state_for).collect();
++        let extra = self.update_extra(&pads, &mut write);
++        for id in &extra {
++            p.warn_once(format!("hid: player {} {}", id + 1, if pads.len() > *id as usize { "connected as a Pro Controller" } else { "disconnected" }));
++        }
++        changed.extend(extra);
+         if changed.is_empty() {
+             return;
+         }

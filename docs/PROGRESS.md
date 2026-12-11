@@ -20,3 +20,9 @@ Milestones: discovered ✔ lifted ✔ compiled ✔ linked ✔ booted ✔ menu �
 - Symptom: after finishing the tutorial, a new start replayed the intro. The SaveFile was 3 × 18 966 bytes: zeros, then the JSON twice.
 - Cause (Kirikae runtime): `fs/IFile` Write treated Horizon's `OpenMode_AllowAppend` as POSIX append and always wrote at the end of the file. On Horizon that flag only allows a write to grow the file; data still goes at the requested offset. Unity opens the save with Write|AllowAppend, resizes it and writes at 0, so each save was appended and the game read zeros at offset 0.
 - Fix in `patches/kirikae/goodjob.patch`: writes always go to their offset. Verified: repaired save loads straight to the floor select (no intro), and the game rewrites it in place (18 965 bytes, JSON at offset 0).
+
+### Local co-op (2-4 players)
+- Kirikae exposed one controller and its controller applet always answered "1 player, handheld". Co-op Play then started with one worker.
+- Patch: per-player input (`input::state_for`, `player_count`): player 1 = keyboard + test scripts + first gamepad, player N = Nth gamepad (XInput on Windows, gilrs on Linux); `KIRIKAE_KEYBOARD_ALONE=1` makes the keyboard its own player; `KIRIKAE_PLAYERS=n` forces a count; `KIRIKAE_INPUT_P2` / `KIRIKAE_INPUT_FILE_P2` script player 2 for tests. HID writes Pro Controllers at NpadId 1-3 for the extra players; the controller applet reports the real count.
+- Verified (run c1, `tools/drive.py start c1 --p2`): Co-op Play → floor 1 spawns two workers; each moves only with its own input. kirikae-rt unit tests 210/210 pass. Single-player path unchanged (extra slots appear only with more than one player).
+- Not yet tested with two physical controllers (none connected to this PC overnight).

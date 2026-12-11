@@ -5,6 +5,7 @@
     python tools/drive.py send <label> "0-2:LUP" "2.5:A" --wait 3          # append input, wait, save shot.png
     python tools/drive.py shot <label>                                     # copy the newest frame to shot.png
     python tools/drive.py stop <label>
+    (--p2 on start adds a second player; --p2 on send drives that player)
 
 Input items are KIRIKAE_INPUT items timed from the moment the game reads them. Frames are dumped every
 --every frames; older dumps are deleted on each shot so the folder stays small.
@@ -58,6 +59,7 @@ def main() -> int:
     ap.add_argument("--scale", type=float, default=0.5)
     ap.add_argument("--window", action="store_true")
     ap.add_argument("--save-from", default="")
+    ap.add_argument("--p2", action="store_true", help="start: add player 2 (input2.txt); send: input for player 2")
     ap.add_argument("--exe", default=str(ROOT / "private" / "kk" / "game.exe"))
     a = ap.parse_args()
     run = run_dir(a.label)
@@ -75,6 +77,9 @@ def main() -> int:
                    KIRIKAE_FRAME_DUMP_EVERY=str(a.every), KIRIKAE_INPUT_FILE=str(run / "input.txt"),
                    KIRIKAE_PROFILE=str(run / "game.profile"), KIRIKAE_COVERAGE=str(run / "game.coverage.json"),
                    KIRIKAE_MUTE="1")
+        if a.p2:
+            (run / "input2.txt").write_text("")
+            env["KIRIKAE_INPUT_FILE_P2"] = str(run / "input2.txt")
         if a.window:
             env["KIRIKAE_WINDOW_SIZE"] = "960x540"
         else:
@@ -86,7 +91,7 @@ def main() -> int:
         print("started pid", p.pid)
         return 0
     if a.cmd == "send":
-        with open(run / "input.txt", "a") as f:
+        with open(run / ("input2.txt" if a.p2 else "input.txt"), "a") as f:
             for item in a.items:
                 f.write(item + "\n")
         time.sleep(a.wait)
