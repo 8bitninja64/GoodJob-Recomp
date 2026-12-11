@@ -705,6 +705,28 @@ index 0000000..cb83934
 +        println!("{w:08x} {n}");
 +    }
 +}
+diff --git a/crates/kirikae/src/main.rs b/crates/kirikae/src/main.rs
+index 7af80c6..2b892e3 100644
+--- a/crates/kirikae/src/main.rs
++++ b/crates/kirikae/src/main.rs
+@@ -21,6 +21,9 @@ usage:
+                                                      written by the executable)
+         [--no-profile]                               ignore any profile, including the default
+                                                      one; fails with --profile
++        [--hot <file>]                               guest function addresses (hex, one per
++                                                     line) to place first and together in the
++                                                     executable, hottest first
+   kirikae run <file>                                    run with the interpreter only
+   kirikae info <file>                                   modules, segments and decoder coverage
+                                                      (NRO, NSO, ExeFS folder, DNSP)
+@@ -118,6 +121,7 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
+         opts.jobs = j.parse().map_err(|_| format!("bad job count `{j}`"))?;
+     }
+     (opts.profile, opts.no_profile) = profile_options(&a)?;
++    opts.hot = a.option(&["--hot"]).map(PathBuf::from);
+     opts.plugins = a.options.iter().filter(|(k, _)| k == "--plugin").map(|(_, v)| PathBuf::from(v)).collect();
+     opts.fast_regs = a.option(&["--fast-regs"]).is_some() || std::env::var("KIRIKAE_FAST_REGS").is_ok_and(|v| v == "1");
+     if opts.fast_regs && opts.backend != Backend::Cranelift {
 diff --git a/crates/maxwell/src/translate.rs b/crates/maxwell/src/translate.rs
 index c014160..c2f7760 100644
 --- a/crates/maxwell/src/translate.rs
@@ -739,9 +761,15 @@ index c014160..c2f7760 100644
          let mut comps = Vec::new();
          for (k, c) in coords.into_iter().enumerate() {
 diff --git a/crates/recomp/src/clif.rs b/crates/recomp/src/clif.rs
-index 75d28d6..72e2173 100644
+index 75d28d6..c9504fc 100644
 --- a/crates/recomp/src/clif.rs
 +++ b/crates/recomp/src/clif.rs
+@@ -1,4 +1,4 @@
+-use std::collections::{BTreeSet, HashMap};
++use std::collections::{BTreeSet, HashMap, HashSet};
+ use std::path::{Path, PathBuf};
+ use std::sync::atomic::{AtomicUsize, Ordering};
+ use std::sync::Mutex;
 @@ -58,14 +58,30 @@ fn cpu_flags() -> MemFlagsData {
      MemFlagsData::trusted()
  }
@@ -1468,7 +1496,7 @@ index 75d28d6..72e2173 100644
              Op::FToInt32 | Op::FToInt64 | Op::FFromInt32 | Op::FFromInt64 => match k(1) {
                  Some(mode) => match self.fp_convert(op, v[0], mode) {
                      Some(r) => r,
-@@ -858,6 +1322,364 @@ impl Lower<'_, '_> {
+@@ -858,6 +1322,366 @@ impl Lower<'_, '_> {
          }
      }
  
@@ -1572,8 +1600,8 @@ index 75d28d6..72e2173 100644
 +                    2 => {
 +                        let r = self.b.ins().isub(a, nb);
 +                        let zero = self.b.ins().iconst(if narrow { I32 } else { I64 }, 0);
-+                        let v = icmp(self, IntCC::SignedLessThan, r, zero);
-+                        return Some(self.flip(v, invert));
++                        let test = if invert { IntCC::SignedGreaterThanOrEqual } else { IntCC::SignedLessThan };
++                        return Some(icmp(self, test, r, zero));
 +                    }
 +                    4 => IntCC::UnsignedGreaterThan,
 +                    5 => IntCC::SignedGreaterThanOrEqual,
@@ -1611,8 +1639,10 @@ index 75d28d6..72e2173 100644
 +            }
 +            _ => return None,
 +        };
-+        let v = icmp(self, test, a, b);
-+        Some(self.flip(v, invert))
++        // The complemented comparison, not a flipped result, so a branch on it
++        // stays one compare and jump.
++        let test = if invert { ir::condcodes::CondCode::complement(test) } else { test };
++        Some(icmp(self, test, a, b))
 +    }
 +
 +    /// An instruction that only defines temporaries and then writes both
@@ -1833,7 +1863,7 @@ index 75d28d6..72e2173 100644
      fn bits_as_float(&mut self, v: Value, double: bool) -> Value {
          if double {
              self.b.ins().bitcast(types::F64, MemFlagsData::new(), v)
-@@ -876,12 +1698,54 @@ impl Lower<'_, '_> {
+@@ -876,12 +1700,54 @@ impl Lower<'_, '_> {
          }
      }
  
@@ -1888,7 +1918,7 @@ index 75d28d6..72e2173 100644
      fn no_flush(&mut self, fpcr: Value) -> Value {
          let fz = self.b.ins().band_imm_u(fpcr, 1 << 24);
          self.b.ins().icmp_imm_u(IntCC::Equal, fz, 0)
-@@ -1165,7 +2029,10 @@ impl Lower<'_, '_> {
+@@ -1165,7 +2031,10 @@ impl Lower<'_, '_> {
          let saved = self.cache.as_ref().map(|c| c.state);
          if let Some(&blk) = self.blocks.get(&target) {
              self.edge(target);
@@ -1900,7 +1930,7 @@ index 75d28d6..72e2173 100644
                  let reload = self.cache.as_ref().map_or(0, |c| c.entry[&target].valid);
                  self.poll_then(blk, &[], reload);
              } else {
-@@ -1173,13 +2040,90 @@ impl Lower<'_, '_> {
+@@ -1173,13 +2042,90 @@ impl Lower<'_, '_> {
              }
          } else {
              self.set_pc_const(target);
@@ -1992,7 +2022,7 @@ index 75d28d6..72e2173 100644
      fn after_call(&mut self, ret_addr: u64) {
          let pc = self.load_cpu(abi::OFF_PC);
          let wrong = self.b.ins().icmp_imm_u(IntCC::NotEqual, pc, ret_addr as i64);
-@@ -1197,6 +2141,9 @@ impl Lower<'_, '_> {
+@@ -1197,6 +2143,9 @@ impl Lower<'_, '_> {
      }
  
      fn insn(&mut self, insn: &Insn) -> bool {
@@ -2002,7 +2032,7 @@ index 75d28d6..72e2173 100644
          let mut t: Temps = [None; 8];
          for s in &insn.stmts {
              match s {
-@@ -1209,10 +2156,32 @@ impl Lower<'_, '_> {
+@@ -1209,10 +2158,32 @@ impl Lower<'_, '_> {
                      let v = self.expr(e, &t);
                      self.write(SP_SLOT, v);
                  }
@@ -2039,7 +2069,7 @@ index 75d28d6..72e2173 100644
                  Stmt::SetV { reg, hi, value } => {
                      let v = self.expr(value, &t);
                      self.write(v_slot(*reg, *hi), v);
-@@ -1225,12 +2194,12 @@ impl Lower<'_, '_> {
+@@ -1225,12 +2196,12 @@ impl Lower<'_, '_> {
                  Stmt::Store { size, addr, value } => {
                      let a = self.expr(addr, &t);
                      let v = self.expr(value, &t);
@@ -2057,7 +2087,7 @@ index 75d28d6..72e2173 100644
                      };
                  }
                  Stmt::Monitor { addr, lo, hi } => {
-@@ -1260,6 +2229,7 @@ impl Lower<'_, '_> {
+@@ -1260,6 +2231,7 @@ impl Lower<'_, '_> {
                  Stmt::Svc(imm) => {
                      let next = insn.next();
                      self.set_pc_const(next);
@@ -2065,7 +2095,7 @@ index 75d28d6..72e2173 100644
                      self.sync();
                      let imm = self.b.ins().iconst(I32, *imm as i64);
                      self.b.ins().call(self.h.svc, &[self.cpu, imm]);
-@@ -1284,6 +2254,7 @@ impl Lower<'_, '_> {
+@@ -1284,6 +2256,7 @@ impl Lower<'_, '_> {
                  Stmt::Return(e) => {
                      let v = self.expr(e, &t);
                      self.set_pc(v);
@@ -2073,7 +2103,7 @@ index 75d28d6..72e2173 100644
                      self.leave();
                      return true;
                  }
-@@ -1327,8 +2298,7 @@ impl Lower<'_, '_> {
+@@ -1327,8 +2300,7 @@ impl Lower<'_, '_> {
                      let v = self.expr(e, &t);
                      self.set_pc(v);
                      self.sync();
@@ -2083,7 +2113,26 @@ index 75d28d6..72e2173 100644
                      self.after_call(insn.next());
                      return true;
                  }
-@@ -1391,6 +2361,7 @@ pub fn compile_program(
+@@ -1377,6 +2349,7 @@ pub struct CompileReport {
+ pub fn compile_program(
+     space: &CodeSpace,
+     entries: &BTreeSet<u64>,
++    hot: &[u64],
+     dir: &Path,
+     per_object: usize,
+     jobs: usize,
+@@ -1385,12 +2358,17 @@ pub fn compile_program(
+ ) -> Result<CompileReport, String> {
+     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+     let isa = object_isa()?;
+-    let list: Vec<u64> = entries.iter().copied().collect();
++    // Hot functions first, in the given order: the objects are linked in
++    // order, so these end up next to each other in the executable.
++    let mut seen = HashSet::new();
++    let mut list: Vec<u64> = hot.iter().copied().filter(|a| entries.contains(a) && seen.insert(*a)).collect();
++    list.extend(entries.iter().copied().filter(|a| !seen.contains(a)));
+     let chunks: Vec<&[u64]> = list.chunks(per_object.max(1)).collect();
+     let next = AtomicUsize::new(0);
      let done = AtomicUsize::new(0);
      let instructions = AtomicUsize::new(0);
      let failure: Mutex<Option<String>> = Mutex::new(None);
@@ -2091,7 +2140,7 @@ index 75d28d6..72e2173 100644
      let obj_path = |i: usize| dir.join(format!("chunk{i:05}.obj"));
  
      std::thread::scope(|scope| {
-@@ -1406,6 +2377,15 @@ pub fn compile_program(
+@@ -1406,6 +2384,15 @@ pub fn compile_program(
                          c.set_fast_regs(fast_regs);
                          for &entry in chunks[i] {
                              let f = build_function(space, entry, entries);
@@ -2206,6 +2255,59 @@ index b5abfb6..7f392f8 100644
 +        f.blocks.sort_by_key(|b| b.start);
 +    }
 +    f
++}
+diff --git a/crates/recomp/src/project.rs b/crates/recomp/src/project.rs
+index 1a521d1..1fb14e2 100644
+--- a/crates/recomp/src/project.rs
++++ b/crates/recomp/src/project.rs
+@@ -26,6 +26,8 @@ pub struct BuildOptions {
+     pub profile: Option<PathBuf>,
+     pub no_profile: bool,
+     pub plugins: Vec<PathBuf>,
++    /// Functions to compile first, so they sit together in the executable.
++    pub hot: Option<PathBuf>,
+ }
+ 
+ impl BuildOptions {
+@@ -40,6 +42,7 @@ impl BuildOptions {
+             profile: None,
+             no_profile: false,
+             plugins: Vec::new(),
++            hot: None,
+         }
+     }
+ }
+@@ -330,7 +333,11 @@ pub fn build(source: &Source, opts: &BuildOptions) -> Result<BuildReport, String
+                     eprintln!("kirikae: code generation {done}/{total} objects");
+                 }
+             };
+-            let rep = clif::compile_program(&space, &entries, &project.join("obj"), FUNCTIONS_PER_OBJECT, opts.jobs, opts.fast_regs, &progress)?;
++            let hot = match &opts.hot {
++                Some(path) => read_hot(path)?,
++                None => Vec::new(),
++            };
++            let rep = clif::compile_program(&space, &entries, &hot, &project.join("obj"), FUNCTIONS_PER_OBJECT, opts.jobs, opts.fast_regs, &progress)?;
+             eprintln!("kirikae: generated {} instructions in {:.1}s", rep.instructions, t1.elapsed().as_secs_f64());
+             let list: String = rep.objects.iter().map(|o| format!("{}\n", o.display())).collect();
+             write(project.join("objects.txt"), list.as_bytes())?;
+@@ -540,3 +547,18 @@ mod tests {
+         assert_ne!(guest_identity(std::slice::from_ref(&a)), guest_identity(std::slice::from_ref(&renamed)));
+     }
+ }
++
++/// Reads a hot-function list: hex addresses, one per line, `#` comments.
++fn read_hot(path: &Path) -> Result<Vec<u64>, String> {
++    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
++    let mut out = Vec::new();
++    for (n, line) in text.lines().enumerate() {
++        let line = line.split('#').next().unwrap_or("").trim();
++        if line.is_empty() {
++            continue;
++        }
++        let hex = line.trim_start_matches("0x");
++        out.push(u64::from_str_radix(hex, 16).map_err(|_| format!("{}:{}: bad address `{line}`", path.display(), n + 1))?);
++    }
++    Ok(out)
 +}
 diff --git a/crates/recomp/tests/clif_ops.rs b/crates/recomp/tests/clif_ops.rs
 index 2be98cc..3ae398e 100644

@@ -120,6 +120,10 @@ def main() -> int:
         cmd += ["--plugin", plugin]
     if not a.slow_regs:
         cmd.append("--fast-regs")
+    hot = ROOT / "profiles" / "goodjob.hot"
+    if hot.exists():
+        # Hot functions first and together in game.exe: fewer iTLB/cache misses.
+        cmd += ["--hot", hot]
     run(cmd, env=env)
     return 0
 
