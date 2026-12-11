@@ -64,3 +64,9 @@ Milestones: discovered ✔ lifted ✔ compiled ✔ linked ✔ booted ✔ menu �
 - Verified at 2×: targets are 3840x2160 (run rs2, `KIRIKAE_TARGET_DUMP_FULL=1`); title, menu, credits, floor-0 select, floor-4 hub and level 401 render correctly with smoother edges (runs hub1/hub2 side by side, g4); level 401 copy-engine goo reads keep working (3498 reads, no errors); hub uncapped 88 fps at both 1× and 2×, level 401 48–60 fps (same as 1×). kirikae-rt tests 210/210; Linux (WSL) compiles.
 - `KIRIKAE_ANISOTROPY=N` raises anisotropic filtering of mipmapped linear colour samplers. `KIRIKAE_KEEP_ASPECT=1` letterboxes the picture in non-16:9 windows (verified in an 800x600 window, run win43).
 - Player setting: `goodjob.cfg` keys `resolution_scale`, `anisotropy`, `keep_aspect` (default 1); the plugin copies them into those variables at start.
+
+### Level check at 2× (2026-12-11)
+- Patch: a scale-risk detector. The shader translator records texture handles read by texel position or size query (TLD/TLDS/TXQ, `Shader::fetched`); the renderer logs a `scale:` line once per case when such a texture, or a storage image, is a scaled image, or when one draw mixes scaled and unscaled targets.
+- Entered at 2× (all_unlocked save, one level per floor): 102 Accounting, 202 Waste Management, 303 Swimming Pool (water, glass, wall see-through), 401 Goo Production, 503 Design Department, 602 Fulfillment Center (conveyor, counter), 802 The Archives, plus every floor hub 1-9 and the floor 9 level intro. All render correctly; **no `scale:` line in any run**.
+- **Found: level 703 "Machine Learning" and the floor 9 level hang while loading** (frames stop, 0 fps). Same at 1× (703 reproduced), so not caused by scaling. One guest thread (priority 29, core 2) runs native code without end in `main+0x2a1b…` called from `main+0x2a1e1fc`, with millions of SIMD/FP helper calls; the other core-2 threads wait for the core. Logs: `private/evidence/hang_703_2x.log`, `hang_901_2x.log`.
+
