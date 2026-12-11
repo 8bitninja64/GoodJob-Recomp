@@ -28,7 +28,7 @@ Milestones: discovered ✔ lifted ✔ compiled ✔ linked ✔ booted ✔ menu �
 - Not yet tested with two physical controllers (none connected to this PC overnight).
 
 ### Rumble
-- hid 201/206 (SendVibrationValue/Values) were stubs. Patch decodes VibrationDeviceHandle (npad, device) + VibrationValue and drives the player's XInput motors (low band → heavy motor, high band → light motor, strongest of the two Joy-Con halves, curve (a+√a)/2, `KIRIKAE_RUMBLE_GAIN`, `KIRIKAE_NO_RUMBLE=1`). Linux: no-op for now.
+- hid 201/206 (SendVibrationValue/Values) were stubs. Patch decodes VibrationDeviceHandle (npad, device) + VibrationValue and drives the player's XInput motors (low band → heavy motor, high band → light motor, strongest of the two Joy-Con halves, curve (a+√a)/2, `KIRIKAE_RUMBLE_GAIN`, `KIRIKAE_NO_RUMBLE=1`). Linux: gilrs force feedback (strong/weak effects, renewed at most every 50 ms; compiles and unit tests pass in WSL, untested on a real pad).
 - Verified by trace (`KIRIKAE_TRACE_RUMBLE=2`): handles 0x00000003/0x00010003 (Pro Controller, npad 0, devices 0/1), idle value 0@160 Hz/0@320 Hz, the Settings → Rumble toggle sends non-zero 160 Hz pulses. Not felt on a physical pad yet (none connected).
 
 ### Goo counter (level 401) — copy-engine reads of GPU-drawn images

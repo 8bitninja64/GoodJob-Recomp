@@ -102,7 +102,7 @@ index 038ef74..0b82afd 100644
          let start = std::time::Instant::now();
          let r = self.read_image_inner(key);
 diff --git a/crates/rt/src/input.rs b/crates/rt/src/input.rs
-index 267cfae..5265f2d 100644
+index 267cfae..8dc09a1 100644
 --- a/crates/rt/src/input.rs
 +++ b/crates/rt/src/input.rs
 @@ -186,13 +186,16 @@ fn parse_script(s: &str) -> Result<Vec<Step>, String> {
@@ -156,7 +156,7 @@ index 267cfae..5265f2d 100644
 +        offset: u64,
 +        pending: String,
 +        steps: Vec<Step>,
-     }
++    }
 +    static LIVE: [std::sync::Mutex<Option<Live>>; 2] = [std::sync::Mutex::new(None), std::sync::Mutex::new(None)];
 +    let Some(cell) = LIVE.get(player) else { return Vec::new() };
 +    let mut guard = cell.lock().unwrap();
@@ -182,7 +182,7 @@ index 267cfae..5265f2d 100644
 +            Ok(steps) => live.steps.extend(steps.into_iter().map(|s| Step { from: s.from + now, to: s.to + now, pad: s.pad })),
 +            Err(e) => eprintln!("kirikae: KIRIKAE_INPUT_FILE line ignored: {e}"),
 +        }
-+    }
+     }
 +    live.steps.retain(|s| s.to > now);
 +    live.steps.iter().map(|s| Step { from: s.from, to: s.to, pad: s.pad }).collect()
 +}
@@ -388,7 +388,7 @@ index 267cfae..5265f2d 100644
          const MAP: [(Button, u64); 16] = [
              (Button::DPadUp, button::UP),
              (Button::DPadDown, button::DOWN),
-@@ -363,7 +545,6 @@ mod gamepad {
+@@ -363,12 +545,59 @@ mod gamepad {
              (Button::West, button::Y),
              (Button::North, button::X),
          ];
@@ -396,17 +396,80 @@ index 267cfae..5265f2d 100644
          let buttons = MAP.iter().filter(|(b, _)| pad.is_pressed(*b)).fold(0, |acc, (_, n)| acc | n);
          let stick = |x: Axis, y: Axis| (axis(pad.value(x), 0.24), axis(pad.value(y), 0.24));
          Some(PadState { buttons, left: stick(Axis::LeftStickX, Axis::LeftStickY), right: stick(Axis::RightStickX, Axis::RightStickY) })
-@@ -380,11 +561,13 @@ mod gamepad {
+     }
+ 
++    /// Motor levels asked for each pad (strong, weak), applied by the gamepad thread that owns gilrs.
++    static RUMBLE: Mutex<[(f32, f32); 4]> = Mutex::new([(0.0, 0.0); 4]);
++
++    struct Rumble {
++        effect: Option<gilrs::ff::Effect>,
++        applied: (f32, f32),
++        at: std::time::Instant,
++    }
++
++    fn effect(gilrs: &mut Gilrs, id: gilrs::GamepadId, (low, high): (f32, f32)) -> Option<gilrs::ff::Effect> {
++        use gilrs::ff::{BaseEffect, BaseEffectType, EffectBuilder, Replay, Ticks};
++        let replay = Replay { play_for: Ticks::from_ms(1000), ..Default::default() };
++        let base = |kind| BaseEffect { kind, scheduling: replay, ..Default::default() };
++        let e = EffectBuilder::new()
++            .add_effect(base(BaseEffectType::Strong { magnitude: (low * 65535.0) as u16 }))
++            .add_effect(base(BaseEffectType::Weak { magnitude: (high * 65535.0) as u16 }))
++            .gamepads(&[id])
++            .finish(gilrs)
++            .ok()?;
++        e.play().ok()?;
++        Some(e)
++    }
++
++    fn apply_rumble(gilrs: &mut Gilrs, state: &mut [Rumble; 4]) {
++        let wanted = *RUMBLE.lock().unwrap();
++        let ids: Vec<gilrs::GamepadId> = gilrs.gamepads().filter(|(_, g)| g.is_connected() && g.is_ff_supported()).map(|(id, _)| id).take(4).collect();
++        let now = std::time::Instant::now();
++        for (k, r) in state.iter_mut().enumerate() {
++            let w = wanted[k];
++            let changed = (w.0 - r.applied.0).abs() > 0.02 || (w.1 - r.applied.1).abs() > 0.02;
++            let stopping = w == (0.0, 0.0) && r.effect.is_some();
++            // The game sends a value every frame: renew an effect at most every 50 ms, or before its
++            // one-second play time runs out, and drop it (which stops it) when the motors go idle.
++            let renew = r.effect.is_some() && now.duration_since(r.at) > Duration::from_millis(800);
++            if !(stopping || (changed && now.duration_since(r.at) > Duration::from_millis(50)) || renew) {
++                continue;
++            }
++            r.effect = None;
++            if w != (0.0, 0.0)
++                && let Some(&id) = ids.get(k)
++            {
++                r.effect = effect(gilrs, id, w);
++            }
++            r.applied = w;
++            r.at = now;
++        }
++    }
++
+     fn run() {
+         let mut gilrs = match Gilrs::new() {
+             Ok(g) => g,
+@@ -377,14 +606,23 @@ mod gamepad {
+                 return;
+             }
+         };
++        let mut rumble: [Rumble; 4] = std::array::from_fn(|_| Rumble { effect: None, applied: (0.0, 0.0), at: std::time::Instant::now() });
          loop {
              gilrs.next_event_blocking(Some(Duration::from_millis(8)));
              while gilrs.next_event().is_some() {}
 -            *STATE.lock().unwrap() = read(&gilrs);
 +            *STATE.lock().unwrap() = read_all(&gilrs);
++            apply_rumble(&mut gilrs, &mut rumble);
          }
      }
  
 -    pub fn poll() -> Option<PadState> {
-+    pub fn set_rumble(_index: usize, _low: f32, _high: f32) {}
++    /// Sets the motors of the Nth connected pad (0.0-1.0 each); pads without force feedback ignore it.
++    pub fn set_rumble(index: usize, low: f32, high: f32) {
++        if let Some(r) = RUMBLE.lock().unwrap().get_mut(index) {
++            *r = (low, high);
++        }
++    }
 +
 +    pub fn poll_all() -> [Option<PadState>; 4] {
          static STARTED: OnceLock<()> = OnceLock::new();
