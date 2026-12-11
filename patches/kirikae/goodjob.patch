@@ -3132,10 +3132,25 @@ index 163e36c..3845a35 100644
 +    }
 +}
 diff --git a/crates/rt/src/display.rs b/crates/rt/src/display.rs
-index 8fdcb21..baa2f79 100644
+index 8fdcb21..bf98e27 100644
 --- a/crates/rt/src/display.rs
 +++ b/crates/rt/src/display.rs
-@@ -210,7 +210,7 @@ impl ApplicationHandler<Shown> for App {
+@@ -32,7 +32,13 @@ fn note_frame() {
+     let now = std::time::Instant::now();
+     if let Some(last) = LAST_FRAME.lock().unwrap().replace(now) {
+         LONGEST.fetch_max((now - last).as_nanos() as u64, Ordering::Relaxed);
+-        if now - last > std::time::Duration::from_millis(100) && std::env::var("KIRIKAE_STATS").is_ok_and(|v| v == "2") {
++        static HITCH: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
++        let hitch = *HITCH.get_or_init(|| {
++            let ms = std::env::var("KIRIKAE_HITCH_MS").ok().and_then(|v| v.parse().ok());
++            let stats2 = std::env::var("KIRIKAE_STATS").is_ok_and(|v| v == "2");
++            ms.or(stats2.then_some(100)).map(std::time::Duration::from_millis)
++        });
++        if hitch.is_some_and(|h| now - last > h) {
+             let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+             eprintln!("kirikae: hitch: frame {} took {:.0} ms, ending at {:.3}", FRAMES.load(Ordering::Relaxed), (now - last).as_secs_f64() * 1e3, unix.as_secs_f64());
+         }
+@@ -210,7 +216,7 @@ impl ApplicationHandler<Shown> for App {
          if self.window.is_some() {
              return;
          }
@@ -3144,7 +3159,7 @@ index 8fdcb21..baa2f79 100644
          let window = match el.create_window(attrs) {
              Ok(w) => Rc::new(w),
              Err(e) => {
-@@ -332,3 +332,13 @@ impl App {
+@@ -332,3 +338,13 @@ impl App {
          }
      }
  }
@@ -5851,3 +5866,65 @@ index 81acac1..e707b03 100644
  
      #[test]
      fn pki_imports_succeed_offline_with_distinct_ids() {
+diff --git a/crates/rt/src/services/vi.rs b/crates/rt/src/services/vi.rs
+index bbd6a31..55d210e 100644
+--- a/crates/rt/src/services/vi.rs
++++ b/crates/rt/src/services/vi.rs
+@@ -407,14 +407,26 @@ fn pace(interval: u32) {
+     let mut last = LAST.lock().unwrap();
+     let now = std::time::Instant::now();
+     let current = (now.duration_since(epoch).as_nanos() * 60 / 1_000_000_000) as u64;
+-    match last.map(|l| l + interval as u64) {
+-        Some(target) if blank(target) > now => {
+-            let wait = blank(target) - now;
+-            crate::display::PACED_NS.fetch_add(wait.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+-            std::thread::sleep(wait);
+-            *last = Some(target);
+-        }
+-        _ => *last = Some(current),
++    let (slot, wait) = next_slot(*last, current, interval as u64);
++    if wait {
++        let wait = blank(slot).saturating_duration_since(now);
++        crate::display::PACED_NS.fetch_add(wait.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
++        std::thread::sleep(wait);
++    }
++    *last = Some(slot);
++}
++
++/// The vertical blank (counted at 60 Hz) a frame belongs to, and whether to
++/// wait for it. Frames keep a fixed schedule of one per `interval` blanks:
++/// one that is early waits for its blank; one that is late keeps its slot,
++/// so the following frames catch up without waiting and the average stays
++/// at the target rate. More than two intervals behind, the schedule
++/// restarts at the current blank.
++fn next_slot(last: Option<u64>, current: u64, interval: u64) -> (u64, bool) {
++    match last.map(|l| l + interval) {
++        Some(target) if target > current => (target, true),
++        Some(target) if current - target < 2 * interval => (target, false),
++        _ => (current, false),
+     }
+ }
+ 
+@@ -500,6 +512,22 @@ impl ParcelWriter {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn pacing_catches_up_after_late_frames() {
++        // On time: wait for the next blank.
++        assert_eq!(next_slot(Some(10), 10, 1), (11, true));
++        // Late by less than two frames: keep the slot, do not wait.
++        assert_eq!(next_slot(Some(10), 11, 1), (11, false));
++        assert_eq!(next_slot(Some(10), 12, 1), (11, false));
++        // Too far behind: restart at the current blank.
++        assert_eq!(next_slot(Some(10), 13, 1), (13, false));
++        assert_eq!(next_slot(None, 5, 1), (5, false));
++        // 30 fps: two blanks per frame.
++        assert_eq!(next_slot(Some(10), 11, 2), (12, true));
++        assert_eq!(next_slot(Some(10), 15, 2), (12, false));
++        assert_eq!(next_slot(Some(10), 16, 2), (16, false));
++    }
++
+     #[test]
+     fn presentation_flips() {
+         let frame = || Frame { width: 3, height: 2, pixels: vec![1, 2, 3, 4, 5, 6] };
