@@ -45,3 +45,8 @@ Milestones: discovered ✔ lifted ✔ compiled ✔ linked ✔ booted ✔ menu �
 - `plugin/` is a Kirikae plugin crate (GameHooks): with `GOODJOB_FPS=60` or `goodjob.cfg` (`fps = 60`) it turns the game's swap interval 2 into 1. `tools/build.py` writes the plugin's Cargo.toml (from `plugin/Cargo.toml.in`) into `<out>/goodjob-plugin` with the runtime path it builds against.
 - Speed check: uncapped (~50 fps, run u1) the level stopwatch went 00:04 → 00:35 in 30.5 s wall; in 60 fps mode (run s60, 44-54 fps on this PC in level 401) 00:04 → 00:34 in ~30 s. Game logic is time-based, so higher frame rates do not speed the game up.
 - Default stays 30 fps (accuracy first).
+
+### Performance notes
+- Stats (run s60, level 401): one global guest lock; main game thread ~15 ms native per frame, render thread ~5 ms, two job workers ~4 ms each. Bound by generated-code speed on the main thread, not GPU (8 s GPU work in ~140 s).
+- `--fast-regs` (Kirikae codegen option, `tools/build.py --fast-regs`): floor-1 hub uncapped 86-87 fps vs 89-90 fps default — no gain, not used.
+- Copy-engine image reads cost ~3.9 s "reading back" per ~140 s run (each waits for the GPU); acceptable, a candidate if levels with many readbacks hitch.

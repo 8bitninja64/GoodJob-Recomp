@@ -66,7 +66,7 @@ def main() -> int:
 
     log = run / "run.log"
     with open(log, "wb") as f:
-        p = subprocess.Popen([a.exe], cwd=run, env=env, stdout=f, stderr=subprocess.STDOUT)
+        p = subprocess.Popen([str(Path(a.exe).resolve())], cwd=run, env=env, stdout=f, stderr=subprocess.STDOUT)
         try:
             code = p.wait(timeout=a.seconds)
         except subprocess.TimeoutExpired:
