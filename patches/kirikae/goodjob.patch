@@ -739,7 +739,7 @@ index c014160..c2f7760 100644
          let mut comps = Vec::new();
          for (k, c) in coords.into_iter().enumerate() {
 diff --git a/crates/recomp/src/clif.rs b/crates/recomp/src/clif.rs
-index 75d28d6..0a09e4d 100644
+index 75d28d6..5f84cf1 100644
 --- a/crates/recomp/src/clif.rs
 +++ b/crates/recomp/src/clif.rs
 @@ -58,14 +58,30 @@ fn cpu_flags() -> MemFlagsData {
@@ -792,7 +792,20 @@ index 75d28d6..0a09e4d 100644
              poll_slow: declare(m, "kirikae_poll_slow", &[ptr], Some(I32))?,
              sysreg: declare(m, "kirikae_sysreg", &[ptr, I32], Some(I64))?,
              set_sysreg: declare(m, "kirikae_set_sysreg", &[ptr, I32, I64], None)?,
-@@ -148,7 +169,7 @@ impl<M: Module> Compiler<M> {
+@@ -122,7 +143,11 @@ impl<M: Module> Compiler<M> {
+             simd: declare(m, "kirikae_simd", &[ptr, I32], None)?,
+             store_exclusive: declare(m, "kirikae_store_exclusive", &[ptr, I32, I64, I64, I64], Some(I64))?,
+         };
+-        let guest_sig = sig(&module, &[ptr], None);
++        let mut guest_sig = sig(&module, &[ptr], None);
++        // Must match `kirikae_rt::abi::GuestFn`.
++        if cfg!(target_arch = "x86_64") {
++            guest_sig.call_conv = cranelift_codegen::isa::CallConv::SystemV;
++        }
+         let ctx = module.make_context();
+         Ok(Compiler { module, helpers, guest_sig, funcs: HashMap::new(), ctx, fctx: FunctionBuilderContext::new(), fast_regs: false })
+     }
+@@ -148,7 +173,7 @@ impl<M: Module> Compiler<M> {
          for b in &f.blocks {
              for insn in &b.insns {
                  for s in &insn.stmts {
@@ -801,7 +814,7 @@ index 75d28d6..0a09e4d 100644
                          callees.insert(*t);
                      }
                  }
-@@ -169,6 +190,12 @@ impl<M: Module> Compiler<M> {
+@@ -169,6 +194,12 @@ impl<M: Module> Compiler<M> {
                  svc: m.declare_func_in_func(h.svc, b.func),
                  undefined: m.declare_func_in_func(h.undefined, b.func),
                  call_indirect: m.declare_func_in_func(h.call_indirect, b.func),
@@ -814,7 +827,7 @@ index 75d28d6..0a09e4d 100644
                  poll_slow: m.declare_func_in_func(h.poll_slow, b.func),
                  sysreg: m.declare_func_in_func(h.sysreg, b.func),
                  set_sysreg: m.declare_func_in_func(h.set_sysreg, b.func),
-@@ -198,9 +225,96 @@ struct Lower<'a, 'b> {
+@@ -198,9 +229,96 @@ struct Lower<'a, 'b> {
      dispatch: Option<ir::Block>,
      block_start: u64,
      cache: Option<Cache>,
@@ -911,7 +924,7 @@ index 75d28d6..0a09e4d 100644
  
  type Regs = u128;
  const SLOTS: u32 = 97;
-@@ -216,6 +330,11 @@ fn v_slot(reg: u8, hi: bool) -> u32 {
+@@ -216,6 +334,11 @@ fn v_slot(reg: u8, hi: bool) -> u32 {
      32 + 2 * reg as u32 + hi as u32
  }
  
@@ -923,10 +936,41 @@ index 75d28d6..0a09e4d 100644
  fn slot_offset(s: u32) -> usize {
      if s == NZCV_SLOT { abi::OFF_NZCV } else { abi::OFF_X + 8 * s as usize }
  }
-@@ -468,8 +587,103 @@ fn plan_registers(f: &Function) -> HashMap<u64, RegState> {
-     f.blocks.iter().zip(entry).map(|(g, st)| (g.start, st)).collect()
- }
- 
+@@ -447,17 +570,105 @@ fn plan_registers(f: &Function) -> HashMap<u64, RegState> {
+     let first = index[&f.entry];
+     let mut entry = vec![RegState::default(); n];
+     let mut exit = vec![RegState { valid: ALL, dirty: 0 }; n];
++    // Two passes, each monotone so it ends: `valid` (shrinking) does not
++    // depend on `dirty`, while masking a growing `dirty` by a `valid` that is
++    // still shrinking could flip bits forever.
++    for valid_pass in [true, false] {
++        loop {
++            let mut changed = false;
++            for i in 0..n {
++                let valid = if valid_pass {
++                    let start = if i == first || preds[i].is_empty() { 0 } else { ALL };
++                    preds[i].iter().fold(start, |v, &p| v & exit[p].valid) & live[i]
++                } else {
++                    entry[i].valid
++                };
++                let dirty = if valid_pass { 0 } else { preds[i].iter().fold(0, |d, &p| d | exit[p].dirty) & valid };
++                let st = RegState { valid, dirty };
++                let out = events[i].iter().fold(st, |s, ev| apply(s, *ev));
++                let out = if valid_pass { RegState { valid: out.valid, dirty: 0 } } else { out };
++                if st != entry[i] || out != exit[i] {
++                    entry[i] = st;
++                    exit[i] = out;
++                    changed = true;
++                }
++            }
++            if !changed {
++                break;
++            }
++        }
++    }
++    f.blocks.iter().zip(entry).map(|(g, st)| (g.start, st)).collect()
++}
++
 +/// Liveness of NZCV for deciding where its value must reach memory. Unlike
 +/// the register cache plan, calls are transparent (a read after a call needs
 +/// the value from before it), a return ends it (AAPCS64 does not preserve the
@@ -988,20 +1032,30 @@ index 75d28d6..0a09e4d 100644
 +        live
 +    };
 +    let mut live_in = vec![false; n];
-+    loop {
-+        let mut changed = false;
+     loop {
+         let mut changed = false;
+-        for i in 0..n {
+-            let start = if i == first || preds[i].is_empty() { 0 } else { ALL };
+-            let (valid, dirty) = preds[i].iter().fold((start, 0), |(v, d), &p| (v & exit[p].valid, d | exit[p].dirty));
+-            let valid = valid & live[i];
+-            let st = RegState { valid, dirty: dirty & valid };
+-            let out = events[i].iter().fold(st, |s, ev| apply(s, *ev));
+-            if st != entry[i] || out != exit[i] {
+-                entry[i] = st;
+-                exit[i] = out;
 +        for i in (0..n).rev() {
 +            let out = exits_live[i] || succ[i].iter().any(|&t| live_in[t]);
 +            let l = back(&effects[i], out);
 +            if l != live_in[i] {
 +                live_in[i] = l;
-+                changed = true;
-+            }
-+        }
-+        if !changed {
-+            break;
-+        }
-+    }
+                 changed = true;
+             }
+         }
+@@ -465,11 +676,28 @@ fn plan_registers(f: &Function) -> HashMap<u64, RegState> {
+             break;
+         }
+     }
+-    f.blocks.iter().zip(entry).map(|(g, st)| (g.start, st)).collect()
 +    let mut after = HashMap::new();
 +    for (i, g) in f.blocks.iter().enumerate() {
 +        let mut live = exits_live[i] || succ[i].iter().any(|&t| live_in[t]);
@@ -1018,8 +1072,8 @@ index 75d28d6..0a09e4d 100644
 +        after.insert(g.start, v);
 +    }
 +    (f.blocks.iter().zip(live_in).map(|(g, l)| (g.start, l)).collect(), after)
-+}
-+
+ }
+ 
  struct Cache {
      vars: Vec<Variable>,
 +    /// V registers, one 128-bit value each; `vars` holds no V slot.
@@ -1027,7 +1081,7 @@ index 75d28d6..0a09e4d 100644
      state: RegState,
      entry: HashMap<u64, RegState>,
  }
-@@ -491,10 +705,12 @@ impl Lower<'_, '_> {
+@@ -491,10 +719,12 @@ impl Lower<'_, '_> {
          });
          let cache = fast_regs.then(|| Cache {
              vars: (0..SLOTS).map(|_| b.declare_var(I64)).collect(),
@@ -1041,7 +1095,7 @@ index 75d28d6..0a09e4d 100644
          l.edge(f.entry);
          l.b.ins().jump(l.blocks[&f.entry], &[]);
          let _ = entries;
-@@ -505,8 +721,11 @@ impl Lower<'_, '_> {
+@@ -505,8 +735,11 @@ impl Lower<'_, '_> {
              if let Some(c) = &mut l.cache {
                  c.state = c.entry[&g.start];
              }
@@ -1054,7 +1108,7 @@ index 75d28d6..0a09e4d 100644
                  ended = l.insn(insn);
              }
              if !ended {
-@@ -539,7 +758,8 @@ impl Lower<'_, '_> {
+@@ -539,7 +772,8 @@ impl Lower<'_, '_> {
              }
              sw.emit(l.b, target, fallback);
              l.b.switch_to_block(fallback);
@@ -1064,7 +1118,7 @@ index 75d28d6..0a09e4d 100644
          }
      }
  
-@@ -557,6 +777,20 @@ impl Lower<'_, '_> {
+@@ -557,6 +791,20 @@ impl Lower<'_, '_> {
  
      fn read(&mut self, s: u32) -> Value {
          let Some(c) = &mut self.cache else { return self.load_cpu(slot_offset(s)) };
@@ -1085,7 +1139,7 @@ index 75d28d6..0a09e4d 100644
          let var = c.vars[s as usize];
          if c.state.valid & (1 << s) != 0 {
              return self.b.use_var(var);
-@@ -568,19 +802,80 @@ impl Lower<'_, '_> {
+@@ -568,19 +816,80 @@ impl Lower<'_, '_> {
      }
  
      fn write(&mut self, s: u32, v: Value) {
@@ -1166,7 +1220,7 @@ index 75d28d6..0a09e4d 100644
              let v = self.b.use_var(self.var(s));
              self.store_cpu(slot_offset(s), v);
          }
-@@ -588,6 +883,22 @@ impl Lower<'_, '_> {
+@@ -588,6 +897,22 @@ impl Lower<'_, '_> {
  
      fn load_vars(&mut self, set: Regs) {
          for s in slots(set) {
@@ -1189,7 +1243,7 @@ index 75d28d6..0a09e4d 100644
              let v = self.load_cpu(slot_offset(s));
              self.b.def_var(self.var(s), v);
          }
-@@ -600,6 +911,7 @@ impl Lower<'_, '_> {
+@@ -600,6 +925,7 @@ impl Lower<'_, '_> {
      }
  
      fn sync(&mut self) {
@@ -1197,7 +1251,7 @@ index 75d28d6..0a09e4d 100644
          self.flush();
          if let Some(c) = &mut self.cache {
              c.state = RegState::default();
-@@ -610,10 +922,26 @@ impl Lower<'_, '_> {
+@@ -610,10 +936,26 @@ impl Lower<'_, '_> {
          let Some(c) = &mut self.cache else { return };
          let (cur, to) = (c.state, c.entry[&target]);
          c.state = RegState { valid: cur.valid | to.valid, dirty: cur.dirty & to.dirty };
@@ -1225,7 +1279,7 @@ index 75d28d6..0a09e4d 100644
      fn leave(&mut self) {
          self.flush();
          self.b.ins().jump(self.ret, &[]);
-@@ -688,6 +1016,13 @@ impl Lower<'_, '_> {
+@@ -688,6 +1030,13 @@ impl Lower<'_, '_> {
              Some(Expr::Const(v)) => Some(*v),
              _ => None,
          };
@@ -1239,7 +1293,7 @@ index 75d28d6..0a09e4d 100644
          match op {
              Op::Ubfm64 | Op::Ubfm32 | Op::Sbfm64 | Op::Sbfm32 | Op::Bfm64 | Op::Bfm32 | Op::Extr64 | Op::Extr32 | Op::Cond => {
                  if let Some(v) = self.op_with_immediates(op, args, t, &k) {
-@@ -793,6 +1128,18 @@ impl Lower<'_, '_> {
+@@ -793,6 +1142,18 @@ impl Lower<'_, '_> {
              | Op::FCmp64 => {
                  let fpcr = *v.last().unwrap();
                  let (r, ok) = self.fp_scalar(op, &v);
@@ -1258,7 +1312,7 @@ index 75d28d6..0a09e4d 100644
                  let double = fp_double(op);
                  let n = fp_inputs(op);
                  let no_fz = self.no_flush(fpcr);
-@@ -805,6 +1152,20 @@ impl Lower<'_, '_> {
+@@ -805,6 +1166,20 @@ impl Lower<'_, '_> {
                  };
                  self.fp_or_call(op, &v, r, ok)
              }
@@ -1279,7 +1333,7 @@ index 75d28d6..0a09e4d 100644
              Op::FAdd32x2 | Op::FSub32x2 | Op::FMul32x2 | Op::FMulAdd32x2 => {
                  let fpcr = *v.last().unwrap();
                  let lanes: Vec<(Value, Value)> = v[..v.len() - 1].iter().map(|&x| self.lanes32(x)).collect();
-@@ -818,6 +1179,16 @@ impl Lower<'_, '_> {
+@@ -818,6 +1193,16 @@ impl Lower<'_, '_> {
                  let hi: Vec<Value> = lanes.iter().map(|l| l.1).collect();
                  let (r_lo, ok_lo) = self.fp_scalar(one, &lo);
                  let (r_hi, ok_hi) = self.fp_scalar(one, &hi);
@@ -1296,7 +1350,7 @@ index 75d28d6..0a09e4d 100644
                  let fz_lo = self.flush_free(&lo, Some(r_lo), false);
                  let fz_hi = self.flush_free(&hi, Some(r_hi), false);
                  let r_hi = self.b.ins().ishl_imm_u(r_hi, 32);
-@@ -835,6 +1206,15 @@ impl Lower<'_, '_> {
+@@ -835,6 +1220,15 @@ impl Lower<'_, '_> {
                  let r = if widen { self.b.ins().fpromote(types::F64, f) } else { self.b.ins().fdemote(types::F32, f) };
                  let ordered = self.b.ins().fcmp(FloatCC::Ordered, r, r);
                  let bits = self.float_as_bits(r, widen);
@@ -1312,7 +1366,7 @@ index 75d28d6..0a09e4d 100644
                  let input_ok = self.flush_free(&[v[0]], None, !widen);
                  let fz_ok = if widen {
                      input_ok
-@@ -847,6 +1227,41 @@ impl Lower<'_, '_> {
+@@ -847,6 +1241,41 @@ impl Lower<'_, '_> {
                  let ok = self.b.ins().band(ordered, fz_ok);
                  self.fp_or_call(op, &v, bits, ok)
              }
@@ -1354,7 +1408,7 @@ index 75d28d6..0a09e4d 100644
              Op::FToInt32 | Op::FToInt64 | Op::FFromInt32 | Op::FFromInt64 => match k(1) {
                  Some(mode) => match self.fp_convert(op, v[0], mode) {
                      Some(r) => r,
-@@ -858,6 +1273,364 @@ impl Lower<'_, '_> {
+@@ -858,6 +1287,364 @@ impl Lower<'_, '_> {
          }
      }
  
@@ -1719,7 +1773,7 @@ index 75d28d6..0a09e4d 100644
      fn bits_as_float(&mut self, v: Value, double: bool) -> Value {
          if double {
              self.b.ins().bitcast(types::F64, MemFlagsData::new(), v)
-@@ -876,12 +1649,54 @@ impl Lower<'_, '_> {
+@@ -876,12 +1663,54 @@ impl Lower<'_, '_> {
          }
      }
  
@@ -1774,7 +1828,19 @@ index 75d28d6..0a09e4d 100644
      fn no_flush(&mut self, fpcr: Value) -> Value {
          let fz = self.b.ins().band_imm_u(fpcr, 1 << 24);
          self.b.ins().icmp_imm_u(IntCC::Equal, fz, 0)
-@@ -1173,13 +1988,90 @@ impl Lower<'_, '_> {
+@@ -1165,7 +1994,10 @@ impl Lower<'_, '_> {
+         let saved = self.cache.as_ref().map(|c| c.state);
+         if let Some(&blk) = self.blocks.get(&target) {
+             self.edge(target);
+-            if target <= self.block_start {
++            // Inlined copies live in their own address space: entering one or
++            // returning from it is not a loop.
++            let same_space = (target ^ self.block_start) & crate::discover::INLINED == 0;
++            if target <= self.block_start && same_space {
+                 let reload = self.cache.as_ref().map_or(0, |c| c.entry[&target].valid);
+                 self.poll_then(blk, &[], reload);
+             } else {
+@@ -1173,13 +2005,90 @@ impl Lower<'_, '_> {
              }
          } else {
              self.set_pc_const(target);
@@ -1866,7 +1932,7 @@ index 75d28d6..0a09e4d 100644
      fn after_call(&mut self, ret_addr: u64) {
          let pc = self.load_cpu(abi::OFF_PC);
          let wrong = self.b.ins().icmp_imm_u(IntCC::NotEqual, pc, ret_addr as i64);
-@@ -1197,6 +2089,9 @@ impl Lower<'_, '_> {
+@@ -1197,6 +2106,9 @@ impl Lower<'_, '_> {
      }
  
      fn insn(&mut self, insn: &Insn) -> bool {
@@ -1876,7 +1942,7 @@ index 75d28d6..0a09e4d 100644
          let mut t: Temps = [None; 8];
          for s in &insn.stmts {
              match s {
-@@ -1209,10 +2104,32 @@ impl Lower<'_, '_> {
+@@ -1209,10 +2121,32 @@ impl Lower<'_, '_> {
                      let v = self.expr(e, &t);
                      self.write(SP_SLOT, v);
                  }
@@ -1913,7 +1979,7 @@ index 75d28d6..0a09e4d 100644
                  Stmt::SetV { reg, hi, value } => {
                      let v = self.expr(value, &t);
                      self.write(v_slot(*reg, *hi), v);
-@@ -1260,6 +2177,7 @@ impl Lower<'_, '_> {
+@@ -1260,6 +2194,7 @@ impl Lower<'_, '_> {
                  Stmt::Svc(imm) => {
                      let next = insn.next();
                      self.set_pc_const(next);
@@ -1921,7 +1987,7 @@ index 75d28d6..0a09e4d 100644
                      self.sync();
                      let imm = self.b.ins().iconst(I32, *imm as i64);
                      self.b.ins().call(self.h.svc, &[self.cpu, imm]);
-@@ -1284,6 +2202,7 @@ impl Lower<'_, '_> {
+@@ -1284,6 +2219,7 @@ impl Lower<'_, '_> {
                  Stmt::Return(e) => {
                      let v = self.expr(e, &t);
                      self.set_pc(v);
@@ -1929,7 +1995,7 @@ index 75d28d6..0a09e4d 100644
                      self.leave();
                      return true;
                  }
-@@ -1327,8 +2246,7 @@ impl Lower<'_, '_> {
+@@ -1327,8 +2263,7 @@ impl Lower<'_, '_> {
                      let v = self.expr(e, &t);
                      self.set_pc(v);
                      self.sync();
@@ -1939,11 +2005,154 @@ index 75d28d6..0a09e4d 100644
                      self.after_call(insn.next());
                      return true;
                  }
+@@ -1391,6 +2326,7 @@ pub fn compile_program(
+     let done = AtomicUsize::new(0);
+     let instructions = AtomicUsize::new(0);
+     let failure: Mutex<Option<String>> = Mutex::new(None);
++    let leaves: Mutex<HashMap<u64, Option<std::sync::Arc<crate::Function>>>> = Mutex::new(HashMap::new());
+     let obj_path = |i: usize| dir.join(format!("chunk{i:05}.obj"));
+ 
+     std::thread::scope(|scope| {
+@@ -1406,6 +2342,15 @@ pub fn compile_program(
+                         c.set_fast_regs(fast_regs);
+                         for &entry in chunks[i] {
+                             let f = build_function(space, entry, entries);
++                            let f = crate::discover::inline_small_leaves(f, |t| {
++                                if let Some(g) = leaves.lock().unwrap().get(&t) {
++                                    return g.clone();
++                                }
++                                let g = entries.contains(&t).then(|| build_function(space, t, entries));
++                                let g = g.filter(crate::discover::inlinable).map(std::sync::Arc::new);
++                                leaves.lock().unwrap().insert(t, g.clone());
++                                g
++                            });
+                             instructions.fetch_add(f.insn_count(), Ordering::Relaxed);
+                             c.compile(&f, entries)?;
+                         }
+diff --git a/crates/recomp/src/discover.rs b/crates/recomp/src/discover.rs
+index b5abfb6..7f392f8 100644
+--- a/crates/recomp/src/discover.rs
++++ b/crates/recomp/src/discover.rs
+@@ -367,3 +367,95 @@ mod tests {
+         assert!(entries.contains(&case), "{entries:x?}");
+     }
+ }
++
++/// Block and instruction addresses of inlined copies (`inline_small_leaves`)
++/// have this bit set; the guest never runs at such an address.
++pub const INLINED: u64 = 1 << 62;
++
++/// Longest callee copied into its callers.
++const INLINE_MAX_INSNS: usize = 24;
++/// Most instructions inlined into one function.
++const INLINE_BUDGET: usize = 1500;
++
++/// A callee that can be copied into a caller: it calls nothing, never leaves
++/// except by `ret` through an x30 it does not change, and is small.
++pub fn inlinable(g: &Function) -> bool {
++    if g.insn_count() > INLINE_MAX_INSNS {
++        return false;
++    }
++    for b in &g.blocks {
++        for insn in &b.insns {
++            for s in &insn.stmts {
++                match s {
++                    Stmt::Call(_) | Stmt::CallIndirect(_) | Stmt::JumpIndirect(_) | Stmt::Svc(_) | Stmt::Undefined(_) => return false,
++                    Stmt::SetReg(30, _) => return false,
++                    Stmt::Return(e) if *e != Expr::Reg(30) => return false,
++                    Stmt::Jump(t) | Stmt::JumpIf(_, t) if !g.has_block(*t) => return false,
++                    _ => {}
++                }
++            }
++        }
++        let ends = matches!(b.last().stmts.last(), Some(Stmt::Return(_) | Stmt::Jump(_)));
++        if !ends && !g.has_block(b.next) {
++            return false;
++        }
++        if let Some(Stmt::JumpIf(..)) = b.last().stmts.last() {
++            if !g.has_block(b.last().next()) {
++                return false;
++            }
++        }
++    }
++    true
++}
++
++/// Replaces direct calls of small leaf functions (`inlinable`) by a copy of
++/// their blocks, at addresses with `INLINED` set, whose returns jump to the
++/// instruction after the call. `callee` gives the function at an address if
++/// it is inlinable.
++pub fn inline_small_leaves(mut f: Function, mut callee: impl FnMut(u64) -> Option<std::sync::Arc<Function>>) -> Function {
++    let mut extra = Vec::new();
++    let mut budget = INLINE_BUDGET;
++    let mut site: u64 = 0;
++    for bi in 0..f.blocks.len() {
++        let Some(&Stmt::Call(t)) = f.blocks[bi].last().stmts.last() else { continue };
++        if t == f.entry || f.has_block(t) || t & INLINED != 0 {
++            continue;
++        }
++        let Some(g) = callee(t) else { continue };
++        if g.insn_count() > budget {
++            continue;
++        }
++        budget -= g.insn_count();
++        site += 1;
++        let fake = move |a: u64| INLINED | site << 36 | (a & ((1 << 36) - 1));
++        let ret = f.blocks[bi].last().next();
++        let last = f.blocks[bi].insns.last_mut().expect("blocks are never empty");
++        *last.stmts.last_mut().expect("a call") = Stmt::Jump(fake(t));
++        for b in &g.blocks {
++            let insns = b
++                .insns
++                .iter()
++                .map(|i| Insn {
++                    addr: fake(i.addr),
++                    word: i.word,
++                    stmts: i
++                        .stmts
++                        .iter()
++                        .map(|s| match s {
++                            Stmt::Jump(x) => Stmt::Jump(fake(*x)),
++                            Stmt::JumpIf(e, x) => Stmt::JumpIf(e.clone(), fake(*x)),
++                            Stmt::Return(_) => Stmt::Jump(ret),
++                            s => s.clone(),
++                        })
++                        .collect(),
++                })
++                .collect();
++            extra.push(Block { start: fake(b.start), insns, next: fake(b.next) });
++        }
++    }
++    if !extra.is_empty() {
++        f.blocks.extend(extra);
++        f.blocks.sort_by_key(|b| b.start);
++    }
++    f
++}
 diff --git a/crates/recomp/tests/clif_ops.rs b/crates/recomp/tests/clif_ops.rs
-index 2be98cc..839cfae 100644
+index 2be98cc..3ae398e 100644
 --- a/crates/recomp/tests/clif_ops.rs
 +++ b/crates/recomp/tests/clif_ops.rs
-@@ -72,7 +72,16 @@ fn run_cases(cases: &[Case]) {
+@@ -8,6 +8,13 @@ use kirikae_recomp::clif::{host_isa, Compiler};
+ use kirikae_recomp::{Block, Function};
+ use kirikae_rt::abi;
+ 
++/// Compiled guest code, as `kirikae_rt::abi::GuestFn` calls it.
++#[cfg(target_arch = "x86_64")]
++type Jitted = extern "sysv64" fn(*mut u64);
++#[cfg(not(target_arch = "x86_64"))]
++type Jitted = extern "C" fn(*mut u64);
++
++
+ struct Rng(u64);
+ 
+ impl Rng {
+@@ -68,11 +75,20 @@ fn run_cases(cases: &[Case]) {
+     c.module.finalize_definitions().unwrap();
+     let mut cpu = vec![0u64; 512];
+     for (case, id) in cases.iter().zip(ids) {
+-        let f: extern "C" fn(*mut u64) = unsafe { std::mem::transmute(c.module.get_finalized_function(id)) };
++        let f: Jitted = unsafe { std::mem::transmute(c.module.get_finalized_function(id)) };
          for (k, v) in case.inputs.iter().enumerate() {
              cpu[abi::OFF_X / 8 + k] = *v;
          }
@@ -1960,7 +2169,7 @@ index 2be98cc..839cfae 100644
          let got = cpu[abi::OFF_X / 8 + 5];
          assert_eq!(got, case.expected(), "{:?}({:x?}) inputs {:x?}", case.op, case.args, case.inputs);
      }
-@@ -150,8 +159,8 @@ fn fp_operands_match_shared_semantics() {
+@@ -150,8 +166,8 @@ fn fp_operands_match_shared_semantics() {
      for i in 0..3000 {
          let fpcr = fpcrs[i % fpcrs.len()];
          for (ops, double) in [
@@ -1971,7 +2180,7 @@ index 2be98cc..839cfae 100644
          ] {
              for &op in ops {
                  let n = op.arity() - 1;
-@@ -208,7 +217,7 @@ fn flush_to_zero_edges_match_shared_semantics() {
+@@ -208,7 +224,7 @@ fn flush_to_zero_edges_match_shared_semantics() {
          let narrow = tiny64(f1, 895 + r % 5);
          cases.push(Case { op: Op::FCvtDS, args: regs(2), inputs: [narrow, fpcr, 0, 0, 0] });
          cases.push(Case { op: Op::FCvtSD, args: regs(2), inputs: [tiny32(f2, r % 3), fpcr, 0, 0, 0] });
@@ -1980,7 +2189,7 @@ index 2be98cc..839cfae 100644
              let inputs = [tiny32(f1, r % 3), tiny32(f2, (r >> 3) % 3), fpcr, 0, 0];
              let inputs = if op == Op::FSqrt32 { [inputs[0] & 0x7fff_ffff, fpcr, 0, 0, 0] } else { inputs };
              cases.push(Case { op, args: regs(op.arity()), inputs });
-@@ -231,3 +240,35 @@ fn flush_to_zero_edges_match_shared_semantics() {
+@@ -231,3 +247,35 @@ fn flush_to_zero_edges_match_shared_semantics() {
      }
      run_cases(&cases);
  }
@@ -2017,10 +2226,24 @@ index 2be98cc..839cfae 100644
 +    run_cases(&cases);
 +}
 diff --git a/crates/recomp/tests/fast_regs.rs b/crates/recomp/tests/fast_regs.rs
-index 221ef11..9239301 100644
+index 221ef11..9147289 100644
 --- a/crates/recomp/tests/fast_regs.rs
 +++ b/crates/recomp/tests/fast_regs.rs
-@@ -161,7 +161,8 @@ fn callee() -> Function {
+@@ -7,6 +7,13 @@ use kirikae_recomp::clif::{host_isa, Compiler};
+ use kirikae_recomp::{Block, Function};
+ use kirikae_rt::abi;
+ 
++/// Compiled guest code, as `kirikae_rt::abi::GuestFn` calls it.
++#[cfg(target_arch = "x86_64")]
++type Jitted = extern "sysv64" fn(*mut u64);
++#[cfg(not(target_arch = "x86_64"))]
++type Jitted = extern "C" fn(*mut u64);
++
++
+ struct Rng(u64);
+ 
+ impl Rng {
+@@ -161,7 +168,8 @@ fn callee() -> Function {
          Stmt::SetReg(0, op(Op::Add, vec![op(Op::Mul, vec![Expr::Reg(0), c(3)]), Expr::Reg(1)])),
          Stmt::SetReg(2, op(Op::Xor, vec![Expr::Reg(2), Expr::Sp])),
          Stmt::SetV { reg: 1, hi: true, value: op(Op::Add, vec![Expr::V { reg: 1, hi: false }, c(5)]) },
@@ -2030,7 +2253,14 @@ index 221ef11..9239301 100644
          Stmt::SetSp(op(Op::Sub, vec![Expr::Sp, c(16)])),
          Stmt::Return(Expr::Reg(30)),
      ];
-@@ -202,11 +203,18 @@ impl State {
+@@ -196,17 +204,24 @@ impl State {
+         State { cpu, mem }
+     }
+ 
+-    fn run(&mut self, f: extern "C" fn(*mut u64)) {
++    fn run(&mut self, f: Jitted) {
+         let base = self.cpu.as_mut_ptr() as *mut u8;
+         // SAFETY: the offsets are inside the 4 KiB buffer.
          unsafe {
              (base.add(abi::OFF_MEM) as *mut *mut u8).write_unaligned(self.mem.as_mut_ptr());
              (base.add(abi::OFF_BUDGET) as *mut u32).write_unaligned(1 << 30);
@@ -2049,7 +2279,16 @@ index 221ef11..9239301 100644
      fn observed(&self) -> (Vec<u64>, Vec<u8>) {
          (self.cpu[abi::OFF_X / 8..abi::OFF_NZCV / 8 + 2].to_vec(), self.mem.clone())
      }
-@@ -238,7 +246,21 @@ fn fast_registers_match_memory_registers() {
+@@ -225,7 +240,7 @@ fn fast_registers_match_memory_registers() {
+         c.compile(&callee(), &entries).unwrap();
+         let ids: Vec<FuncId> = funcs.iter().map(|f| c.compile(f, &entries).unwrap()).collect();
+         c.module.finalize_definitions().unwrap();
+-        let ptrs: Vec<extern "C" fn(*mut u64)> =
++        let ptrs: Vec<Jitted> =
+             ids.iter().map(|id| unsafe { std::mem::transmute(c.module.get_finalized_function(*id)) }).collect();
+         (c, ptrs)
+     };
+@@ -238,7 +253,77 @@ fn fast_registers_match_memory_registers() {
              let mut b = State { cpu: a.cpu.clone(), mem: a.mem.clone() };
              a.run(slow[i]);
              b.run(fast[i]);
@@ -2069,15 +2308,71 @@ index 221ef11..9239301 100644
 +                let m = (0..ma.len()).filter(|&k| ma[k] != mb[k]).count();
 +                panic!("function {i} run {run} differs: pc {:#x}/{:#x} regs {d:x?} mem bytes {m}\n{f:#x?}", a.pc(), b.pc());
 +            }
++        }
++    }
++}
++
++#[test]
++fn inlined_calls_match_calls() {
++    let g = std::sync::Arc::new(callee());
++    assert!(kirikae_recomp::discover::inlinable(&g));
++    let mut r = Rng(0x1d1e_c0de_5eed_0042);
++    let funcs: Vec<Function> = (0..400).map(|i| random_function(&mut r, 0x1000 + 0x1000 * i)).collect();
++    let calls = funcs.iter().filter(|f| f.blocks.iter().any(|b| matches!(b.last().stmts.last(), Some(Stmt::Call(_))))).count();
++    assert!(calls > 50, "only {calls} functions call");
++    let inlined: Vec<Function> = funcs
++        .iter()
++        .map(|f| {
++            let copy = Function {
++                entry: f.entry,
++                blocks: f.blocks.iter().map(|b| Block { start: b.start, insns: b.insns.clone(), next: b.next }).collect(),
++            };
++            kirikae_recomp::discover::inline_small_leaves(copy, |t| (t == CALLEE).then(|| g.clone()))
++        })
++        .collect();
++    let mut entries: BTreeSet<u64> = funcs.iter().map(|f| f.entry).collect();
++    entries.insert(CALLEE);
++    for fast in [false, true] {
++        let compile = |list: &[Function]| {
++            let mut c = jit(fast);
++            c.compile(&callee(), &entries).unwrap();
++            let ids: Vec<FuncId> = list.iter().map(|f| c.compile(f, &entries).unwrap()).collect();
++            c.module.finalize_definitions().unwrap();
++            let ptrs: Vec<Jitted> = ids.iter().map(|id| unsafe { std::mem::transmute(c.module.get_finalized_function(*id)) }).collect();
++            (c, ptrs)
++        };
++        let (_a, plain) = compile(&funcs);
++        let (_b, inl) = compile(&inlined);
++        for i in 0..funcs.len() {
++            for run in 0..3 {
++                let mut a = State::new(&mut r);
++                let mut b = State { cpu: a.cpu.clone(), mem: a.mem.clone() };
++                a.run(plain[i]);
++                b.run(inl[i]);
++                let (mut ra, ma) = a.observed();
++                let (mut rb, mb) = b.observed();
++                // As above: NZCV is dead at a return.
++                if a.pc() == b.pc() && a.pc() == ra[30] && ra[30] == rb[30] {
++                    let n = (abi::OFF_NZCV - abi::OFF_X) / 8;
++                    ra[n] = 0;
++                    rb[n] = 0;
++                }
++                if ra != rb || ma != mb || a.pc() != b.pc() {
++                    let d: Vec<_> = (0..ra.len()).filter(|&k| ra[k] != rb[k]).map(|k| (k, ra[k], rb[k])).collect();
++                    let m = (0..ma.len()).filter(|&k| ma[k] != mb[k]).count();
++                    let body: String = format!("{:x?}", inlined[i]).replace("Insn {", "\n  Insn {");
++                    panic!("function {i} run {run} fast {fast} differs: pc {:#x}/{:#x} regs {d:x?} mem {m}\n{body}", a.pc(), b.pc());
++                }
++            }
          }
      }
  }
 diff --git a/crates/recomp/tests/flag_conds.rs b/crates/recomp/tests/flag_conds.rs
 new file mode 100644
-index 0000000..b559bd0
+index 0000000..94521c0
 --- /dev/null
 +++ b/crates/recomp/tests/flag_conds.rs
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,104 @@
 +//! Conditions read straight after a flag-setting instruction are computed
 +//! from its operands (`cond_direct`); check every condition code against the
 +//! packed-flags interpreter, in both register modes.
@@ -2089,6 +2384,13 @@ index 0000000..b559bd0
 +use kirikae_recomp::clif::{host_isa, Compiler};
 +use kirikae_recomp::{Block, Function};
 +use kirikae_rt::abi;
++
++/// Compiled guest code, as `kirikae_rt::abi::GuestFn` calls it.
++#[cfg(target_arch = "x86_64")]
++type Jitted = extern "sysv64" fn(*mut u64);
++#[cfg(not(target_arch = "x86_64"))]
++type Jitted = extern "C" fn(*mut u64);
++
 +
 +fn jit(fast_regs: bool) -> Compiler<JITModule> {
 +    let mut b = JITBuilder::with_isa(host_isa().unwrap(), cranelift_module::default_libcall_names());
@@ -2147,7 +2449,7 @@ index 0000000..b559bd0
 +        let ids: Vec<_> = funcs.iter().map(|f| c.compile(&f.2, &entries).unwrap()).collect();
 +        c.module.finalize_definitions().unwrap();
 +        for ((setter, cc, _), id) in funcs.iter().zip(ids) {
-+            let f: extern "C" fn(*mut u64) = unsafe { std::mem::transmute(c.module.get_finalized_function(id)) };
++            let f: Jitted = unsafe { std::mem::transmute(c.module.get_finalized_function(id)) };
 +            for &a in &values {
 +                for &b in &values {
 +                    let mut mem = vec![0u8; 64];
@@ -2177,10 +2479,10 @@ index 0000000..b559bd0
 +}
 diff --git a/crates/recomp/tests/vector_regs.rs b/crates/recomp/tests/vector_regs.rs
 new file mode 100644
-index 0000000..2633f73
+index 0000000..0a99460
 --- /dev/null
 +++ b/crates/recomp/tests/vector_regs.rs
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,246 @@
 +//! Whole V registers are kept as 128-bit values and instructions that write
 +//! both halves the same way are lowered as vector operations (`vpair` in
 +//! clif.rs). Random AdvSIMD/FP words, lifted and compiled in both register
@@ -2194,6 +2496,13 @@ index 0000000..2633f73
 +use kirikae_recomp::{Block, Function};
 +use kirikae_rt::abi;
 +use kirikae_rt::mem::ADDR_MASK;
++
++/// Compiled guest code, as `kirikae_rt::abi::GuestFn` calls it.
++#[cfg(target_arch = "x86_64")]
++type Jitted = extern "sysv64" fn(*mut u64);
++#[cfg(not(target_arch = "x86_64"))]
++type Jitted = extern "C" fn(*mut u64);
++
 +
 +const MEM: usize = 1 << 20;
 +
@@ -2364,7 +2673,7 @@ index 0000000..2633f73
 +        let mut c = jit(fast);
 +        let ids: Vec<_> = funcs.iter().map(|f| c.compile(f, &entries).unwrap()).collect();
 +        c.module.finalize_definitions().unwrap();
-+        let ptrs: Vec<extern "C" fn(*mut u64)> =
++        let ptrs: Vec<Jitted> =
 +            ids.iter().map(|id| unsafe { std::mem::transmute(c.module.get_finalized_function(*id)) }).collect();
 +        compiled.push((c, ptrs));
 +    }
@@ -2421,10 +2730,36 @@ index 0000000..2633f73
 +    assert!(n == 0, "{n} mismatches over {} words:\n{}", insns.len(), failures.join("\n"));
 +}
 diff --git a/crates/rt/src/abi.rs b/crates/rt/src/abi.rs
-index b6ae9dd..d64565a 100644
+index b6ae9dd..4af7593 100644
 --- a/crates/rt/src/abi.rs
 +++ b/crates/rt/src/abi.rs
-@@ -25,12 +25,30 @@ pub const OFF_EXCL_LO: usize = offset_of!(Cpu, excl_lo);
+@@ -4,8 +4,25 @@ use kirikae_a64::{Op, SysReg};
+ 
+ use crate::cpu::Cpu;
+ 
++/// Compiled guest code. On x86-64 it uses the System V convention on every
++/// OS: unlike Windows x64 it saves no vector registers, and guest code calls
++/// guest code far more often than anything else.
++#[cfg(target_arch = "x86_64")]
++pub type GuestFn = extern "sysv64" fn(&mut Cpu);
++#[cfg(not(target_arch = "x86_64"))]
+ pub type GuestFn = extern "C" fn(&mut Cpu);
+ 
++/// Defines a Rust function with the `GuestFn` convention.
++#[macro_export]
++macro_rules! guest_fn {
++    ($(#[$m:meta])* $v:vis fn $name:ident($c:ident: &mut $cpu:ty) $body:block) => {
++        #[cfg(target_arch = "x86_64")]
++        $(#[$m])* $v extern "sysv64" fn $name($c: &mut $cpu) $body
++        #[cfg(not(target_arch = "x86_64"))]
++        $(#[$m])* $v extern "C" fn $name($c: &mut $cpu) $body
++    };
++}
++
+ #[repr(C)]
+ #[derive(Clone, Copy)]
+ pub struct Entry {
+@@ -25,12 +42,30 @@ pub const OFF_EXCL_LO: usize = offset_of!(Cpu, excl_lo);
  pub const OFF_EXCL_HI: usize = offset_of!(Cpu, excl_hi);
  pub const OFF_BUDGET: usize = Cpu::OFF_BUDGET;
  pub const OFF_MEM: usize = Cpu::OFF_MEM;
@@ -2455,7 +2790,7 @@ index b6ae9dd..d64565a 100644
          ("kirikae_poll_slow", kirikae_poll_slow as *const u8),
          ("kirikae_sysreg", kirikae_sysreg as *const u8),
          ("kirikae_set_sysreg", kirikae_set_sysreg as *const u8),
-@@ -55,6 +73,20 @@ pub extern "C" fn kirikae_call_indirect(c: &mut Cpu, ret: u64) {
+@@ -55,6 +90,20 @@ pub extern "C" fn kirikae_call_indirect(c: &mut Cpu, ret: u64) {
      crate::process::call_indirect(c, ret);
  }
  
@@ -3310,6 +3645,122 @@ index 69e549f..bc4963e 100644
              .border_color(border_color(&s.border));
          let v = unsafe { self.device.create_sampler(&info, None).unwrap() };
          self.samplers.insert(*s, v);
+diff --git a/crates/rt/src/hle.rs b/crates/rt/src/hle.rs
+index a2039c8..21cb93f 100644
+--- a/crates/rt/src/hle.rs
++++ b/crates/rt/src/hle.rs
+@@ -45,7 +45,8 @@ impl Table {
+     }
+ }
+ 
+-pub extern "C" fn trampoline(c: &mut Cpu) {
++crate::guest_fn! {
++    pub fn trampoline(c: &mut Cpu) {
+     let pc = c.pc;
+     match c.process().hle.get(pc) {
+         Some(f) => f(c),
+@@ -55,6 +56,7 @@ pub extern "C" fn trampoline(c: &mut Cpu) {
+         }
+     }
+ }
++}
+ 
+ pub fn call_guest(c: &mut Cpu, addr: u64, compiled: bool) {
+     let (lr, sp) = (c.x[30], c.sp);
+diff --git a/crates/rt/src/horizon.rs b/crates/rt/src/horizon.rs
+index fa7a372..c8d1b49 100644
+--- a/crates/rt/src/horizon.rs
++++ b/crates/rt/src/horizon.rs
+@@ -525,7 +525,8 @@ mod tests {
+         c.x[0]
+     }
+ 
+-    extern "C" fn shrink(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn shrink(c: &mut Cpu) {
+         let size = |c: &mut Cpu, bytes: u64| {
+             c.x[1] = bytes;
+             dispatch(c, 0x01);
+@@ -538,6 +539,7 @@ mod tests {
+         record("heap", &[grown, u64::from(mapped), shrunk, u64::from(tail)]);
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn shrinking_the_heap_unmaps_the_tail() {
+@@ -553,7 +555,8 @@ mod tests {
+         );
+     }
+ 
+-    extern "C" fn attribute_round_trip(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn attribute_round_trip(c: &mut Cpu) {
+         let base = HEAP_BASE;
+         let out = base + 0x3000;
+         c.process().memory.map_as(base, 0x4000, state::HEAP, perm::RW).unwrap();
+@@ -584,6 +587,7 @@ mod tests {
+         );
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn the_uncached_attribute_round_trips_through_query_memory() {
+@@ -602,7 +606,8 @@ mod tests {
+         assert_eq!(got[10], u64::from(u32::from_le_bytes(*b"kept")), "the change leaves the data alone");
+     }
+ 
+-    extern "C" fn permission_locked(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn permission_locked(c: &mut Cpu) {
+         let base = HEAP_BASE;
+         let out = base + 0x2000;
+         c.process().memory.map_as(base, 0x3000, state::HEAP, perm::RW).unwrap();
+@@ -629,6 +634,7 @@ mod tests {
+         );
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn permission_locked_can_be_set_but_not_cleared() {
+@@ -644,7 +650,8 @@ mod tests {
+         assert_eq!(got[7], u64::from(attr::SETTABLE), "the refused call changes nothing");
+     }
+ 
+-    extern "C" fn bad_arguments(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn bad_arguments(c: &mut Cpu) {
+         let base = HEAP_BASE;
+         let out = base;
+         c.process().memory.map_as(base, 0x2000, state::HEAP, perm::RW).unwrap();
+@@ -675,6 +682,7 @@ mod tests {
+         );
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn bad_arguments_are_refused_with_the_documented_results() {
+@@ -693,7 +701,8 @@ mod tests {
+         assert_eq!(got[10], u64::from(perm::RW));
+     }
+ 
+-    extern "C" fn wait_on_handle_lists(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn wait_on_handle_lists(c: &mut Cpu) {
+         c.x[1] = HEAP_ALIGN;
+         dispatch(c, 0x01);
+         let list = c.x[1];
+@@ -724,6 +733,7 @@ mod tests {
+         );
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn waiting_on_more_than_64_handles_is_refused() {
 diff --git a/crates/rt/src/input.rs b/crates/rt/src/input.rs
 index 267cfae..8dc09a1 100644
 --- a/crates/rt/src/input.rs
@@ -3960,7 +4411,7 @@ index 662e06b..8878d5c 100644
      fn a_best_thread_moves_when_its_core_has_another() {
          let a = thread(1, 40, 0, 0b0011);
 diff --git a/crates/rt/src/services/am/applet.rs b/crates/rt/src/services/am/applet.rs
-index 98c1730..427e8bd 100644
+index 98c1730..c9ad0f8 100644
 --- a/crates/rt/src/services/am/applet.rs
 +++ b/crates/rt/src/services/am/applet.rs
 @@ -89,7 +89,10 @@ impl Service for CommonStateGetter {
@@ -3975,8 +4426,23 @@ index 98c1730..427e8bd 100644
              61 => Reply::ok().copy_handle(c.process().create_event(false)),
              66 => Reply::ok(),
              300 => Reply::ok().u32(1),
+@@ -198,11 +201,13 @@ mod tests {
+ 
+     #[test]
+     fn set_album_image_orientation_succeeds_with_no_output() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let reply = SelfController.call(c, &Request { cmd: 19, data: 3u32.to_le_bytes().to_vec(), ..Default::default() });
+             harness::record("am/album_orientation", &[reply.result as u64, reply.data.len() as u64]);
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry { addr: harness::ENTRY, func: probe }]);
+         assert_eq!(harness::observed("am/album_orientation"), vec![0, 0]);
+     }
 diff --git a/crates/rt/src/services/am/library.rs b/crates/rt/src/services/am/library.rs
-index d4872fe..848c79b 100644
+index d4872fe..5d595ec 100644
 --- a/crates/rt/src/services/am/library.rs
 +++ b/crates/rt/src/services/am/library.rs
 @@ -126,8 +126,10 @@ impl LibraryAppletAccessor {
@@ -3992,6 +4458,208 @@ index d4872fe..848c79b 100644
                  v.extend_from_slice(&0u32.to_le_bytes());
                  Some(v)
              }
+@@ -307,7 +309,8 @@ mod tests {
+             .expect("CreateLibraryApplet returns an accessor")
+     }
+ 
+-    extern "C" fn storage_bounds(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn storage_bounds(c: &mut Cpu) {
+         let storage: Arc<dyn Service> = Arc::new(Storage::new(vec![0; 0x20]));
+         let accessor = open(&storage, c);
+         let src = guest_buffer(c, 0x1_1000_0000, 0x40);
+@@ -421,6 +424,7 @@ mod tests {
+         );
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn storage_reads_and_writes_refuse_ranges_past_the_end() {
+@@ -432,7 +436,8 @@ mod tests {
+         );
+     }
+ 
+-    extern "C" fn storage_read_only(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn storage_read_only(c: &mut Cpu) {
+         let storage: Arc<dyn Service> = Arc::new(Storage::transfer_memory(0, 0x10, true));
+         let accessor = open(&storage, c);
+         let src = guest_buffer(c, 0x1_1000_2000, 0x10);
+@@ -460,6 +465,7 @@ mod tests {
+         );
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn a_read_only_storage_refuses_writes_and_storages_open_only_one_way() {
+@@ -474,7 +480,8 @@ mod tests {
+         );
+     }
+ 
+-    extern "C" fn transfer_memory_storage(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn transfer_memory_storage(c: &mut Cpu) {
+         let addr = guest_buffer(c, 0x1_2000_0000, 0x1000);
+         let _ = c.process().memory.write(addr, b"payload");
+         let handle = c
+@@ -542,6 +549,7 @@ mod tests {
+         );
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn a_transfer_memory_storage_maps_the_requested_bytes_and_leaves_the_handle_to_the_guest() {
+@@ -553,7 +561,8 @@ mod tests {
+         );
+     }
+ 
+-    extern "C" fn create_storage_sizes(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn create_storage_sizes(c: &mut Cpu) {
+         let creator = LibraryAppletCreator;
+         let storage = |c: &mut Cpu, size: u64| {
+             creator.call(
+@@ -583,6 +592,7 @@ mod tests {
+         );
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn create_storage_rejects_invalid_sizes_and_caps_the_allocation() {
+@@ -600,7 +610,8 @@ mod tests {
+         );
+     }
+ 
+-    extern "C" fn handle_storage(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn handle_storage(c: &mut Cpu) {
+         let addr = guest_buffer(c, 0x1_2500_0000, 0x200);
+         let handle = c
+             .process()
+@@ -641,6 +652,7 @@ mod tests {
+         );
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn a_handle_storage_only_opens_as_a_transfer_storage() {
+@@ -651,7 +663,8 @@ mod tests {
+         );
+     }
+ 
+-    extern "C" fn keyboard_applet(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn keyboard_applet(c: &mut Cpu) {
+         let accessor = launch(c, APPLET_SOFTWARE_KEYBOARD);
+         let started = accessor.call(c, &request(10, Vec::new()));
+         let event = accessor.call(c, &request(0, Vec::new()));
+@@ -729,6 +742,7 @@ mod tests {
+         );
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn the_software_keyboard_launch_returns_a_real_output_storage() {
+@@ -751,7 +765,8 @@ mod tests {
+         );
+     }
+ 
+-    extern "C" fn player_select_applet(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn player_select_applet(c: &mut Cpu) {
+         let accessor = launch(c, APPLET_PLAYER_SELECT);
+         let state = accessor.call(c, &request(0, Vec::new()));
+         let before = event_signaled(c, state.copy_handles[0]);
+@@ -821,6 +836,7 @@ mod tests {
+         );
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn the_player_select_launch_returns_the_local_user_and_completes() {
+@@ -847,7 +863,8 @@ mod tests {
+         );
+     }
+ 
+-    extern "C" fn data_erase_applet(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn data_erase_applet(c: &mut Cpu) {
+         let accessor = launch(c, APPLET_DATA_ERASE);
+         let state = accessor.call(c, &request(0, Vec::new()));
+         let out_event = accessor.call(c, &request(105, Vec::new()));
+@@ -902,6 +919,7 @@ mod tests {
+         );
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn the_data_erase_launch_returns_a_space_storage_and_completes() {
+@@ -923,7 +941,8 @@ mod tests {
+         );
+     }
+ 
+-    extern "C" fn unknown_applet(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn unknown_applet(c: &mut Cpu) {
+         let accessor = launch(c, 0x7f);
+         let started = accessor.call(c, &request(10, Vec::new()));
+         let completed = accessor.call(c, &request(1, Vec::new()));
+@@ -941,6 +960,7 @@ mod tests {
+         );
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn an_unknown_applet_completes_but_has_no_output_storage() {
+@@ -951,7 +971,8 @@ mod tests {
+         );
+     }
+ 
+-    extern "C" fn interactive_channel(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn interactive_channel(c: &mut Cpu) {
+         let accessor = launch(c, APPLET_SOFTWARE_KEYBOARD);
+         let _ = accessor.call(c, &request(10, Vec::new()));
+         let interactive = accessor.call(c, &request(104, Vec::new()));
+@@ -962,6 +983,7 @@ mod tests {
+         );
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn popping_interactive_data_leaves_the_normal_output_in_place() {
+diff --git a/crates/rt/src/services/aoc.rs b/crates/rt/src/services/aoc.rs
+index 627da45..b94a60d 100644
+--- a/crates/rt/src/services/aoc.rs
++++ b/crates/rt/src/services/aoc.rs
+@@ -202,7 +202,8 @@ mod tests {
+         }
+     }
+ 
+-    extern "C" fn purchase_event(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn purchase_event(c: &mut Cpu) {
+         let manager = AddOnContentManager::new().call(c, &Request { cmd: 100, ..Default::default() });
+         let event = manager.objects[0].call(c, &Request { cmd: 2, ..Default::default() });
+         let handle = event.copy_handles.first().copied().unwrap_or(0);
+@@ -210,6 +211,7 @@ mod tests {
+         crate::services::harness::record("aoc/purchase_event", &[u64::from(event.result), u64::from(is_event)]);
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn the_purchase_event_manager_hands_out_a_kernel_event() {
 diff --git a/crates/rt/src/services/audio/out.rs b/crates/rt/src/services/audio/out.rs
 index bbe9be7..4b8e56b 100644
 --- a/crates/rt/src/services/audio/out.rs
@@ -4020,6 +4688,420 @@ index bbe9be7..4b8e56b 100644
              next += Duration::from_secs_f64(frames.len() as f64 / f64::from(SAMPLE_RATE));
              std::thread::sleep(next.saturating_duration_since(Instant::now()));
              let mut s = out.state.lock().unwrap();
+diff --git a/crates/rt/src/services/bcat.rs b/crates/rt/src/services/bcat.rs
+index 9ab4bd3..42fc6b2 100644
+--- a/crates/rt/src/services/bcat.rs
++++ b/crates/rt/src/services/bcat.rs
+@@ -129,7 +129,8 @@ mod tests {
+ 
+     #[test]
+     fn the_delivery_cache_is_empty() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let storage = DeliveryCacheStorage;
+             let directories = call(c, &storage, 10);
+             let file = call(c, &storage, 0);
+@@ -147,6 +148,7 @@ mod tests {
+             );
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry { addr: harness::ENTRY, func: probe }]);
+         assert_eq!(
+             harness::observed("bcat/empty"),
+@@ -157,11 +159,13 @@ mod tests {
+ 
+     #[test]
+     fn an_unimplemented_command_is_refused() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let reply = call(c, &DeliveryCacheFile, 2);
+             harness::record("bcat/unknown", &[reply.result as u64, reply.data.len() as u64]);
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry { addr: harness::ENTRY, func: probe }]);
+         assert_eq!(
+             harness::observed("bcat/unknown"),
+diff --git a/crates/rt/src/services/bt.rs b/crates/rt/src/services/bt.rs
+index 32b4dab..8dd1f4a 100644
+--- a/crates/rt/src/services/bt.rs
++++ b/crates/rt/src/services/bt.rs
+@@ -55,7 +55,8 @@ mod tests {
+ 
+     #[test]
+     fn gatt_operations_without_a_device_are_refused_with_no_output() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let mut all = Vec::new();
+             for cmd in 0..=7u32 {
+                 let reply = Bt.call(
+@@ -72,6 +73,7 @@ mod tests {
+             harness::record("bt/gatt", &all);
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry {
+             addr: harness::ENTRY,
+             func: probe,
+@@ -90,7 +92,8 @@ mod tests {
+ 
+     #[test]
+     fn get_le_event_info_zeroes_the_documented_buffer_and_reports_no_event() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let addr = 0x1_2000_0000u64;
+             c.process()
+                 .memory
+@@ -124,6 +127,7 @@ mod tests {
+             );
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry {
+             addr: harness::ENTRY,
+             func: probe,
+@@ -137,7 +141,8 @@ mod tests {
+ 
+     #[test]
+     fn register_ble_event_returns_a_never_signalled_kernel_event() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let reply = register_ble_event(c);
+             let handle = reply.copy_handles.first().copied().unwrap_or(0);
+             let signaled = match c.process().handles.lock().unwrap().get(handle) {
+@@ -155,6 +160,7 @@ mod tests {
+             );
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry {
+             addr: harness::ENTRY,
+             func: probe,
+@@ -171,7 +177,8 @@ mod tests {
+ 
+     #[test]
+     fn an_undocumented_command_is_refused() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let reply = Bt.call(
+                 c,
+                 &Request {
+@@ -182,6 +189,7 @@ mod tests {
+             harness::record("bt/unknown", &[reply.result as u64, reply.data.len() as u64]);
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry {
+             addr: harness::ENTRY,
+             func: probe,
+diff --git a/crates/rt/src/services/btm.rs b/crates/rt/src/services/btm.rs
+index 5387682..733d62b 100644
+--- a/crates/rt/src/services/btm.rs
++++ b/crates/rt/src/services/btm.rs
+@@ -149,7 +149,8 @@ mod tests {
+ 
+     #[test]
+     fn get_core_returns_the_documented_core_object() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let created = BtmU.call(c, &Request::default());
+             harness::record("btm/core",
+                 &[
+@@ -161,6 +162,7 @@ mod tests {
+             );
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry {
+             addr: harness::ENTRY,
+             func: probe,
+@@ -174,7 +176,8 @@ mod tests {
+ 
+     #[test]
+     fn every_event_command_returns_a_bool_and_a_never_signalled_event() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let core = core(c);
+             let mut all = Vec::new();
+             for cmd in [0u32, 17, 21, 26, 33] {
+@@ -203,6 +206,7 @@ mod tests {
+             harness::record("btm/events", &all);
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry {
+             addr: harness::ENTRY,
+             func: probe,
+@@ -220,7 +224,8 @@ mod tests {
+ 
+     #[test]
+     fn every_documented_query_returns_its_documented_width() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let core = core(c);
+             let mut all = Vec::new();
+             let queries: [(u32, usize); 11] = [
+@@ -250,6 +255,7 @@ mod tests {
+             harness::record("btm/queries", &all);
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry {
+             addr: harness::ENTRY,
+             func: probe,
+@@ -264,7 +270,8 @@ mod tests {
+ 
+     #[test]
+     fn scan_filters_return_the_documented_parameters() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let core = core(c);
+             let first = core.call(
+                 c,
+@@ -308,6 +315,7 @@ mod tests {
+             );
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry {
+             addr: harness::ENTRY,
+             func: probe,
+@@ -336,7 +344,8 @@ mod tests {
+ 
+     #[test]
+     fn operations_without_a_radio_or_device_report_the_published_errors() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let core = core(c);
+             let mut all = Vec::new();
+             for cmd in [18u32, 36, 37] {
+@@ -371,6 +380,7 @@ mod tests {
+             harness::record("btm/errors", &all);
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry {
+             addr: harness::ENTRY,
+             func: probe,
+@@ -394,7 +404,8 @@ mod tests {
+ 
+     #[test]
+     fn scan_start_stop_need_no_radio() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let core = core(c);
+             let mut all = Vec::new();
+             for cmd in [3u32, 4, 6, 7, 8, 9] {
+@@ -410,6 +421,7 @@ mod tests {
+             harness::record("btm/scans", &all);
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry {
+             addr: harness::ENTRY,
+             func: probe,
+@@ -422,7 +434,8 @@ mod tests {
+ 
+     #[test]
+     fn an_undocumented_command_is_refused() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let reply = core(c).call(
+                 c,
+                 &Request {
+@@ -433,6 +446,7 @@ mod tests {
+             harness::record("btm/unknown", &[reply.result as u64, reply.data.len() as u64]);
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry {
+             addr: harness::ENTRY,
+             func: probe,
+diff --git a/crates/rt/src/services/caps.rs b/crates/rt/src/services/caps.rs
+index b882509..8f270b0 100644
+--- a/crates/rt/src/services/caps.rs
++++ b/crates/rt/src/services/caps.rs
+@@ -84,7 +84,8 @@ mod tests {
+ 
+     #[test]
+     fn every_save_command_returns_a_zero_sized_album_entry() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let keys = ["caps/cmd201", "caps/cmd203", "caps/cmd205", "caps/cmd210"];
+             for (key, cmd) in keys.into_iter().zip([201u32, 203, 205, 210]) {
+                 let reply = CapsSu.call(
+@@ -105,6 +106,7 @@ mod tests {
+             }
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry {
+             addr: harness::ENTRY,
+             func: probe,
+@@ -121,7 +123,8 @@ mod tests {
+ 
+     #[test]
+     fn an_undocumented_command_is_refused() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let reply = CapsSu.call(
+                 c,
+                 &Request {
+@@ -132,6 +135,7 @@ mod tests {
+             harness::record("caps/su-unknown", &[reply.result as u64, reply.data.len() as u64]);
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry {
+             addr: harness::ENTRY,
+             func: probe,
+@@ -144,7 +148,8 @@ mod tests {
+ 
+     #[test]
+     fn caps_u_sets_the_shim_version_with_no_output() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let reply = CapsU.call(
+                 c,
+                 &Request {
+@@ -163,6 +168,7 @@ mod tests {
+             );
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry {
+             addr: harness::ENTRY,
+             func: probe,
+@@ -172,7 +178,8 @@ mod tests {
+ 
+     #[test]
+     fn caps_u_lists_an_empty_album_and_accepts_the_save_precheck() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let mut all = Vec::new();
+             for cmd in [102u32, 140, 141, 142, 143, 144, 145, 146, 147, 130] {
+                 let reply = CapsU.call(
+@@ -187,6 +194,7 @@ mod tests {
+             harness::record("caps/lists", &all);
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry {
+             addr: harness::ENTRY,
+             func: probe,
+@@ -201,7 +209,8 @@ mod tests {
+ 
+     #[test]
+     fn caps_u_commands_that_name_a_file_report_it_as_missing() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let mut all = Vec::new();
+             for cmd in [103u32, 104, 105, 110, 120, 60002] {
+                 let reply = CapsU.call(
+@@ -220,6 +229,7 @@ mod tests {
+             harness::record("caps/files", &all);
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry {
+             addr: harness::ENTRY,
+             func: probe,
+@@ -238,7 +248,8 @@ mod tests {
+ 
+     #[test]
+     fn caps_u_refuses_an_undocumented_command() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let reply = CapsU.call(
+                 c,
+                 &Request {
+@@ -249,6 +260,7 @@ mod tests {
+             harness::record("caps/u-unknown", &[reply.result as u64, reply.data.len() as u64]);
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry {
+             addr: harness::ENTRY,
+             func: probe,
+diff --git a/crates/rt/src/services/ectx.rs b/crates/rt/src/services/ectx.rs
+index 19b12cc..ab2aeb4 100644
+--- a/crates/rt/src/services/ectx.rs
++++ b/crates/rt/src/services/ectx.rs
+@@ -63,11 +63,13 @@ mod tests {
+         assert_eq!((registrar.result, registrar.objects), (0, 1));
+     }
+ 
+-    extern "C" fn complete(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn complete(c: &mut Cpu) {
+         let r = ContextRegistrar.call(c, &Request { cmd: 0, ..Default::default() });
+         crate::services::harness::record("ectx/complete", &[u64::from(r.result), r.data.len() as u64]);
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn the_registrar_completes_a_context() {
+@@ -79,7 +81,8 @@ mod tests {
+ 
+     #[test]
+     fn pull_context_returns_the_documented_header() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let reply = Ectx::new("ectx:r").call(
+                 c,
+                 &Request {
+@@ -95,6 +98,7 @@ mod tests {
+             harness::record("ectx/pull", &[u64::from(reply.result), reply.data.len() as u64]);
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry {
+             addr: harness::ENTRY,
+             func: probe,
+diff --git a/crates/rt/src/services/friend.rs b/crates/rt/src/services/friend.rs
+index d4308d6..1ef8b1e 100644
+--- a/crates/rt/src/services/friend.rs
++++ b/crates/rt/src/services/friend.rs
+@@ -268,7 +268,8 @@ mod tests {
+ 
+     static VIEWS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+ 
+-    extern "C" fn views_land_in_the_output_buffer(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn views_land_in_the_output_buffer(c: &mut Cpu) {
+         let out = 0x1_2000_0000u64;
+         c.process().memory.map_as(out, 0x1000, crate::mem::state::NORMAL, crate::mem::perm::RW).unwrap();
+         let service = FriendService::new();
+@@ -281,6 +282,7 @@ mod tests {
+         }
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn presence_view_and_user_setting_fill_the_output_buffer_not_the_reply() {
 diff --git a/crates/rt/src/services/fs.rs b/crates/rt/src/services/fs.rs
 index a494825..9c86022 100644
 --- a/crates/rt/src/services/fs.rs
@@ -4044,6 +5126,60 @@ index a494825..9c86022 100644
              }
              2 => io_result(f.flush()),
              3 => io_result(f.set_len(req.u64(0))),
+diff --git a/crates/rt/src/services/harness.rs b/crates/rt/src/services/harness.rs
+index b87c381..9f2bec9 100644
+--- a/crates/rt/src/services/harness.rs
++++ b/crates/rt/src/services/harness.rs
+@@ -47,7 +47,8 @@ static CALL_LOCK: Mutex<()> = Mutex::new(());
+ static CALL: Mutex<Option<(&'static str, Request)>> = Mutex::new(None);
+ static CALLED: Mutex<Option<Called>> = Mutex::new(None);
+ 
+-extern "C" fn call_entry(c: &mut Cpu) {
++crate::guest_fn! {
++    fn call_entry(c: &mut Cpu) {
+     let (name, req) = CALL.lock().unwrap().take().expect("a pending call");
+     let reply = super::open(name).call(c, &req);
+     *CALLED.lock().unwrap() = Some(Called {
+@@ -58,6 +59,7 @@ extern "C" fn call_entry(c: &mut Cpu) {
+     });
+     c.halt();
+ }
++}
+ 
+ pub fn call_service(name: &'static str, title_id: Option<u64>, req: Request) -> Called {
+     let _one_at_a_time = CALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+@@ -97,7 +99,8 @@ mod tests {
+         }
+     }
+ 
+-    extern "C" fn echo_over_ipc(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn echo_over_ipc(c: &mut Cpu) {
+         let handle = session(c, Arc::new(Echo));
+         let msg = crate::ipc::client::cmif(TYPE_REQUEST, 41, &[], None, false, &[]);
+         let reply = send(c, handle, &msg);
+@@ -105,6 +108,7 @@ mod tests {
+         record("harness/echo", &[u64::from(result), u64::from(u32::from_le_bytes(data[..4].try_into().unwrap()))]);
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn a_session_answers_a_request_sent_through_the_tls_buffer() {
+@@ -112,10 +116,12 @@ mod tests {
+         assert_eq!(observed("harness/echo"), vec![0, 42]);
+     }
+ 
+-    extern "C" fn title_of_the_process(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn title_of_the_process(c: &mut Cpu) {
+         record("harness/title", &[c.process().title_id]);
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn call_service_opens_the_service_by_its_registered_name() {
 diff --git a/crates/rt/src/services/hid.rs b/crates/rt/src/services/hid.rs
 index 6feabb0..b0624ed 100644
 --- a/crates/rt/src/services/hid.rs
@@ -4169,6 +5305,199 @@ index 6feabb0..b0624ed 100644
  struct ActiveVibrationDeviceList;
  
  impl Service for ActiveVibrationDeviceList {
+diff --git a/crates/rt/src/services/ldn.rs b/crates/rt/src/services/ldn.rs
+index 2b105c3..0643328 100644
+--- a/crates/rt/src/services/ldn.rs
++++ b/crates/rt/src/services/ldn.rs
+@@ -103,7 +103,8 @@ mod tests {
+ 
+     #[test]
+     fn without_a_network_initialize_fails_and_the_session_reports_device_disabled() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let session = LdnSession::default();
+             let before = call(&session, c, 0);
+             let info_before = call(&session, c, 1);
+@@ -124,6 +125,7 @@ mod tests {
+             harness::record("ldn/offline", &values);
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry { addr: harness::ENTRY, func: probe }]);
+         let (dd, state) = (u64::from(DEVICE_DISABLED), u64::from(INVALID_STATE));
+         assert_eq!(dd, 0x2ccb, "DeviceDisabled is 2203-0022");
+@@ -135,7 +137,8 @@ mod tests {
+ 
+     #[test]
+     fn network_info_is_written_to_the_output_buffer_and_never_to_an_input_buffer() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let (input, output) = (0x1_2000_0000u64, 0x1_2000_1000u64);
+             c.process().memory.map_as(input, 0x2000, crate::mem::state::NORMAL, crate::mem::perm::RW).unwrap();
+             c.process().memory.write(input, &[0xaa; 0x2000]);
+@@ -164,6 +167,7 @@ mod tests {
+             );
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry { addr: harness::ENTRY, func: probe }]);
+         assert_eq!(
+             harness::observed("ldn/buffers"),
+@@ -173,7 +177,8 @@ mod tests {
+ 
+     #[test]
+     fn each_request_gets_its_own_handle_to_one_unsignalled_state_change_event() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let first = call(&LdnSession::default(), c, 100);
+             let second = call(&LdnSession::default(), c, 100);
+             let (a, b) = (first.copy_handles[0], second.copy_handles[0]);
+@@ -191,17 +196,20 @@ mod tests {
+             );
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry { addr: harness::ENTRY, func: probe }]);
+         assert_eq!(harness::observed("ldn/event"), vec![0, 1, 1, 0]);
+     }
+ 
+     #[test]
+     fn an_unknown_command_is_the_documented_cmif_error() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let unknown = call(&LdnSession::default(), c, 9000);
+             harness::record("ldn/unknown", &[u64::from(unknown.result)]);
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry { addr: harness::ENTRY, func: probe }]);
+         assert_eq!(
+             harness::observed("ldn/unknown"),
+diff --git a/crates/rt/src/services/mii.rs b/crates/rt/src/services/mii.rs
+index fc44854..b55b8e0 100644
+--- a/crates/rt/src/services/mii.rs
++++ b/crates/rt/src/services/mii.rs
+@@ -82,7 +82,8 @@ mod tests {
+ 
+     static OPENED: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+ 
+-    extern "C" fn open_both(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn open_both(c: &mut Cpu) {
+         for name in ["mii:u", "mii:e"] {
+             let service = crate::services::open(name);
+             let reply = service.call(c, &Request { cmd: 0, ..Default::default() });
+@@ -90,6 +91,7 @@ mod tests {
+         }
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn both_ports_open_the_database() {
+diff --git a/crates/rt/src/services/nfc.rs b/crates/rt/src/services/nfc.rs
+index 907582b..e037181 100644
+--- a/crates/rt/src/services/nfc.rs
++++ b/crates/rt/src/services/nfc.rs
+@@ -222,7 +222,8 @@ mod tests {
+ 
+     static OPENED: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+ 
+-    extern "C" fn open_all(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn open_all(c: &mut Cpu) {
+         for name in ["nfc:user", "nfc:sys", "nfc:mf:u"] {
+             let service = crate::services::open(name);
+             let reply = service.call(c, &Request { cmd: 0, ..Default::default() });
+@@ -230,6 +231,7 @@ mod tests {
+         }
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn every_port_opens_a_session() {
+diff --git a/crates/rt/src/services/ngc.rs b/crates/rt/src/services/ngc.rs
+index 9fa35db..5f05646 100644
+--- a/crates/rt/src/services/ngc.rs
++++ b/crates/rt/src/services/ngc.rs
+@@ -105,7 +105,8 @@ mod tests {
+ 
+     static SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+ 
+-    extern "C" fn check_and_mask(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn check_and_mask(c: &mut Cpu) {
+         let (input, output) = (0x1_2000_0000u64, 0x1_2000_1000u64);
+         c.process().memory.map_as(input, 0x2000, crate::mem::state::NORMAL, crate::mem::perm::RW).unwrap();
+         c.process().memory.write(input, b"hello");
+@@ -123,6 +124,7 @@ mod tests {
+         SEEN.lock().unwrap().extend([u64::from(check.result), u64::from(check.data == [0; 4]), u64::from(masked.result), u64::from(copied)]);
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn check_finds_nothing_and_mask_returns_the_text_unchanged() {
+diff --git a/crates/rt/src/services/nifm.rs b/crates/rt/src/services/nifm.rs
+index 2c3ee0b..f276b50 100644
+--- a/crates/rt/src/services/nifm.rs
++++ b/crates/rt/src/services/nifm.rs
+@@ -156,7 +156,8 @@ mod tests {
+ 
+     #[test]
+     fn a_submitted_request_ends_free_with_network_not_available() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let request = NetworkRequest::default();
+             let events = call(c, &request, 2);
+             let state_event = events.copy_handles[0];
+@@ -177,6 +178,7 @@ mod tests {
+             );
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry { addr: harness::ENTRY, func: probe }]);
+         assert_eq!(
+             harness::observed("nifm/request"),
+@@ -187,7 +189,8 @@ mod tests {
+ 
+     #[test]
+     fn the_general_service_reports_no_connection() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let general = GeneralService;
+             let mut all = Vec::new();
+             for cmd in [5, 12, 15, 18] {
+@@ -204,6 +207,7 @@ mod tests {
+             harness::record("nifm/general", &all);
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry { addr: harness::ENTRY, func: probe }]);
+         let refused = NETWORK_NOT_AVAILABLE as u64;
+         assert_eq!(
+@@ -215,11 +219,13 @@ mod tests {
+ 
+     #[test]
+     fn an_unimplemented_command_is_refused() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let reply = call(c, &NetworkRequest::default(), 21);
+             harness::record("nifm/unknown", &[reply.result as u64, reply.data.len() as u64]);
+             c.halt();
+         }
++        }
+         harness::run(vec![Entry { addr: harness::ENTRY, func: probe }]);
+         assert_eq!(
+             harness::observed("nifm/unknown"),
 diff --git a/crates/rt/src/services/omm.rs b/crates/rt/src/services/omm.rs
 index a192f6a..595d2fb 100644
 --- a/crates/rt/src/services/omm.rs
@@ -4197,3 +5526,70 @@ index a192f6a..595d2fb 100644
              300 | 301 => Reply::ok().u32(0),
              500 | 501 | 900 => Reply::ok(),
              502..=504 => Reply::ok().u32(0),
+diff --git a/crates/rt/src/services/ssl.rs b/crates/rt/src/services/ssl.rs
+index 81acac1..e707b03 100644
+--- a/crates/rt/src/services/ssl.rs
++++ b/crates/rt/src/services/ssl.rs
+@@ -350,7 +350,7 @@ mod tests {
+         all.remove(i).1
+     }
+ 
+-    fn run(probe: extern "C" fn(&mut Cpu)) {
++    fn run(probe: crate::abi::GuestFn) {
+         let entries: &'static [Entry] = Box::leak(
+             vec![Entry {
+                 addr: 0x1000_0000,
+@@ -415,7 +415,8 @@ mod tests {
+ 
+     #[test]
+     fn create_context_and_connection_keep_the_documented_widths() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let ssl = Ssl::new("ssl");
+             let create = ssl.call(
+                 c,
+@@ -573,6 +574,7 @@ mod tests {
+             );
+             c.halt();
+         }
++        }
+         run(probe);
+         let mut host = 0u64;
+         for &b in b"example.com" {
+@@ -605,7 +607,8 @@ mod tests {
+ 
+     #[test]
+     fn the_offline_certificate_store_is_empty_and_tls_is_refused() {
+-        extern "C" fn probe(c: &mut Cpu) {
++        crate::guest_fn! {
++            fn probe(c: &mut Cpu) {
+             let ssl = Ssl::new("ssl:s");
+             let _ = ssl.call(
+                 c,
+@@ -778,6 +781,7 @@ mod tests {
+             );
+             c.halt();
+         }
++        }
+         run(probe);
+         assert_eq!(
+             observed("ssl_offline"),
+@@ -806,7 +810,8 @@ mod tests {
+         );
+     }
+ 
+-    extern "C" fn pki_imports(c: &mut Cpu) {
++    crate::guest_fn! {
++        fn pki_imports(c: &mut Cpu) {
+         let context = SslContext::new();
+         let ids: Vec<u64> = [4u32, 5, 8, 10, 12]
+             .into_iter()
+@@ -819,6 +824,7 @@ mod tests {
+         record("ssl_pki", &ids);
+         c.halt();
+     }
++    }
+ 
+     #[test]
+     fn pki_imports_succeed_offline_with_distinct_ids() {
