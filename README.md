@@ -68,9 +68,9 @@ The Switch game runs at 30 fps. Its logic uses measured time, so it can present 
 create `goodjob.cfg` next to `game.exe` containing `fps = 60` (or set `GOODJOB_FPS=60`). On a CPU that
 cannot hold 60 the game still runs at normal speed, just below 60 fps.
 
-On the test laptop (Core i7-10750H, 6 cores) every level checked holds 60, including the busiest one,
-floor 9 "Gather the Executives". If the CPU is slowed by heat or other programs that level can dip a few
-frames below 60. On a CPU with more threads than cores, `one_thread_per_core = 1` may help slightly (it
+On the test laptop (Core i7-10750H, 6 cores) all 32 levels average 58.6 to 60 fps in normal play. Most
+hold 60; "Heat up the rooms" (floor 4) and "Power the giant reactor" (floor 7) dip to about 56 in busy
+moments. Heat or other programs that slow the CPU lower this further. On a CPU with more threads than cores, `one_thread_per_core = 1` may help slightly (it
 keeps the game's main thread off a shared core).
 
 ## Graphics settings

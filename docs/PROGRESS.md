@@ -119,3 +119,41 @@ Floor 9 at 1x, 60 fps mode, 90 s in the level (`KIRIKAE_HITCH_MS=17`):
 
 - The 57-59 fps reported for floor 9 earlier came from runs with the CPU slowed down: the same build gives 60 capped and about 73 without the limit on a quiet machine, and 30 under heavy outside load. Log the clock (`% Processor Performance`) and outside load with every comparison, and alternate builds.
 - Tried, not merged (local branch `experiment/carried-registers`): passing guest registers (x0, SP, also x1/x2) and the return pc between recompiled functions in host registers, with Cranelift's `Tail` convention and real tail calls. Exact (no AAPCS64 assumption) and fully tested, but floor 9 without the limit went from 73.0 to 74.3 fps at best (x0 and SP), and more registers were slower.
+
+### Direct memory: guest addresses used as they are (2026-12-12)
+Recompiled code used to turn every guest address into `base + (address & 39-bit mask)`. The recompiler now has three modes (`kirikae build --memory`, `tools/build.py --memory`, `KIRIKAE_MEMORY`); this port builds `direct`. The idea comes from reading Hotel-Luigi (GPL-3.0; no code taken).
+
+Floor 9 at 1x, 60 fps mode, `KIRIKAE_NO_FRAME_LIMIT=1`, three alternating rounds on a quiet PC, only 10 s windows with under 2.5 CPUs of outside load:
+
+| Mode | How | game.exe | median fps | fps per 100 % clock |
+|---|---|---|---|---|
+| masked | base + (address & mask) | 546 MB | 72.1 | 47.3 |
+| unmasked | base + address | 505 MB | 75.0 | 50.2 |
+| direct | address | 485 MB | 77.6 (+7.6 %) | 51.6 (+9 %) |
+
+- Direct needs guest memory at its real addresses. The code range (0x800_0000 up to 0x7f00_0000) is fixed; heap, stack and alias regions start at their usual places and move to the next free 4 GB step when Windows has already put something there (`GuestMemory::new_direct`). Without the move about 1 start in 12 failed (12 of 150 moved a region); with it 150 of 150 starts work.
+- Found on the way: with the base at null, `ptr.add` lets the compiler assume the result is null too, so checks like `Option<&[u8]>` said "not mapped" (missing pushbuffers). Offsets from the base use `wrapping_add`.
+- A bad guest pointer can now reach memory outside the guest. `fault.rs` still names the guest function when recompiled code faults; build with `--memory masked` to isolate such a fault.
+- Linux (WSL, software Vulkan): builds, 216 runtime tests pass, 25 of 25 starts show a frame without moving a region.
+
+### All 32 levels at 60 fps (2026-12-12)
+Each level entered through a private test shortcut, 60 s of roaming and grabbing, 1x, 60 fps mode, quiet PC. Levels 1-1 to 5-3 except 4-2 and 4-3 ran on the masked build, the rest on the direct one. Every level loads and renders correctly in the pictures taken. The test's own pictures cause about 0.17 % late frames.
+
+| Level | avg fps | lowest 10 s | frames ≥ 18 ms |
+|---|---|---|---|
+| 7-C Power the giant reactor | 58.6 | 57.2 | 12.5 % |
+| 4-2 Heat up the rooms | 58.6 | 55.6 | 8.1 % |
+| 5-2 | 59.6 | 58.6 | 2.5 % |
+| 5-1 | 59.6 | 58.9 | 2.4 % |
+| 4-C | 59.2 | 56.9 | 2.4 % |
+| 8-1 Deliver the packages | 59.6 | 59.4 | 2.2 % |
+| 6-2 Ship the packages | 59.7 | 58.6 | 1.8 % |
+| 5-3 | 59.6 | 59.0 | 1.8 % |
+| 3-3 | 59.9 | 58.5 | 1.5 % |
+| 1-C | 59.9 | 59.3 | 1.1 % |
+| 9-1 Gather the executives | 59.5 | 56.9 | 0.8 % |
+| 6-1 Sort the packages | (the test left and reloaded the level) | | |
+| the other 20 | 59.8-60.0 | 59.3-60.0 | 0.1-0.7 % |
+
+- Cause of 4-2 and 7-C: not known yet. Not the copy-engine image reads: every level makes the same number of them (about 5900 by the end of the run). Not address masking: 4-2 is the same with direct memory.
+

@@ -95,6 +95,9 @@ def main() -> int:
     ap.add_argument("--no-plugin", action="store_true")
     ap.add_argument("--slow-regs", action="store_true",
                     help="keep guest registers in memory (Kirikae without --fast-regs); the default --fast-regs is ~15%% faster")
+    ap.add_argument("--memory", choices=["direct", "unmasked", "masked"], default=os.environ.get("KIRIKAE_MEMORY", "direct"),
+                    help="how recompiled code reaches guest memory: direct (default, ~8%% faster than masked) uses guest "
+                         "addresses as they are; masked keeps every address inside guest memory, to isolate faults")
     a = ap.parse_args()
 
     env = toolchain_env()
@@ -120,6 +123,7 @@ def main() -> int:
         cmd += ["--plugin", plugin]
     if not a.slow_regs:
         cmd.append("--fast-regs")
+    cmd += ["--memory", a.memory]
     hot = ROOT / "profiles" / "goodjob.hot"
     if hot.exists():
         # Hot functions first and together in game.exe: fewer iTLB/cache misses.
