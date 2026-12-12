@@ -102,3 +102,20 @@ Goal: a locked 60 in 60 fps mode (`fps = 60`). The heaviest level is floor 9 "Ga
 - Method: relink with a linker map (`cargo rustc ... -C link-arg=/MAP:`), sample one guest thread's RIP from outside, attribute to `kirikae_g_<guest address>`; `tools/hot_list.py` turns such samples into the hot list. `KIRIKAE_HITCH_MS=<ms>` logs long frames; `KIRIKAE_SIMD_HIST=<file>` writes interpreted SIMD words and op-helper counts.
 - Measurement noise: other work on the PC (builds) drops fps by 10-40 % for minutes; compare runs back to back and repeat.
 - Tried without gain, not kept: a pinned host register for the memory base; register lookahead 0 or `all`; `KIRIKAE_STARVE_MS=0`; keeping callee-saved guest registers (x19-x29, SP) cached across guest calls (57.4-59.2, same as before, and unsafe for compiler-outlined fragments that break AAPCS64).
+
+### Steady frame times: the frame queue (2026-12-12)
+The limiter showed each frame as soon as it was done and slept afterwards, so every difference in work reached the screen: floor 9 averaged 60 but a third of its frames came 18 ms or more after the one before. Now a frame is rendered and submitted at once but presented at its 60 Hz slot by its own thread (`crates/rt/src/gpu/vulkan/pacer.rs`), and in 60 fps mode the game may be one finished frame ahead (`KIRIKAE_FRAME_QUEUE=1`, `goodjob.cfg frame_queue`, default on at 60; one more frame of input delay). At 30 fps there is no queue, only the steady slot.
+
+Floor 9 at 1x, 60 fps mode, 90 s in the level (`KIRIKAE_HITCH_MS=17`):
+
+| Build | fps per 10 s | frames ≥ 18 ms | ≥ 25 ms | worst |
+|---|---|---|---|---|
+| Before | 59.8-60.1 | 34.4 % | 0.39 % | 53 ms |
+| Steady slot, no queue | 59.5-60.1 | 4.0 % | 0.15 % | 73 ms |
+| Queue of one | 59.9-60.1 | 1.0 % | 0.07 % | 42 ms |
+| Queue of one, in a window | 59.9-60.1 | 0.67 % | 0 | 22 ms |
+| Before, 3 CPU cores only | 59.1-60.0 | 34.5 % | 0.58 % | 117 ms |
+| Queue of one, 3 CPU cores only | 60.0 | 0.83 % | 0.09 % | 39 ms |
+
+- The 57-59 fps reported for floor 9 earlier came from runs with the CPU slowed down: the same build gives 60 capped and about 73 without the limit on a quiet machine, and 30 under heavy outside load. Log the clock (`% Processor Performance`) and outside load with every comparison, and alternate builds.
+- Tried, not merged (local branch `experiment/carried-registers`): passing guest registers (x0, SP, also x1/x2) and the return pc between recompiled functions in host registers, with Cranelift's `Tail` convention and real tail calls. Exact (no AAPCS64 assumption) and fully tested, but floor 9 without the limit went from 73.0 to 74.3 fps at best (x0 and SP), and more registers were slower.

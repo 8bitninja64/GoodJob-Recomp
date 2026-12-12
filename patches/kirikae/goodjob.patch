@@ -3284,10 +3284,16 @@ index 163e36c..3845a35 100644
 +    }
 +}
 diff --git a/crates/rt/src/display.rs b/crates/rt/src/display.rs
-index 8fdcb21..bf98e27 100644
+index 8fdcb21..ad077f2 100644
 --- a/crates/rt/src/display.rs
 +++ b/crates/rt/src/display.rs
-@@ -32,7 +32,13 @@ fn note_frame() {
+@@ -28,11 +28,18 @@ pub fn uncapped_fps(frames: u64, secs: f64, paced: u64) -> f64 {
+ static LONGEST: AtomicU64 = AtomicU64::new(0);
+ static LAST_FRAME: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+ 
+-fn note_frame() {
++/// A frame reaches the screen.
++pub(crate) fn note_frame() {
      let now = std::time::Instant::now();
      if let Some(last) = LAST_FRAME.lock().unwrap().replace(now) {
          LONGEST.fetch_max((now - last).as_nanos() as u64, Ordering::Relaxed);
@@ -3302,7 +3308,23 @@ index 8fdcb21..bf98e27 100644
              let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
              eprintln!("kirikae: hitch: frame {} took {:.0} ms, ending at {:.3}", FRAMES.load(Ordering::Relaxed), (now - last).as_secs_f64() * 1e3, unix.as_secs_f64());
          }
-@@ -210,7 +216,7 @@ impl ApplicationHandler<Shown> for App {
+@@ -110,7 +117,6 @@ fn dumps(next: u64) -> bool {
+ 
+ pub fn presented(p: &Process, dump: Option<&Frame>) {
+     let n = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+-    note_frame();
+     if n == 1 {
+         p.warn_once("display: first frame presented (Vulkan swapchain)".to_string());
+     }
+@@ -172,7 +178,6 @@ pub fn start(p: &'static Process, title: String) {
+ 
+ pub fn present(p: &Process, frame: Frame) {
+     let n = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+-    note_frame();
+     if n == 1 {
+         p.warn_once(format!("display: first frame presented ({}x{})", frame.width, frame.height));
+     }
+@@ -210,7 +215,7 @@ impl ApplicationHandler<Shown> for App {
          if self.window.is_some() {
              return;
          }
@@ -3311,7 +3333,7 @@ index 8fdcb21..bf98e27 100644
          let window = match el.create_window(attrs) {
              Ok(w) => Rc::new(w),
              Err(e) => {
-@@ -332,3 +338,13 @@ impl App {
+@@ -332,3 +337,13 @@ impl App {
          }
      }
  }
@@ -3590,10 +3612,18 @@ index aa608c4..1f05cc8 100644
      if regs[CLEAR_FLAGS] & CLEAR_SCISSOR == 0 || regs[reg::SCISSOR] & 1 == 0 {
          return Some(None);
 diff --git a/crates/rt/src/gpu/vulkan/mod.rs b/crates/rt/src/gpu/vulkan/mod.rs
-index 98d04f4..273181d 100644
+index 98d04f4..51e4316 100644
 --- a/crates/rt/src/gpu/vulkan/mod.rs
 +++ b/crates/rt/src/gpu/vulkan/mod.rs
-@@ -22,6 +22,7 @@ mod textures;
+@@ -13,6 +13,7 @@ mod buffers;
+ mod descriptors;
+ mod draw;
+ mod guest_writes;
++pub mod pacer;
+ mod images;
+ mod pipeline;
+ mod present;
+@@ -22,6 +23,7 @@ mod textures;
  mod tiling;
  mod volumes;
  mod lines;
@@ -3601,7 +3631,7 @@ index 98d04f4..273181d 100644
  
  pub use images::{Surface, color_surface};
  pub use present::Presented;
-@@ -88,6 +89,11 @@ pub struct Renderer {
+@@ -88,6 +90,11 @@ pub struct Renderer {
      readback: Option<(vk::Buffer, vk::DeviceMemory, u64, *mut u8)>,
      readback_coherent: bool,
      anisotropy: bool,
@@ -3613,7 +3643,7 @@ index 98d04f4..273181d 100644
      shader_writes: HashMap<u64, bool>,
      skip_noop: bool,
      depth_clamp: bool,
-@@ -153,6 +159,7 @@ pub struct RenderStats {
+@@ -153,6 +160,7 @@ pub struct RenderStats {
      pub batches: u64,
      pub waits: u64,
      pub resolves: u64,
@@ -3621,7 +3651,15 @@ index 98d04f4..273181d 100644
      pub patches: u64,
      pub crop_images: u64,
      pub written_back: u64,
-@@ -470,6 +477,11 @@ impl Renderer {
+@@ -183,6 +191,7 @@ impl Drop for Renderer {
+         self.save_pipeline_cache(true);
+         unsafe {
+             let d = &self.device;
++            pacer::drain();
+             let _ = d.device_wait_idle();
+             d.destroy_pipeline_cache(self.pipeline_cache, None);
+             for p in self.pipelines.values().chain(self.compute_pipelines.values()) {
+@@ -470,6 +479,11 @@ impl Renderer {
              readback: None,
              readback_coherent: true,
              anisotropy: supported.sampler_anisotropy == vk::TRUE,
@@ -3633,7 +3671,7 @@ index 98d04f4..273181d 100644
              shader_writes: HashMap::default(),
              skip_noop: crate::env_var!("KIRIKAE_KEEP_NOOP_DRAWS").is_none(),
              depth_clamp: supported.depth_clamp == vk::TRUE,
-@@ -527,4 +539,9 @@ impl Renderer {
+@@ -527,4 +541,9 @@ impl Renderer {
      fn at(&self, cpu: u64) -> &[ImageKey] {
          self.by_cpu.get(&cpu).map_or(&[], |v| v.as_slice())
      }
@@ -3643,11 +3681,231 @@ index 98d04f4..273181d 100644
 +        self.at(cpu).iter().map(|k| (k.format, k.width, k.height, self.images[k].gpu_dirty)).collect()
 +    }
  }
+diff --git a/crates/rt/src/gpu/vulkan/pacer.rs b/crates/rt/src/gpu/vulkan/pacer.rs
+new file mode 100644
+index 0000000..667f758
+--- /dev/null
++++ b/crates/rt/src/gpu/vulkan/pacer.rs
+@@ -0,0 +1,206 @@
++//! Showing finished frames on a steady beat.
++//!
++//! A frame is rendered into its swapchain image and submitted as soon as the
++//! game queues it, but handed to the window system only at its vertical
++//! blank, so differences in how long frames take do not reach the screen.
++//!
++//! With `KIRIKAE_FRAME_QUEUE=<n>` (default 0) and one frame per blank, the
++//! game may also be up to `n` finished frames ahead of the screen, as with
++//! the console's triple buffering: a frame that takes longer than a blank is
++//! then hidden by the one waiting. Each queued frame adds one frame of
++//! latency, so it is off for games that present every second blank or less.
++
++use std::collections::VecDeque;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Condvar, Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++use ash::vk;
++
++/// Vulkan wants one user at a time of the queue and the swapchain, which the
++/// presenting thread shares with the renderer.
++pub static QUEUE: Mutex<()> = Mutex::new(());
++
++/// The window system asked for a new swapchain.
++pub static STALE: AtomicBool = AtomicBool::new(false);
++
++/// A frame that only has to be presented.
++pub struct Job {
++    pub swapchain_fn: ash::khr::swapchain::Device,
++    pub queue: vk::Queue,
++    pub swapchain: vk::SwapchainKHR,
++    pub index: u32,
++    pub done: vk::Semaphore,
++}
++
++impl Job {
++    fn show(self) {
++        let (waits, swapchains, indices) = ([self.done], [self.swapchain], [self.index]);
++        let info = vk::PresentInfoKHR::default().wait_semaphores(&waits).swapchains(&swapchains).image_indices(&indices);
++        let _queue = QUEUE.lock().unwrap();
++        // SAFETY: the swapchain outlives its jobs (`drain`), and `QUEUE` is held.
++        match unsafe { self.swapchain_fn.queue_present(self.queue, &info) } {
++            Ok(false) => {}
++            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => STALE.store(true, Ordering::Relaxed),
++            Err(e) => {
++                eprintln!("kirikae: presenting failed ({e:?}); the swapchain is made again");
++                STALE.store(true, Ordering::Relaxed);
++            }
++        }
++    }
++}
++
++struct Item {
++    interval: u64,
++    job: Option<Job>,
++}
++
++static PREPARED: Mutex<Option<Job>> = Mutex::new(None);
++/// Frames not shown yet, the one being waited for included.
++static WAITING: Mutex<VecDeque<Item>> = Mutex::new(VecDeque::new());
++static CHANGED: Condvar = Condvar::new();
++static LAST: Mutex<Option<u64>> = Mutex::new(None);
++static EPOCH: OnceLock<Instant> = OnceLock::new();
++
++/// The time vertical blanks (60 per second) are counted from.
++pub fn epoch() -> Instant {
++    *EPOCH.get_or_init(Instant::now)
++}
++
++pub fn depth() -> usize {
++    static V: OnceLock<usize> = OnceLock::new();
++    *V.get_or_init(|| std::env::var("KIRIKAE_FRAME_QUEUE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(2))
++}
++
++/// Leaves a rendered frame for the next `frame` call.
++pub(super) fn prepare(job: Job) {
++    *PREPARED.lock().unwrap() = Some(job);
++}
++
++/// Waits until every queued frame is shown, so the swapchain can be replaced.
++pub(super) fn drain() {
++    let mut w = WAITING.lock().unwrap();
++    while !w.is_empty() {
++        w = CHANGED.wait(w).unwrap();
++    }
++}
++
++/// Shows the frame the game just queued, `interval` blanks after the one
++/// before it; returns when the game may go on.
++pub fn frame(interval: u32) {
++    let item = Item { interval: interval as u64, job: PREPARED.lock().unwrap().take() };
++    static UNLIMITED: OnceLock<bool> = OnceLock::new();
++    if *UNLIMITED.get_or_init(|| std::env::var_os("KIRIKAE_NO_FRAME_LIMIT").is_some()) {
++        return show(item.job);
++    }
++    let start = Instant::now();
++    let ahead = if interval == 1 { depth() } else { 0 };
++    let mut w = WAITING.lock().unwrap();
++    while w.len() > ahead.saturating_sub(1) {
++        w = CHANGED.wait(w).unwrap();
++    }
++    if ahead == 0 {
++        drop(w);
++        wait_for_slot(item.interval);
++        show(item.job);
++    } else {
++        w.push_back(item);
++        CHANGED.notify_all();
++        drop(w);
++        static STARTED: std::sync::Once = std::sync::Once::new();
++        STARTED.call_once(|| {
++            std::thread::Builder::new().name("kirikae-present".into()).spawn(run).expect("cannot start the presenting thread");
++        });
++    }
++    crate::display::PACED_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
++}
++
++fn run() {
++    raise_priority();
++    loop {
++        let item = {
++            let mut w = WAITING.lock().unwrap();
++            loop {
++                if let Some(i) = w.front_mut() {
++                    break Item { interval: i.interval, job: i.job.take() };
++                }
++                w = CHANGED.wait(w).unwrap();
++            }
++        };
++        wait_for_slot(item.interval);
++        show(item.job);
++        WAITING.lock().unwrap().pop_front();
++        CHANGED.notify_all();
++    }
++}
++
++fn show(job: Option<Job>) {
++    if let Some(job) = job {
++        job.show();
++    }
++    crate::display::note_frame();
++}
++
++fn wait_for_slot(interval: u64) {
++    let epoch = epoch();
++    let now = Instant::now();
++    let current = (now.duration_since(epoch).as_nanos() * 60 / 1_000_000_000) as u64;
++    let mut last = LAST.lock().unwrap();
++    let (slot, wait) = next_slot(*last, current, interval);
++    *last = Some(slot);
++    drop(last);
++    if wait {
++        let blank = epoch + Duration::from_nanos(slot * 1_000_000_000 / 60);
++        std::thread::sleep(blank.saturating_duration_since(now));
++    }
++}
++
++/// The vertical blank (counted at 60 Hz) a frame belongs to, and whether to
++/// wait for it. Frames keep a fixed schedule of one per `interval` blanks:
++/// one that is early waits for its blank; one that is late keeps its slot,
++/// so the following frames catch up without waiting and the average stays
++/// at the target rate. More than two intervals behind, the schedule
++/// restarts at the current blank.
++fn next_slot(last: Option<u64>, current: u64, interval: u64) -> (u64, bool) {
++    match last.map(|l| l + interval) {
++        Some(target) if target > current => (target, true),
++        Some(target) if current - target < 2 * interval => (target, false),
++        _ => (current, false),
++    }
++}
++
++/// The presenting thread does next to nothing but must wake on time while
++/// the game keeps every core busy.
++fn raise_priority() {
++    #[cfg(windows)]
++    {
++        unsafe extern "system" {
++            fn GetCurrentThread() -> *mut std::ffi::c_void;
++            fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
++        }
++        const HIGHEST: i32 = 2;
++        // SAFETY: plain Win32 calls on the current thread.
++        unsafe { SetThreadPriority(GetCurrentThread(), HIGHEST) };
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::next_slot;
++
++    #[test]
++    fn pacing_catches_up_after_late_frames() {
++        // On time: wait for the next blank.
++        assert_eq!(next_slot(Some(10), 10, 1), (11, true));
++        // Late by less than two frames: keep the slot, do not wait.
++        assert_eq!(next_slot(Some(10), 11, 1), (11, false));
++        assert_eq!(next_slot(Some(10), 12, 1), (11, false));
++        // Too far behind: restart at the current blank.
++        assert_eq!(next_slot(Some(10), 13, 1), (13, false));
++        assert_eq!(next_slot(None, 5, 1), (5, false));
++        // 30 fps: two blanks per frame.
++        assert_eq!(next_slot(Some(10), 11, 2), (12, true));
++        assert_eq!(next_slot(Some(10), 15, 2), (12, false));
++        assert_eq!(next_slot(Some(10), 16, 2), (16, false));
++    }
++}
 diff --git a/crates/rt/src/gpu/vulkan/present.rs b/crates/rt/src/gpu/vulkan/present.rs
-index d6621bb..5fc77ca 100644
+index d6621bb..8a1eaf4 100644
 --- a/crates/rt/src/gpu/vulkan/present.rs
 +++ b/crates/rt/src/gpu/vulkan/present.rs
-@@ -77,9 +77,16 @@ impl Renderer {
+@@ -1,5 +1,7 @@
+ use ash::vk;
+ 
++use super::pacer;
++
+ use super::Renderer;
+ use super::images::{ImageKey, aspect_of};
+ use super::readback::decode_pixels;
+@@ -77,9 +79,16 @@ impl Renderer {
              .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
              .image(target)
              .subresource_range(range)];
@@ -3667,7 +3925,7 @@ index d6621bb..5fc77ca 100644
          let sub = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
          let region = [vk::ImageBlit::default()
              .src_subresource(sub)
-@@ -97,6 +104,12 @@ impl Renderer {
+@@ -97,6 +106,12 @@ impl Renderer {
          unsafe {
              let d = &self.device;
              d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &to_dst);
@@ -3680,6 +3938,85 @@ index d6621bb..5fc77ca 100644
              d.cmd_blit_image(self.cmd, source, vk::ImageLayout::GENERAL, target, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region, vk::Filter::LINEAR);
              if let Some(buffer) = readback {
                  let to_src = [vk::ImageMemoryBarrier::default()
+@@ -117,17 +132,9 @@ impl Renderer {
+         self.submit_wait = Some(self.batches[self.current].acquired);
+         self.submit_signal = Some(done);
+         self.flush();
+-        let sc = self.swapchain.as_mut().unwrap();
+-        let (waits, swapchains, indices) = ([done], [sc.handle], [index]);
+-        let info = vk::PresentInfoKHR::default().wait_semaphores(&waits).swapchains(&swapchains).image_indices(&indices);
+-        match unsafe { self.swapchain_fn.as_ref().unwrap().queue_present(self.queue, &info) } {
+-            Ok(false) => {}
+-            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => sc.stale = true,
+-            Err(e) => {
+-                eprintln!("kirikae: presenting failed ({e:?}); the swapchain is made again");
+-                sc.stale = true;
+-            }
+-        }
++        let sc = self.swapchain.as_ref().unwrap();
++        // `pacer::frame` shows it when its time comes.
++        pacer::prepare(pacer::Job { swapchain_fn: self.swapchain_fn.clone().unwrap(), queue: self.queue, swapchain: sc.handle, index, done });
+         let format = sc.format;
+         self.stats.presents += 1;
+         if let (Some(dir), Some(_)) = (dump, readback) {
+@@ -152,7 +159,19 @@ impl Renderer {
+             self.prepare_swapchain(srgb)?;
+             let sc = self.swapchain.as_mut()?;
+             let semaphore = self.batches[self.current].acquired;
+-            match unsafe { self.swapchain_fn.as_ref()?.acquire_next_image(sc.handle, 100_000_000, semaphore, vk::Fence::null()) } {
++            // An image may become free only once the presenting thread shows
++            // a frame, which needs `QUEUE`: wait without holding it.
++            let start = std::time::Instant::now();
++            let acquired = loop {
++                let queue = pacer::QUEUE.lock().unwrap();
++                let r = unsafe { self.swapchain_fn.as_ref()?.acquire_next_image(sc.handle, 0, semaphore, vk::Fence::null()) };
++                drop(queue);
++                if !matches!(r, Err(vk::Result::NOT_READY | vk::Result::TIMEOUT)) || start.elapsed().as_millis() >= 100 {
++                    break r;
++                }
++                std::thread::sleep(std::time::Duration::from_micros(200));
++            };
++            match acquired {
+                 Ok((index, suboptimal)) => {
+                     sc.stale |= suboptimal;
+                     return Some(index);
+@@ -206,7 +225,8 @@ impl Renderer {
+         if extent.width == 0 || extent.height == 0 {
+             return None;
+         }
+-        let sc = self.swapchain.as_ref()?;
++        let sc = self.swapchain.as_mut()?;
++        sc.stale |= pacer::STALE.swap(false, std::sync::atomic::Ordering::Relaxed);
+         if !sc.stale && sc.extent == extent && sc.srgb == srgb {
+             return Some(());
+         }
+@@ -217,6 +237,7 @@ impl Renderer {
+             return None;
+         }
+         self.finish();
++        pacer::drain();
+         unsafe { self.device.device_wait_idle().ok()? };
+         let formats = unsafe { surface_fn.get_physical_device_surface_formats(self.physical, surface) }.ok()?;
+         let wanted: &[vk::Format] = if srgb { &[vk::Format::B8G8R8A8_SRGB, vk::Format::R8G8B8A8_SRGB] } else { &[vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM] };
+@@ -230,7 +251,9 @@ impl Renderer {
+         let order: &[vk::PresentModeKHR] =
+             if crate::env_var!("KIRIKAE_VSYNC").is_some() { &[vk::PresentModeKHR::FIFO] } else { &[vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::FIFO] };
+         let mode = order.iter().copied().find(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO);
+-        let count = if caps.max_image_count > 0 { (caps.min_image_count + 1).min(caps.max_image_count) } else { caps.min_image_count + 1 };
++        // One more for each frame that waits to be shown.
++        let count = caps.min_image_count + 1 + pacer::depth() as u32;
++        let count = if caps.max_image_count > 0 { count.min(caps.max_image_count) } else { count };
+         let old = self.swapchain.as_ref().map_or(vk::SwapchainKHR::null(), |sc| sc.handle);
+         let readable = crate::env_var!("KIRIKAE_PRESENT_DUMP").is_some() && caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
+         let usage = if readable { vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC } else { vk::ImageUsageFlags::TRANSFER_DST };
+@@ -271,6 +294,7 @@ impl Renderer {
+ 
+     pub(super) fn drop_swapchain(&mut self, surface: bool) {
+         let Some(sc) = self.swapchain.as_mut() else { return };
++        pacer::drain();
+         unsafe {
+             let _ = self.device.device_wait_idle();
+             for s in sc.done.drain(..) {
 diff --git a/crates/rt/src/gpu/vulkan/readback.rs b/crates/rt/src/gpu/vulkan/readback.rs
 index 038ef74..db8bf5d 100644
 --- a/crates/rt/src/gpu/vulkan/readback.rs
@@ -3918,6 +4255,18 @@ index 0000000..3943159
 +        }
 +    }
 +}
+diff --git a/crates/rt/src/gpu/vulkan/submit.rs b/crates/rt/src/gpu/vulkan/submit.rs
+index b9a7870..d6e28f6 100644
+--- a/crates/rt/src/gpu/vulkan/submit.rs
++++ b/crates/rt/src/gpu/vulkan/submit.rs
+@@ -137,6 +137,7 @@ impl Renderer {
+             let stages = vec![vk::PipelineStageFlags::TRANSFER; waits.len()];
+             let signals: Vec<vk::Semaphore> = self.submit_signal.take().into_iter().collect();
+             let submit = [vk::SubmitInfo::default().command_buffers(&cmds).wait_semaphores(&waits).wait_dst_stage_mask(&stages).signal_semaphores(&signals)];
++            let _queue = super::pacer::QUEUE.lock().unwrap();
+             self.device.queue_submit(self.queue, &submit, fence).unwrap();
+         }
+         self.recording = false;
 diff --git a/crates/rt/src/gpu/vulkan/textures.rs b/crates/rt/src/gpu/vulkan/textures.rs
 index 69e549f..bc4963e 100644
 --- a/crates/rt/src/gpu/vulkan/textures.rs
@@ -6150,13 +6499,43 @@ index 81acac1..e707b03 100644
      #[test]
      fn pki_imports_succeed_offline_with_distinct_ids() {
 diff --git a/crates/rt/src/services/vi.rs b/crates/rt/src/services/vi.rs
-index bbd6a31..55d210e 100644
+index bbd6a31..13f7ee0 100644
 --- a/crates/rt/src/services/vi.rs
 +++ b/crates/rt/src/services/vi.rs
-@@ -407,14 +407,26 @@ fn pace(interval: u32) {
-     let mut last = LAST.lock().unwrap();
-     let now = std::time::Instant::now();
-     let current = (now.duration_since(epoch).as_nanos() * 60 / 1_000_000_000) as u64;
+@@ -72,7 +72,7 @@ fn start_vsync(p: &'static Process, st: &State) {
+     let event = st.vsync_event;
+     let _ = std::thread::Builder::new().name("kirikae-vsync".into()).spawn(move || {
+         let period = std::time::Duration::from_nanos(1_000_000_000 / 60);
+-        let epoch = *VSYNC_EPOCH.get_or_init(std::time::Instant::now);
++        let epoch = crate::gpu::vulkan::pacer::epoch();
+         let past = (epoch.elapsed().as_nanos() / period.as_nanos()) as u32;
+         let mut next = epoch + period * past;
+         loop {
+@@ -239,7 +239,7 @@ fn transact(c: &Cpu, id: i32, code: u32, input: &[u8]) -> Vec<u8> {
+                     present(p, &s, transform);
+                     drop(prof);
+                     let _prof = crate::prof::enter(crate::prof::Cat::Sleep);
+-                    pace(crate::games::pace_interval(p, interval));
++                    crate::gpu::vulkan::pacer::frame(crate::games::pace_interval(p, interval));
+                     crate::games::presented(p);
+                     crate::gpu::frame_presented();
+                 }),
+@@ -395,29 +395,6 @@ fn present(p: &Process, s: &Slot, transform: u32) {
+     display::present(p, frame);
+ }
+ 
+-static VSYNC_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+-
+-fn pace(interval: u32) {
+-    static LAST: Mutex<Option<u64>> = Mutex::new(None);
+-    if std::env::var_os("KIRIKAE_NO_FRAME_LIMIT").is_some() {
+-        return;
+-    }
+-    let epoch = *VSYNC_EPOCH.get_or_init(std::time::Instant::now);
+-    let blank = |n: u64| epoch + std::time::Duration::from_nanos(n * 1_000_000_000 / 60);
+-    let mut last = LAST.lock().unwrap();
+-    let now = std::time::Instant::now();
+-    let current = (now.duration_since(epoch).as_nanos() * 60 / 1_000_000_000) as u64;
 -    match last.map(|l| l + interval as u64) {
 -        Some(target) if blank(target) > now => {
 -            let wait = blank(target) - now;
@@ -6165,49 +6544,9 @@ index bbd6a31..55d210e 100644
 -            *last = Some(target);
 -        }
 -        _ => *last = Some(current),
-+    let (slot, wait) = next_slot(*last, current, interval as u64);
-+    if wait {
-+        let wait = blank(slot).saturating_duration_since(now);
-+        crate::display::PACED_NS.fetch_add(wait.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-+        std::thread::sleep(wait);
-+    }
-+    *last = Some(slot);
-+}
-+
-+/// The vertical blank (counted at 60 Hz) a frame belongs to, and whether to
-+/// wait for it. Frames keep a fixed schedule of one per `interval` blanks:
-+/// one that is early waits for its blank; one that is late keeps its slot,
-+/// so the following frames catch up without waiting and the average stays
-+/// at the target rate. More than two intervals behind, the schedule
-+/// restarts at the current blank.
-+fn next_slot(last: Option<u64>, current: u64, interval: u64) -> (u64, bool) {
-+    match last.map(|l| l + interval) {
-+        Some(target) if target > current => (target, true),
-+        Some(target) if current - target < 2 * interval => (target, false),
-+        _ => (current, false),
-     }
- }
- 
-@@ -500,6 +512,22 @@ impl ParcelWriter {
- mod tests {
-     use super::*;
- 
-+    #[test]
-+    fn pacing_catches_up_after_late_frames() {
-+        // On time: wait for the next blank.
-+        assert_eq!(next_slot(Some(10), 10, 1), (11, true));
-+        // Late by less than two frames: keep the slot, do not wait.
-+        assert_eq!(next_slot(Some(10), 11, 1), (11, false));
-+        assert_eq!(next_slot(Some(10), 12, 1), (11, false));
-+        // Too far behind: restart at the current blank.
-+        assert_eq!(next_slot(Some(10), 13, 1), (13, false));
-+        assert_eq!(next_slot(None, 5, 1), (5, false));
-+        // 30 fps: two blanks per frame.
-+        assert_eq!(next_slot(Some(10), 11, 2), (12, true));
-+        assert_eq!(next_slot(Some(10), 15, 2), (12, false));
-+        assert_eq!(next_slot(Some(10), 16, 2), (16, false));
-+    }
-+
-     #[test]
-     fn presentation_flips() {
-         let frame = || Frame { width: 3, height: 2, pixels: vec![1, 2, 3, 4, 5, 6] };
+-    }
+-}
+-
+ struct ParcelReader<'a> {
+     payload: &'a [u8],
+     pos: usize,

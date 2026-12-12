@@ -11,6 +11,10 @@
 //! - `anisotropy = 16` raises texture filtering of mipmapped textures (`KIRIKAE_ANISOTROPY`).
 //! - `keep_aspect = 1` (default) keeps 16:9 with black bars in other window shapes (`KIRIKAE_KEEP_ASPECT`).
 //!
+//! Frame queue: in 60 fps mode the game may be one finished frame ahead of the screen, which hides frames
+//! that take a little longer; `frame_queue = 0` (`KIRIKAE_FRAME_QUEUE`) gives up that for one frame less
+//! of input delay.
+//!
 //! CPU: `one_thread_per_core = 1` runs the game on one logical processor per physical core, so its main
 //! thread never shares a core through SMT (`KIRIKAE_ONE_THREAD_PER_CORE`). Off by default: on a 6-core
 //! laptop it gave under 1 fps in the busiest level and slightly longer worst frames.
@@ -67,6 +71,7 @@ pub fn install() {
         eprintln!("goodjob: resolution scale {}", s.trim());
     }
     if fps() == 60 {
+        setting("frame_queue", "KIRIKAE_FRAME_QUEUE", Some("1"));
         eprintln!("goodjob: 60 fps mode");
     }
     install_hooks(GameHooks { pace_interval, presented });
