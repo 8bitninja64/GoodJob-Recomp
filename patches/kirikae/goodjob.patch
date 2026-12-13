@@ -805,7 +805,7 @@ index 2f05738..da59b6b 100644
  fn rust_backend_parallel_threads() {
      check_parallel_threads(Backend::Rust, false, "pthreads-rust");
 diff --git a/crates/maxwell/src/translate.rs b/crates/maxwell/src/translate.rs
-index c014160..c2f7760 100644
+index c014160..c9e7f18 100644
 --- a/crates/maxwell/src/translate.rs
 +++ b/crates/maxwell/src/translate.rs
 @@ -138,6 +138,8 @@ pub struct Shader {
@@ -817,7 +817,22 @@ index c014160..c2f7760 100644
  }
  
  #[derive(Debug)]
-@@ -3195,6 +3197,9 @@ impl<'a> Translator<'a> {
+@@ -2804,7 +2806,13 @@ impl<'a> Translator<'a> {
+         if depth == 0 {
+             return None;
+         }
+-        let mut sources = vec![def.ra()];
++        let mut sources = match def.name() {
++            // Loaded data is an index or a value, not part of the address.
++            "ldg" | "ldc" | "ldl" | "lds" | "ald" => return None,
++            // No first operand: its field is 0, which is not a read of R0.
++            "mov" => vec![],
++            _ => vec![def.ra()],
++        };
+         if def.form() == Form::Reg {
+             sources.push(def.rb());
+         }
+@@ -3195,6 +3203,9 @@ impl<'a> Translator<'a> {
              return Ok(());
          }
          let (image_var, _, image_ty, _) = self.texture(None, handle, TexDim::D2, false, false);
@@ -827,7 +842,7 @@ index c014160..c2f7760 100644
          let img = self.b.load(image_ty, None, image_var, None, [])?;
          let lod = self.r(i.ra())?;
          let lod_i = self.cast_i(lod)?;
-@@ -3870,6 +3875,9 @@ impl<'a> Translator<'a> {
+@@ -3870,6 +3881,9 @@ impl<'a> Translator<'a> {
      fn fetch(&mut self, handle: u32, dim: TexDim, array: bool, coords: Vec<Word>, layer: Option<Word>, lod: Option<Word>, offset: Option<Word>) -> R<[Word; 4]> {
          let i32t = self.t.i32;
          let (image_var, _, image_ty, _) = self.texture(None, handle, dim, array, false);
@@ -837,8 +852,36 @@ index c014160..c2f7760 100644
          let img = self.b.load(image_ty, None, image_var, None, [])?;
          let mut comps = Vec::new();
          for (k, c) in coords.into_iter().enumerate() {
+diff --git a/crates/maxwell/tests/translate.rs b/crates/maxwell/tests/translate.rs
+index e9e60b7..b928d42 100644
+--- a/crates/maxwell/tests/translate.rs
++++ b/crates/maxwell/tests/translate.rs
+@@ -472,3 +472,23 @@ fn integer_add_carries_and_saturates() {
+     let saturated = translated(&[iadd(2, 1 << 50), iadd(3, 0)]);
+     assert!(count(&saturated, "OpSelect") > count(&plain, "OpSelect"), "{saturated}");
+ }
++
++#[test]
++fn a_copied_address_keeps_its_storage_buffer() {
++    let mov = |rd: u64, rb: u64| 0x5c98_0780_0000_0000 | rb << 20 | PT | rd;
++    let iadd_c0 = |rd: u64, ra: u64, offset: u64| 0x4c10_0000_0000_0000 | (offset >> 2) << 20 | PT | ra << 8 | rd;
++    let memory = |op: u64, rd: u64, ra: u64| op | 4 << 48 | PT | ra << 8 | rd;
++    let (ldg, stg) = (0xeed0_0000_0000_0000, 0xeed8_0000_0000_0000);
++    // Two buffers, at 0x320 and 0x340 of the driver's constant buffer. R0
++    // holds an address in the first; the load goes through a copy of one in
++    // the second. The unused first operand of MOV is encoded as R0.
++    let code = program(
++        vec![0; 80],
++        &[iadd_c0(0, 8, 0x320), iadd_c0(10, 9, 0x340), mov(2, 10), memory(ldg, 4, 2), memory(stg, 4, 0), EXIT],
++    );
++    let shader = translate(&code, &options(Stage::Compute), &kirikae_maxwell::NoEnv).unwrap();
++    assert!(shader.unsupported.is_empty(), "{:?}", shader.unsupported);
++    assert_eq!(shader.storage_offsets, [0x340, 0x320]);
++    assert_eq!(shader.storage_written, 0b10);
++    validate(&shader.spirv);
++}
 diff --git a/crates/recomp/src/clif.rs b/crates/recomp/src/clif.rs
-index 75d28d6..cbac8aa 100644
+index 75d28d6..6bea500 100644
 --- a/crates/recomp/src/clif.rs
 +++ b/crates/recomp/src/clif.rs
 @@ -1,4 +1,4 @@
@@ -856,7 +899,16 @@ index 75d28d6..cbac8aa 100644
  const I64: ir::Type = types::I64;
  const I32: ir::Type = types::I32;
  
-@@ -58,20 +60,37 @@ fn cpu_flags() -> MemFlagsData {
+@@ -54,24 +56,46 @@ pub fn symbol(addr: u64) -> String {
+     format!("kirikae_g_{addr:x}")
+ }
+ 
++/// Offset of a CPU state field from the pointer compiled code gets.
++fn cpu_off(off: usize) -> i32 {
++    off as i32 - abi::CPU_BIAS as i32
++}
++
+ fn cpu_flags() -> MemFlagsData {
      MemFlagsData::trusted()
  }
  
@@ -894,7 +946,7 @@ index 75d28d6..cbac8aa 100644
  }
  
  #[derive(Clone, Copy)]
-@@ -79,12 +98,63 @@ struct HelperRefs {
+@@ -79,12 +103,66 @@ struct HelperRefs {
      svc: ir::FuncRef,
      undefined: ir::FuncRef,
      call_indirect: ir::FuncRef,
@@ -928,9 +980,12 @@ index 75d28d6..cbac8aa 100644
 +    /// Bit for bit.
 +    #[default]
 +    Exact,
-+    /// Bit for bit except one case of flush-to-zero: a result a little below
-+    /// the smallest normal number (2^-126, or 2^-1022) that rounds up to it is
-+    /// kept, where AArch64 gives zero. Saves most of the per-operation checks.
++    /// The host's results as they are. Two things differ from AArch64: the
++    /// sign and payload of a NaN result (never whether it is one), and one case
++    /// of flush-to-zero: a result a little below the smallest normal number
++    /// (2^-126, or 2^-1022) that rounds up to it is kept, where AArch64 gives
++    /// zero. Saves the check after every operation and its slow path, which is
++    /// most of the size of float code.
 +    Fast,
 +}
 +
@@ -958,21 +1013,22 @@ index 75d28d6..cbac8aa 100644
  }
  
  pub struct Compiler<M: Module> {
-@@ -95,6 +165,8 @@ pub struct Compiler<M: Module> {
+@@ -95,6 +173,9 @@ pub struct Compiler<M: Module> {
      ctx: Context,
      fctx: FunctionBuilderContext,
      fast_regs: bool,
 +    mem_mode: MemMode,
 +    fp: FpMode,
++    near_calls: bool,
  }
  
  impl<M: Module> Compiler<M> {
-@@ -115,22 +187,37 @@ impl<M: Module> Compiler<M> {
+@@ -115,22 +196,44 @@ impl<M: Module> Compiler<M> {
              svc: declare(m, "kirikae_svc", &[ptr, I32], None)?,
              undefined: declare(m, "kirikae_undefined", &[ptr, I64, I32], None)?,
              call_indirect: declare(m, "kirikae_call_indirect", &[ptr, I64], None)?,
-+            call_site: declare(m, "kirikae_call_site", &[ptr, I64, I64], None)?,
-+            tail_site: declare(m, "kirikae_tail_site", &[ptr, I64], None)?,
++            call_site: declare(m, "kirikae_call_site", &[ptr, I64], None)?,
++            tail_site: declare(m, "kirikae_tail_site", &[ptr], None)?,
              poll_slow: declare(m, "kirikae_poll_slow", &[ptr], Some(I32))?,
              sysreg: declare(m, "kirikae_sysreg", &[ptr, I32], Some(I64))?,
              set_sysreg: declare(m, "kirikae_set_sysreg", &[ptr, I32, I64], None)?,
@@ -989,7 +1045,7 @@ index 75d28d6..cbac8aa 100644
 +        }
          let ctx = module.make_context();
 -        Ok(Compiler { module, helpers, guest_sig, funcs: HashMap::new(), ctx, fctx: FunctionBuilderContext::new(), fast_regs: false })
-+        Ok(Compiler { module, helpers, guest_sig, funcs: HashMap::new(), ctx, fctx: FunctionBuilderContext::new(), fast_regs: false, mem_mode: MemMode::default(), fp: FpMode::default() })
++        Ok(Compiler { module, helpers, guest_sig, funcs: HashMap::new(), ctx, fctx: FunctionBuilderContext::new(), fast_regs: false, mem_mode: MemMode::default(), fp: FpMode::default(), near_calls: false })
      }
  
      pub fn set_fast_regs(&mut self, on: bool) {
@@ -1000,6 +1056,13 @@ index 75d28d6..cbac8aa 100644
 +        self.fp = mode;
 +    }
 +
++    /// Call other functions with a relative call instead of through a register:
++    /// shorter, and no indirect branch to predict. Only when everything ends up
++    /// in one executable of less than 2 GB.
++    pub fn set_near_calls(&mut self, on: bool) {
++        self.near_calls = on;
++    }
++
 +    pub fn set_mem_mode(&mut self, mode: MemMode) {
 +        self.mem_mode = mode;
 +    }
@@ -1007,7 +1070,7 @@ index 75d28d6..cbac8aa 100644
      pub fn guest(&mut self, addr: u64, linkage: Linkage) -> Result<FuncId, String> {
          if let Some(id) = self.funcs.get(&addr)
              && linkage != Linkage::Export
-@@ -148,7 +235,7 @@ impl<M: Module> Compiler<M> {
+@@ -148,7 +251,7 @@ impl<M: Module> Compiler<M> {
          for b in &f.blocks {
              for insn in &b.insns {
                  for s in &insn.stmts {
@@ -1016,7 +1079,7 @@ index 75d28d6..cbac8aa 100644
                          callees.insert(*t);
                      }
                  }
-@@ -169,15 +256,22 @@ impl<M: Module> Compiler<M> {
+@@ -169,15 +272,32 @@ impl<M: Module> Compiler<M> {
                  svc: m.declare_func_in_func(h.svc, b.func),
                  undefined: m.declare_func_in_func(h.undefined, b.func),
                  call_indirect: m.declare_func_in_func(h.call_indirect, b.func),
@@ -1036,12 +1099,25 @@ index 75d28d6..cbac8aa 100644
              };
              let callees: HashMap<u64, ir::FuncRef> = callee_ids.iter().map(|(a, id)| (*a, m.declare_func_in_func(*id, b.func))).collect();
 -            Lower::function(&mut b, f, entries, helpers, callees, self.fast_regs);
++            if self.near_calls {
++                for e in b.func.dfg.ext_funcs.values_mut() {
++                    e.colocated = true;
++                }
++                for g in b.func.global_values.values_mut() {
++                    if let ir::GlobalValueData::Symbol { colocated, .. } = g {
++                        *colocated = true;
++                    }
++                }
++            }
 +            Lower::function(&mut b, f, entries, helpers, callees, self.fast_regs, self.mem_mode, self.fp);
              b.seal_all_blocks();
              b.finalize(self.module.target_config());
          }
-@@ -191,6 +285,8 @@ struct Lower<'a, 'b> {
+@@ -189,8 +309,11 @@ impl<M: Module> Compiler<M> {
+ 
+ struct Lower<'a, 'b> {
      b: &'a mut FunctionBuilder<'b>,
++    /// The CPU state plus `abi::CPU_BIAS`.
      cpu: Value,
      mem: Value,
 +    mem_mode: MemMode,
@@ -1049,7 +1125,7 @@ index 75d28d6..cbac8aa 100644
      h: HelperRefs,
      blocks: HashMap<u64, ir::Block>,
      callees: HashMap<u64, ir::FuncRef>,
-@@ -198,9 +294,98 @@ struct Lower<'a, 'b> {
+@@ -198,9 +321,98 @@ struct Lower<'a, 'b> {
      dispatch: Option<ir::Block>,
      block_start: u64,
      cache: Option<Cache>,
@@ -1148,7 +1224,7 @@ index 75d28d6..cbac8aa 100644
  
  type Regs = u128;
  const SLOTS: u32 = 97;
-@@ -216,6 +401,11 @@ fn v_slot(reg: u8, hi: bool) -> u32 {
+@@ -216,6 +428,11 @@ fn v_slot(reg: u8, hi: bool) -> u32 {
      32 + 2 * reg as u32 + hi as u32
  }
  
@@ -1160,7 +1236,7 @@ index 75d28d6..cbac8aa 100644
  fn slot_offset(s: u32) -> usize {
      if s == NZCV_SLOT { abi::OFF_NZCV } else { abi::OFF_X + 8 * s as usize }
  }
-@@ -398,6 +588,33 @@ fn successors(f: &Function, g: &crate::discover::Block) -> Vec<u64> {
+@@ -398,6 +615,33 @@ fn successors(f: &Function, g: &crate::discover::Block) -> Vec<u64> {
      out
  }
  
@@ -1194,7 +1270,7 @@ index 75d28d6..cbac8aa 100644
  fn plan_registers(f: &Function) -> HashMap<u64, RegState> {
      let n = f.blocks.len();
      let index: HashMap<u64, usize> = f.blocks.iter().enumerate().map(|(i, g)| (g.start, i)).collect();
-@@ -444,20 +661,125 @@ fn plan_registers(f: &Function) -> HashMap<u64, RegState> {
+@@ -444,20 +688,125 @@ fn plan_registers(f: &Function) -> HashMap<u64, RegState> {
      }
  
      const ALL: Regs = (1 << SLOTS) - 1;
@@ -1329,7 +1405,7 @@ index 75d28d6..cbac8aa 100644
                  changed = true;
              }
          }
-@@ -465,17 +787,34 @@ fn plan_registers(f: &Function) -> HashMap<u64, RegState> {
+@@ -465,22 +814,39 @@ fn plan_registers(f: &Function) -> HashMap<u64, RegState> {
              break;
          }
      }
@@ -1366,7 +1442,13 @@ index 75d28d6..cbac8aa 100644
          let entry = b.create_block();
          b.append_block_params_for_function_params(entry);
          b.switch_to_block(entry);
-@@ -491,27 +830,50 @@ impl Lower<'_, '_> {
+         let cpu = b.block_params(entry)[0];
+-        let mem = b.ins().load(I64, cpu_flags().with_readonly(), cpu, abi::OFF_MEM as i32);
++        let mem = b.ins().load(I64, cpu_flags().with_readonly(), cpu, cpu_off(abi::OFF_MEM));
+         let blocks: HashMap<u64, ir::Block> = f.blocks.iter().map(|g| (g.start, b.create_block())).collect();
+         let ret = b.create_block();
+         let has_indirect = f.blocks.iter().any(|g| matches!(g.last().stmts.last(), Some(Stmt::JumpIndirect(_))));
+@@ -491,27 +857,50 @@ impl Lower<'_, '_> {
          });
          let cache = fast_regs.then(|| Cache {
              vars: (0..SLOTS).map(|_| b.declare_var(I64)).collect(),
@@ -1419,17 +1501,32 @@ index 75d28d6..cbac8aa 100644
          }
  
          l.b.switch_to_block(ret);
-@@ -539,7 +901,8 @@ impl Lower<'_, '_> {
+@@ -539,7 +928,7 @@ impl Lower<'_, '_> {
              }
              sw.emit(l.b, target, fallback);
              l.b.switch_to_block(fallback);
 -            l.b.ins().jump(ret, &[]);
-+            let site = abi::call_site(f.entry);
-+            l.tail_call(|l| l.cached_tail(target, site));
++            l.tail_call(None, |l| l.call_target(target, None));
          }
      }
  
-@@ -557,6 +920,20 @@ impl Lower<'_, '_> {
+@@ -548,15 +937,34 @@ impl Lower<'_, '_> {
+     }
+ 
+     fn load_cpu(&mut self, off: usize) -> Value {
+-        self.b.ins().load(I64, cpu_flags(), self.cpu, off as i32)
++        self.b.ins().load(I64, cpu_flags(), self.cpu, cpu_off(off))
++    }
++
++    /// The CPU state's real address, for the runtime's helpers.
++    fn cpu_ref(&mut self) -> Value {
++        self.b.ins().iadd_imm_s(self.cpu, -(abi::CPU_BIAS as i64))
+     }
+ 
+     fn store_cpu(&mut self, off: usize, v: Value) {
+-        self.b.ins().store(cpu_flags(), v, self.cpu, off as i32);
++        self.b.ins().store(cpu_flags(), v, self.cpu, cpu_off(off));
+     }
  
      fn read(&mut self, s: u32) -> Value {
          let Some(c) = &mut self.cache else { return self.load_cpu(slot_offset(s)) };
@@ -1450,7 +1547,7 @@ index 75d28d6..cbac8aa 100644
          let var = c.vars[s as usize];
          if c.state.valid & (1 << s) != 0 {
              return self.b.use_var(var);
-@@ -568,19 +945,82 @@ impl Lower<'_, '_> {
+@@ -568,19 +976,82 @@ impl Lower<'_, '_> {
      }
  
      fn write(&mut self, s: u32, v: Value) {
@@ -1475,7 +1572,7 @@ index 75d28d6..cbac8aa 100644
 +    fn vread(&mut self, reg: u8) -> Value {
 +        let off = abi::OFF_V + 16 * reg as usize;
 +        let Some(c) = &mut self.cache else {
-+            return self.b.ins().load(types::I64X2, vec_flags(), self.cpu, off as i32);
++            return self.b.ins().load(types::I64X2, vec_flags(), self.cpu, cpu_off(off));
 +        };
 +        let (lo, hi) = (v_slot(reg, false), v_slot(reg, true));
 +        let var = c.vvars[reg as usize];
@@ -1483,7 +1580,7 @@ index 75d28d6..cbac8aa 100644
 +            (true, true) => self.b.use_var(var),
 +            (false, false) => {
 +                c.state.valid |= (1 << lo) | (1 << hi);
-+                let v = self.b.ins().load(types::I64X2, vec_flags(), self.cpu, off as i32);
++                let v = self.b.ins().load(types::I64X2, vec_flags(), self.cpu, cpu_off(off));
 +                self.b.def_var(var, v);
 +                v
 +            }
@@ -1497,7 +1594,7 @@ index 75d28d6..cbac8aa 100644
 +    fn vwrite(&mut self, reg: u8, v: Value) {
 +        let off = abi::OFF_V + 16 * reg as usize;
 +        let Some(c) = &mut self.cache else {
-+            self.b.ins().store(vec_flags(), v, self.cpu, off as i32);
++            self.b.ins().store(vec_flags(), v, self.cpu, cpu_off(off));
 +            return;
 +        };
 +        let both = (1 << v_slot(reg, false)) | (1 << v_slot(reg, true));
@@ -1521,7 +1618,7 @@ index 75d28d6..cbac8aa 100644
 +                }
 +                let v = self.b.use_var(var);
 +                if pair {
-+                    self.b.ins().store(vec_flags(), v, self.cpu, (abi::OFF_V + 16 * reg) as i32);
++                    self.b.ins().store(vec_flags(), v, self.cpu, cpu_off(abi::OFF_V + 16 * reg));
 +                } else {
 +                    // The low half is a plain MOVSD.
 +                    let v = if hi { v } else { self.vcast(types::F64X2, v) };
@@ -1533,7 +1630,7 @@ index 75d28d6..cbac8aa 100644
              let v = self.b.use_var(self.var(s));
              self.store_cpu(slot_offset(s), v);
          }
-@@ -588,6 +1028,22 @@ impl Lower<'_, '_> {
+@@ -588,6 +1059,22 @@ impl Lower<'_, '_> {
  
      fn load_vars(&mut self, set: Regs) {
          for s in slots(set) {
@@ -1544,7 +1641,7 @@ index 75d28d6..cbac8aa 100644
 +                    continue;
 +                }
 +                let v = if pair {
-+                    self.b.ins().load(types::I64X2, vec_flags(), self.cpu, (abi::OFF_V + 16 * reg) as i32)
++                    self.b.ins().load(types::I64X2, vec_flags(), self.cpu, cpu_off(abi::OFF_V + 16 * reg))
 +                } else {
 +                    let x = self.load_cpu(slot_offset(s));
 +                    let cur = self.b.use_var(var);
@@ -1556,7 +1653,7 @@ index 75d28d6..cbac8aa 100644
              let v = self.load_cpu(slot_offset(s));
              self.b.def_var(self.var(s), v);
          }
-@@ -600,6 +1056,7 @@ impl Lower<'_, '_> {
+@@ -600,6 +1087,7 @@ impl Lower<'_, '_> {
      }
  
      fn sync(&mut self) {
@@ -1564,7 +1661,7 @@ index 75d28d6..cbac8aa 100644
          self.flush();
          if let Some(c) = &mut self.cache {
              c.state = RegState::default();
-@@ -610,10 +1067,26 @@ impl Lower<'_, '_> {
+@@ -610,10 +1098,26 @@ impl Lower<'_, '_> {
          let Some(c) = &mut self.cache else { return };
          let (cur, to) = (c.state, c.entry[&target]);
          c.state = RegState { valid: cur.valid | to.valid, dirty: cur.dirty & to.dirty };
@@ -1592,7 +1689,7 @@ index 75d28d6..cbac8aa 100644
      fn leave(&mut self) {
          self.flush();
          self.b.ins().jump(self.ret, &[]);
-@@ -629,8 +1102,49 @@ impl Lower<'_, '_> {
+@@ -629,8 +1133,49 @@ impl Lower<'_, '_> {
      }
  
      fn host(&mut self, addr: Value) -> Value {
@@ -1644,7 +1741,7 @@ index 75d28d6..cbac8aa 100644
      }
  
      fn call_op(&mut self, op: Op, args: &[Value]) -> Value {
-@@ -653,12 +1167,12 @@ impl Lower<'_, '_> {
+@@ -653,18 +1198,21 @@ impl Lower<'_, '_> {
              Expr::V { reg, hi } => self.read(v_slot(*reg, *hi)),
              Expr::Load { size, addr } => {
                  let a = self.expr(addr, t);
@@ -1662,7 +1759,17 @@ index 75d28d6..cbac8aa 100644
                  }
              }
              Expr::SysReg(SysReg::Fpcr) => self.load_cpu(abi::OFF_FPCR),
-@@ -688,6 +1202,13 @@ impl Lower<'_, '_> {
++            Expr::SysReg(SysReg::TpidrEl0) => self.load_cpu(abi::OFF_TPIDR),
++            Expr::SysReg(SysReg::TpidrroEl0) => self.load_cpu(abi::OFF_TPIDRRO),
+             Expr::SysReg(r) => {
+                 let id = self.b.ins().iconst(I32, *r as i64);
+-                let call = self.b.ins().call(self.h.sysreg, &[self.cpu, id]);
++                let cpu = self.cpu_ref();
++                let call = self.b.ins().call(self.h.sysreg, &[cpu, id]);
+                 self.b.inst_results(call)[0]
+             }
+             Expr::Op(op, args) => self.op(*op, args, t),
+@@ -688,6 +1236,13 @@ impl Lower<'_, '_> {
              Some(Expr::Const(v)) => Some(*v),
              _ => None,
          };
@@ -1676,7 +1783,7 @@ index 75d28d6..cbac8aa 100644
          match op {
              Op::Ubfm64 | Op::Ubfm32 | Op::Sbfm64 | Op::Sbfm32 | Op::Bfm64 | Op::Bfm32 | Op::Extr64 | Op::Extr32 | Op::Cond => {
                  if let Some(v) = self.op_with_immediates(op, args, t, &k) {
-@@ -793,6 +1314,18 @@ impl Lower<'_, '_> {
+@@ -793,6 +1348,19 @@ impl Lower<'_, '_> {
              | Op::FCmp64 => {
                  let fpcr = *v.last().unwrap();
                  let (r, ok) = self.fp_scalar(op, &v);
@@ -1684,6 +1791,7 @@ index 75d28d6..cbac8aa 100644
 +                // so a subnormal the host treats as zero could leak through.
 +                if HOST_FLUSHES && !matches!(op, Op::FMax32 | Op::FMax64 | Op::FMin32 | Op::FMin64) {
 +                    return match ok {
++                        Some(_) if self.fp == FpMode::Fast => r,
 +                        Some(ok) => {
 +                            let edge = self.not_min_normal(r, fp_double(op));
 +                            let ok = self.b.ins().band(ok, edge);
@@ -1695,7 +1803,7 @@ index 75d28d6..cbac8aa 100644
                  let double = fp_double(op);
                  let n = fp_inputs(op);
                  let no_fz = self.no_flush(fpcr);
-@@ -805,6 +1338,20 @@ impl Lower<'_, '_> {
+@@ -805,6 +1373,20 @@ impl Lower<'_, '_> {
                  };
                  self.fp_or_call(op, &v, r, ok)
              }
@@ -1716,10 +1824,14 @@ index 75d28d6..cbac8aa 100644
              Op::FAdd32x2 | Op::FSub32x2 | Op::FMul32x2 | Op::FMulAdd32x2 => {
                  let fpcr = *v.last().unwrap();
                  let lanes: Vec<(Value, Value)> = v[..v.len() - 1].iter().map(|&x| self.lanes32(x)).collect();
-@@ -818,6 +1365,16 @@ impl Lower<'_, '_> {
+@@ -818,6 +1400,20 @@ impl Lower<'_, '_> {
                  let hi: Vec<Value> = lanes.iter().map(|l| l.1).collect();
                  let (r_lo, ok_lo) = self.fp_scalar(one, &lo);
                  let (r_hi, ok_hi) = self.fp_scalar(one, &hi);
++                if HOST_FLUSHES && self.fp == FpMode::Fast {
++                    let r_hi = self.b.ins().ishl_imm_u(r_hi, 32);
++                    return self.b.ins().bor(r_lo, r_hi);
++                }
 +                if HOST_FLUSHES {
 +                    let e_lo = self.not_min_normal(r_lo, false);
 +                    let e_hi = self.not_min_normal(r_hi, false);
@@ -1733,10 +1845,13 @@ index 75d28d6..cbac8aa 100644
                  let fz_lo = self.flush_free(&lo, Some(r_lo), false);
                  let fz_hi = self.flush_free(&hi, Some(r_hi), false);
                  let r_hi = self.b.ins().ishl_imm_u(r_hi, 32);
-@@ -835,6 +1392,15 @@ impl Lower<'_, '_> {
+@@ -835,6 +1431,18 @@ impl Lower<'_, '_> {
                  let r = if widen { self.b.ins().fpromote(types::F64, f) } else { self.b.ins().fdemote(types::F32, f) };
                  let ordered = self.b.ins().fcmp(FloatCC::Ordered, r, r);
                  let bits = self.float_as_bits(r, widen);
++                if HOST_FLUSHES && self.fp == FpMode::Fast {
++                    return bits;
++                }
 +                if HOST_FLUSHES {
 +                    let ok = if widen {
 +                        ordered
@@ -1749,7 +1864,7 @@ index 75d28d6..cbac8aa 100644
                  let input_ok = self.flush_free(&[v[0]], None, !widen);
                  let fz_ok = if widen {
                      input_ok
-@@ -847,6 +1413,43 @@ impl Lower<'_, '_> {
+@@ -847,6 +1455,43 @@ impl Lower<'_, '_> {
                  let ok = self.b.ins().band(ordered, fz_ok);
                  self.fp_or_call(op, &v, bits, ok)
              }
@@ -1793,7 +1908,7 @@ index 75d28d6..cbac8aa 100644
              Op::FToInt32 | Op::FToInt64 | Op::FFromInt32 | Op::FFromInt64 => match k(1) {
                  Some(mode) => match self.fp_convert(op, v[0], mode) {
                      Some(r) => r,
-@@ -858,6 +1461,409 @@ impl Lower<'_, '_> {
+@@ -858,6 +1503,409 @@ impl Lower<'_, '_> {
          }
      }
  
@@ -2203,7 +2318,7 @@ index 75d28d6..cbac8aa 100644
      fn bits_as_float(&mut self, v: Value, double: bool) -> Value {
          if double {
              self.b.ins().bitcast(types::F64, MemFlagsData::new(), v)
-@@ -876,12 +1882,54 @@ impl Lower<'_, '_> {
+@@ -876,12 +1924,54 @@ impl Lower<'_, '_> {
          }
      }
  
@@ -2258,7 +2373,7 @@ index 75d28d6..cbac8aa 100644
      fn no_flush(&mut self, fpcr: Value) -> Value {
          let fz = self.b.ins().band_imm_u(fpcr, 1 << 24);
          self.b.ins().icmp_imm_u(IntCC::Equal, fz, 0)
-@@ -927,24 +1975,62 @@ impl Lower<'_, '_> {
+@@ -927,24 +2017,62 @@ impl Lower<'_, '_> {
              Op::FSqrt32 | Op::FSqrt64 => self.b.ins().sqrt(f[0]),
              Op::FMulAdd32 | Op::FMulAdd64 => self.b.ins().fma(f[1], f[2], f[0]),
              _ => {
@@ -2328,15 +2443,40 @@ index 75d28d6..cbac8aa 100644
          self.b.switch_to_block(slow);
          let r = self.call_op(op, v);
          self.b.ins().jump(done, &[BlockArg::Value(r)]);
-@@ -1148,6 +2234,7 @@ impl Lower<'_, '_> {
-         self.b.ins().store(cpu_flags(), left, self.cpu, abi::OFF_BUDGET as i32);
+@@ -1113,7 +2241,8 @@ impl Lower<'_, '_> {
+     fn store_exclusive(&mut self, size: u8, addr: Value, lo: Value, hi: Value) -> Value {
+         if size == 16 {
+             let size = self.b.ins().iconst(I32, 16);
+-            let call = self.b.ins().call(self.h.store_exclusive, &[self.cpu, size, addr, lo, hi]);
++            let cpu = self.cpu_ref();
++            let call = self.b.ins().call(self.h.store_exclusive, &[cpu, size, addr, lo, hi]);
+             return self.b.inst_results(call)[0];
+         }
+         let armed = self.load_cpu(abi::OFF_EXCL_ADDR);
+@@ -1143,17 +2272,19 @@ impl Lower<'_, '_> {
+     }
+ 
+     fn poll_then(&mut self, dest: ir::Block, args: &[BlockArg], reload: Regs) {
+-        let budget = self.b.ins().load(I32, cpu_flags(), self.cpu, abi::OFF_BUDGET as i32);
++        let budget = self.b.ins().load(I32, cpu_flags(), self.cpu, cpu_off(abi::OFF_BUDGET));
+         let left = self.b.ins().iadd_imm_s(budget, -1);
+-        self.b.ins().store(cpu_flags(), left, self.cpu, abi::OFF_BUDGET as i32);
++        self.b.ins().store(cpu_flags(), left, self.cpu, cpu_off(abi::OFF_BUDGET));
          let slow = self.b.create_block();
          self.b.ins().brif(left, dest, args, slow, &[]);
 +        self.b.set_cold_block(slow);
          self.b.switch_to_block(slow);
          let dirty = self.cache.as_ref().map(|c| c.state.dirty);
          if let Some(d) = dirty {
-@@ -1165,7 +2252,10 @@ impl Lower<'_, '_> {
+             self.store_vars(d);
+         }
+-        let call = self.b.ins().call(self.h.poll_slow, &[self.cpu]);
++        let cpu = self.cpu_ref();
++        let call = self.b.ins().call(self.h.poll_slow, &[cpu]);
+         let stop = self.b.inst_results(call)[0];
+         if dirty.is_some() {
+             self.load_vars(reload);
+@@ -1165,30 +2296,103 @@ impl Lower<'_, '_> {
          let saved = self.cache.as_ref().map(|c| c.state);
          if let Some(&blk) = self.blocks.get(&target) {
              self.edge(target);
@@ -2348,19 +2488,22 @@ index 75d28d6..cbac8aa 100644
                  let reload = self.cache.as_ref().map_or(0, |c| c.entry[&target].valid);
                  self.poll_then(blk, &[], reload);
              } else {
-@@ -1173,17 +2263,97 @@ impl Lower<'_, '_> {
+                 self.b.ins().jump(blk, &[]);
              }
          } else {
-             self.set_pc_const(target);
+-            self.set_pc_const(target);
 -            self.leave();
 +            match self.callees.get(&target).copied() {
 +                Some(f) => {
 +                    self.sync();
-+                    self.tail_call(|l| {
++                    self.tail_call(Some(target), |l| {
 +                        l.b.ins().call(f, &[l.cpu]);
 +                    });
 +                }
-+                None => self.leave(),
++                None => {
++                    self.set_pc_const(target);
++                    self.leave();
++                }
 +            }
          }
          if let (Some(c), Some(st)) = (&mut self.cache, saved) {
@@ -2368,75 +2511,62 @@ index 75d28d6..cbac8aa 100644
          }
      }
  
-+    /// An indirect call through the site's cache (`abi::CALL_SITES`): a hit
-+    /// calls the compiled target directly, from its own call instruction,
-+    /// instead of through the runtime's shared dispatch.
-+    fn call_cached(&mut self, target: Value, site_addr: u64, ret_addr: u64) {
-+        let site = abi::call_site(site_addr);
++    /// Calls the code at `target`, which must also be the guest pc, through the
++    /// runtime's table of compiled code (`abi::OFF_TARGETS`). An address that
++    /// is not in it yet goes to the runtime: as a call that returns to `ret`, or
++    /// as a tail call.
++    fn call_target(&mut self, target: Value, ret: Option<u64>) {
 +        let ro = cpu_flags().with_readonly();
-+        let table = self.b.ins().load(I64, ro, self.cpu, abi::OFF_CALL_SITES as i32);
-+        let slot = self.b.ins().uload32(cpu_flags(), table, (site * 4) as i32);
-+        let (check, hit, miss, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
++        let (look, hit, miss, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
 +        self.b.set_cold_block(miss);
-+        self.b.ins().brif(slot, check, &[], miss, &[]);
-+        self.b.switch_to_block(check);
-+        let entries = self.b.ins().load(I64, ro, self.cpu, abi::OFF_ENTRIES_M1 as i32);
-+        let off = self.b.ins().ishl_imm_u(slot, 4);
-+        let entry = self.b.ins().iadd(entries, off);
-+        let addr = self.b.ins().load(I64, ro, entry, 0);
-+        let same = self.b.ins().icmp(IntCC::Equal, addr, target);
-+        self.b.ins().brif(same, hit, &[], miss, &[]);
++        let off = self.b.ins().iadd_imm_s(target, -(kirikae_loader::LOAD_BASE as i64));
++        let size = self.b.ins().load(I64, ro, self.cpu, cpu_off(abi::OFF_TARGETS_SIZE));
++        let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, off, size);
++        self.b.ins().brif(inside, look, &[], miss, &[]);
++        self.b.switch_to_block(look);
++        let table = self.b.ins().load(I64, ro, self.cpu, cpu_off(abi::OFF_TARGETS));
++        let slot = self.b.ins().iadd(table, off);
++        let code = self.b.ins().uload32(cpu_flags(), slot, 0);
++        self.b.ins().brif(code, hit, &[], miss, &[]);
 +        self.b.switch_to_block(hit);
-+        let f = self.b.ins().load(I64, ro, entry, 8);
++        let base = self.b.ins().load(I64, ro, self.cpu, cpu_off(abi::OFF_CODE_BASE));
++        let f = self.b.ins().iadd(base, code);
 +        self.b.ins().call_indirect(self.h.guest_sig, f, &[self.cpu]);
 +        self.b.ins().jump(join, &[]);
 +        self.b.switch_to_block(miss);
-+        let ret = self.iconst(ret_addr);
-+        let site = self.iconst(site);
-+        self.b.ins().call(self.h.call_site, &[self.cpu, ret, site]);
++        let cpu = self.cpu_ref();
++        match ret {
++            Some(ret) => {
++                let ret = self.iconst(ret);
++                self.b.ins().call(self.h.call_site, &[cpu, ret]);
++            }
++            None => {
++                self.b.ins().call(self.h.tail_site, &[cpu]);
++            }
++        }
 +        self.b.ins().jump(join, &[]);
 +        self.b.switch_to_block(join);
 +    }
 +
-+    /// Runs `call` (which calls the code at the guest pc) as a tail call,
-+    /// then returns from this function; with the host stack below
-+    /// `abi::OFF_TAIL_LIMIT`, returns at once and leaves the jump to the
-+    /// caller. Every register must already be in memory.
-+    fn tail_call(&mut self, call: impl FnOnce(&mut Self)) {
-+        let limit = self.b.ins().load(I64, cpu_flags(), self.cpu, abi::OFF_TAIL_LIMIT as i32);
++    /// Runs `call` as a tail call, then returns from this function; with the
++    /// host stack below `abi::OFF_TAIL_LIMIT`, returns at once and leaves the
++    /// jump to the caller, which finds the target in the guest pc: `pc`, or
++    /// already stored. Every register must already be in memory.
++    fn tail_call(&mut self, pc: Option<u64>, call: impl FnOnce(&mut Self)) {
++        let limit = self.b.ins().load(I64, cpu_flags(), self.cpu, cpu_off(abi::OFF_TAIL_LIMIT));
 +        let sp = self.b.ins().get_stack_pointer(I64);
 +        let deep = self.b.ins().icmp(IntCC::UnsignedLessThan, sp, limit);
-+        let go = self.b.create_block();
-+        self.b.ins().brif(deep, self.ret, &[], go, &[]);
++        let (stop, go) = (self.b.create_block(), self.b.create_block());
++        self.b.set_cold_block(stop);
++        self.b.ins().brif(deep, stop, &[], go, &[]);
++        self.b.switch_to_block(stop);
++        if let Some(pc) = pc {
++            self.set_pc_const(pc);
++        }
++        self.b.ins().jump(self.ret, &[]);
 +        self.b.switch_to_block(go);
 +        call(self);
 +        self.b.ins().jump(self.ret, &[]);
-+    }
-+
-+    /// The tail-call counterpart of `call_cached`.
-+    fn cached_tail(&mut self, target: Value, site: u64) {
-+        let ro = cpu_flags().with_readonly();
-+        let table = self.b.ins().load(I64, ro, self.cpu, abi::OFF_CALL_SITES as i32);
-+        let slot = self.b.ins().uload32(cpu_flags(), table, (site * 4) as i32);
-+        let (check, hit, miss, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block(), self.b.create_block());
-+        self.b.set_cold_block(miss);
-+        self.b.ins().brif(slot, check, &[], miss, &[]);
-+        self.b.switch_to_block(check);
-+        let entries = self.b.ins().load(I64, ro, self.cpu, abi::OFF_ENTRIES_M1 as i32);
-+        let off = self.b.ins().ishl_imm_u(slot, 4);
-+        let entry = self.b.ins().iadd(entries, off);
-+        let addr = self.b.ins().load(I64, ro, entry, 0);
-+        let same = self.b.ins().icmp(IntCC::Equal, addr, target);
-+        self.b.ins().brif(same, hit, &[], miss, &[]);
-+        self.b.switch_to_block(hit);
-+        let f = self.b.ins().load(I64, ro, entry, 8);
-+        self.b.ins().call_indirect(self.h.guest_sig, f, &[self.cpu]);
-+        self.b.ins().jump(join, &[]);
-+        self.b.switch_to_block(miss);
-+        let site = self.iconst(site);
-+        self.b.ins().call(self.h.tail_site, &[self.cpu, site]);
-+        self.b.ins().jump(join, &[]);
-+        self.b.switch_to_block(join);
 +    }
 +
      fn after_call(&mut self, ret_addr: u64) {
@@ -2447,7 +2577,14 @@ index 75d28d6..cbac8aa 100644
          self.b.ins().brif(wrong, resume, &[], cont, &[]);
          self.b.switch_to_block(resume);
          self.sync();
-@@ -1197,8 +2367,25 @@ impl Lower<'_, '_> {
+         let ret = self.iconst(ret_addr);
+-        self.b.ins().call(self.h.call_indirect, &[self.cpu, ret]);
++        let cpu = self.cpu_ref();
++        self.b.ins().call(self.h.call_indirect, &[cpu, ret]);
+         let pc = self.load_cpu(abi::OFF_PC);
+         let still_wrong = self.b.ins().icmp_imm_u(IntCC::NotEqual, pc, ret_addr as i64);
+         self.b.ins().brif(still_wrong, self.ret, &[], cont, &[]);
+@@ -1197,8 +2401,25 @@ impl Lower<'_, '_> {
      }
  
      fn insn(&mut self, insn: &Insn) -> bool {
@@ -2474,7 +2611,7 @@ index 75d28d6..cbac8aa 100644
              match s {
                  Stmt::Let(n, e) => t[*n as usize] = Some(self.expr(e, &t)),
                  Stmt::SetReg(n, e) => {
-@@ -1209,10 +2396,32 @@ impl Lower<'_, '_> {
+@@ -1209,10 +2430,32 @@ impl Lower<'_, '_> {
                      let v = self.expr(e, &t);
                      self.write(SP_SLOT, v);
                  }
@@ -2511,16 +2648,20 @@ index 75d28d6..cbac8aa 100644
                  Stmt::SetV { reg, hi, value } => {
                      let v = self.expr(value, &t);
                      self.write(v_slot(*reg, *hi), v);
-@@ -1222,15 +2431,21 @@ impl Lower<'_, '_> {
+@@ -1220,17 +2463,24 @@ impl Lower<'_, '_> {
+                 Stmt::SetSysReg(r, e) => {
+                     let v = self.expr(e, &t);
                      let id = self.b.ins().iconst(I32, *r as i64);
-                     self.b.ins().call(self.h.set_sysreg, &[self.cpu, id, v]);
-                 }
+-                    self.b.ins().call(self.h.set_sysreg, &[self.cpu, id, v]);
++                    let cpu = self.cpu_ref();
++                    self.b.ins().call(self.h.set_sysreg, &[cpu, id, v]);
++                }
 +                Stmt::Store { size: size @ (4 | 8), addr, value: Expr::V { reg, hi: false } } => {
 +                    let a = self.expr(addr, &t);
 +                    let f = self.fread(*reg as u32, *size == 8);
 +                    let (p, o) = self.host_offset(a);
 +                    self.b.ins().store(guest_flags(), f, p, o);
-+                }
+                 }
                  Stmt::Store { size, addr, value } => {
                      let a = self.expr(addr, &t);
                      let v = self.expr(value, &t);
@@ -2538,15 +2679,38 @@ index 75d28d6..cbac8aa 100644
                      };
                  }
                  Stmt::Monitor { addr, lo, hi } => {
-@@ -1260,6 +2475,7 @@ impl Lower<'_, '_> {
+@@ -1255,15 +2505,18 @@ impl Lower<'_, '_> {
+                         c.state.valid &= !simd_writes(*word);
+                     }
+                     let word = self.b.ins().iconst(I32, *word as i64);
+-                    self.b.ins().call(self.h.simd, &[self.cpu, word]);
++                    let cpu = self.cpu_ref();
++                    self.b.ins().call(self.h.simd, &[cpu, word]);
+                 }
                  Stmt::Svc(imm) => {
                      let next = insn.next();
                      self.set_pc_const(next);
 +                    self.drop_dead_flags(self.nz_live_after());
                      self.sync();
                      let imm = self.b.ins().iconst(I32, *imm as i64);
-                     self.b.ins().call(self.h.svc, &[self.cpu, imm]);
-@@ -1284,6 +2500,7 @@ impl Lower<'_, '_> {
+-                    self.b.ins().call(self.h.svc, &[self.cpu, imm]);
+-                    let halted = self.b.ins().uload8(I64, cpu_flags(), self.cpu, abi::OFF_HALTED as i32);
++                    let cpu = self.cpu_ref();
++                    self.b.ins().call(self.h.svc, &[cpu, imm]);
++                    let halted = self.b.ins().uload8(I64, cpu_flags(), self.cpu, cpu_off(abi::OFF_HALTED));
+                     let pc = self.load_cpu(abi::OFF_PC);
+                     let moved = self.b.ins().icmp_imm_u(IntCC::NotEqual, pc, next as i64);
+                     let moved = self.bool64(moved);
+@@ -1277,13 +2530,15 @@ impl Lower<'_, '_> {
+                     self.sync();
+                     let addr = self.iconst(insn.addr);
+                     let word = self.b.ins().iconst(I32, *word as i64);
+-                    self.b.ins().call(self.h.undefined, &[self.cpu, addr, word]);
++                    let cpu = self.cpu_ref();
++                    self.b.ins().call(self.h.undefined, &[cpu, addr, word]);
+                     self.b.ins().jump(self.ret, &[]);
+                     return true;
+                 }
                  Stmt::Return(e) => {
                      let v = self.expr(e, &t);
                      self.set_pc(v);
@@ -2554,17 +2718,50 @@ index 75d28d6..cbac8aa 100644
                      self.leave();
                      return true;
                  }
-@@ -1327,8 +2544,7 @@ impl Lower<'_, '_> {
+@@ -1309,7 +2564,10 @@ impl Lower<'_, '_> {
+                     return true;
+                 }
+                 Stmt::Call(target) => {
+-                    self.set_pc_const(*target);
++                    // Compiled code does not read the pc it is entered with.
++                    if !self.callees.contains_key(target) {
++                        self.set_pc_const(*target);
++                    }
+                     self.sync();
+                     match self.callees.get(target) {
+                         Some(&f) => {
+@@ -1317,7 +2575,8 @@ impl Lower<'_, '_> {
+                         }
+                         None => {
+                             let ret = self.iconst(insn.next());
+-                            self.b.ins().call(self.h.call_indirect, &[self.cpu, ret]);
++                            let cpu = self.cpu_ref();
++                            self.b.ins().call(self.h.call_indirect, &[cpu, ret]);
+                         }
+                     }
+                     self.after_call(insn.next());
+@@ -1327,8 +2586,7 @@ impl Lower<'_, '_> {
                      let v = self.expr(e, &t);
                      self.set_pc(v);
                      self.sync();
 -                    let ret = self.iconst(insn.next());
 -                    self.b.ins().call(self.h.call_indirect, &[self.cpu, ret]);
-+                    self.call_cached(v, insn.addr, insn.next());
++                    self.call_target(v, Some(insn.next()));
                      self.after_call(insn.next());
                      return true;
                  }
-@@ -1377,20 +2593,28 @@ pub struct CompileReport {
+@@ -1340,7 +2598,9 @@ impl Lower<'_, '_> {
+ 
+ fn object_compiler(isa: OwnedTargetIsa, name: &str) -> Result<Compiler<ObjectModule>, String> {
+     let builder = ObjectBuilder::new(isa, name, cranelift_module::default_libcall_names()).map_err(|e| e.to_string())?;
+-    Compiler::new(ObjectModule::new(builder))
++    let mut c = Compiler::new(ObjectModule::new(builder))?;
++    c.set_near_calls(cfg!(target_arch = "x86_64"));
++    Ok(c)
+ }
+ 
+ fn entries_object(isa: OwnedTargetIsa, entries: &BTreeSet<u64>) -> Result<Vec<u8>, String> {
+@@ -1377,20 +2637,28 @@ pub struct CompileReport {
  pub fn compile_program(
      space: &CodeSpace,
      entries: &BTreeSet<u64>,
@@ -2594,7 +2791,7 @@ index 75d28d6..cbac8aa 100644
      let obj_path = |i: usize| dir.join(format!("chunk{i:05}.obj"));
  
      std::thread::scope(|scope| {
-@@ -1404,8 +2628,19 @@ pub fn compile_program(
+@@ -1404,8 +2672,19 @@ pub fn compile_program(
                      let result = (|| -> Result<(), String> {
                          let mut c = object_compiler(isa.clone(), &format!("chunk{i}"))?;
                          c.set_fast_regs(fast_regs);
@@ -2616,10 +2813,10 @@ index 75d28d6..cbac8aa 100644
                          }
 diff --git a/crates/recomp/src/clif/vector.rs b/crates/recomp/src/clif/vector.rs
 new file mode 100644
-index 0000000..f6e7f14
+index 0000000..0bc69ad
 --- /dev/null
 +++ b/crates/recomp/src/clif/vector.rs
-@@ -0,0 +1,921 @@
+@@ -0,0 +1,950 @@
 +//! Native lowering of the common AdvSIMD and scalar FP instructions.
 +//!
 +//! The lifter describes these lane by lane on 64-bit halves, which is exact
@@ -2783,13 +2980,8 @@ index 0000000..f6e7f14
 +        self.b.block_params(done)[0]
 +    }
 +
-+    /// Lanes that are NaN or, when that is kept exact, ± the smallest normal
-+    /// (see `not_min_normal`).
++    /// Lanes that are NaN or ± the smallest normal (see `not_min_normal`).
 +    fn n_bad32(&mut self, r: Value) -> Value {
-+        if self.fp == FpMode::Fast {
-+            let r = self.vf32(r);
-+            return self.b.ins().fcmp(FloatCC::Unordered, r, r);
-+        }
 +        let b = self.vcast(types::I32X4, r);
 +        let m = self.vsplat(0x7fff_ffff, 32);
 +        let a = self.b.ins().band(b, m);
@@ -2847,6 +3039,9 @@ index 0000000..f6e7f14
 +    fn n_checked(&mut self, r: Value, slow: Op, ins: &[Value], q: bool) -> Value {
 +        let r = self.vcast(types::I64X2, r);
 +        let r = if q { r } else { self.low(r, 64) };
++        if self.fp == FpMode::Fast {
++            return r;
++        }
 +        let bad = self.n_bad32(r);
 +        self.n_or(bad, r, |l| {
 +            if slow == Op::FDiv32 {
@@ -2886,6 +3081,28 @@ index 0000000..f6e7f14
 +        let one = self.vcast(ft, one);
 +        let r = self.b.ins().fmul(r, one);
 +        (self.vcast(types::I64X2, r), self.vcast(types::I64X2, nan))
++    }
++
++    /// Min or max without a slow path, for `FpMode::Fast`: a NaN operand gives
++    /// a NaN, or with `number` (FMINNM, FMAXNM) the other operand.
++    fn n_min_max_fast(&mut self, x: Value, y: Value, min: bool, number: bool, double: bool) -> Value {
++        let ft = if double { types::F64X2 } else { types::F32X4 };
++        let (r, nan) = self.n_min_max(x, y, min, double);
++        if !number {
++            return self.b.ins().bor(r, nan);
++        }
++        // Times one, as in `n_min_max`: the operand taken may be subnormal.
++        let one = self.vsplat(if double { 1f64.to_bits() } else { 1f32.to_bits() as u64 }, if double { 64 } else { 32 });
++        let one = self.vcast(ft, one);
++        let mut r = self.vcast(ft, r);
++        for (a, b) in [(x, y), (y, x)] {
++            let (a, b) = (self.vcast(ft, a), self.vcast(ft, b));
++            let b = self.b.ins().fmul(b, one);
++            let c = self.b.ins().fcmp(FloatCC::Unordered, a, a);
++            let c = self.vcast(ft, c);
++            r = self.b.ins().bitselect(c, b, r);
++        }
++        self.vcast(types::I64X2, r)
 +    }
 +
 +    /// Operands of a pairwise instruction: the even and the odd elements of
@@ -3003,6 +3220,10 @@ index 0000000..f6e7f14
 +                    (false, _) => Op::FMaxNm32,
 +                    _ => Op::FMinNm32,
 +                };
++                if self.fp == FpMode::Fast {
++                    let r = self.n_min_max_fast(a, b, min, opcode == 0b11000, false);
++                    return self.n_write(rd, r, q);
++                }
 +                let (mut r, mut bad) = self.n_min_max(a, b, min, false);
 +                if !q {
 +                    r = self.low(r, 64);
@@ -3332,7 +3553,7 @@ index 0000000..f6e7f14
 +                return self.b.use_var(var);
 +            }
 +        }
-+        let x = self.b.ins().load(types::F64, cpu_flags(), self.cpu, slot_offset(lo) as i32);
++        let x = self.b.ins().load(types::F64, cpu_flags(), self.cpu, super::cpu_off(slot_offset(lo)));
 +        let v = self.b.ins().scalar_to_vector(types::F64X2, x);
 +        let v = self.vcast(types::I64X2, v);
 +        if let Some(c) = &mut self.cache {
@@ -3359,8 +3580,7 @@ index 0000000..f6e7f14
 +    fn n_scalar(&mut self, r: Value, op: Op, ins: &[Value], double: bool) -> Value {
 +        let fast = self.fwhole(r, double);
 +        if self.fp == FpMode::Fast {
-+            let nan = self.b.ins().fcmp(FloatCC::Unordered, r, r);
-+            return self.n_branch(nan, fast, |l| l.n_scalar_slow(op, ins, double));
++            return fast;
 +        }
 +        let b = self.fbits(r, double);
 +        let (top, min, limit) = if double {
@@ -3416,8 +3636,14 @@ index 0000000..f6e7f14
 +                    _ => o(Op::FMinNm32, Op::FMinNm64),
 +                };
 +                let (a, b) = (self.vread_low(rn as u8), self.vread_low(rm as u8));
-+                let (r, bad) = self.n_min_max(a, b, opcode & 1 == 1, double);
 +                let es = if double { 64 } else { 32 };
++                if self.fp == FpMode::Fast {
++                    let r = self.n_min_max_fast(a, b, opcode & 1 == 1, opcode >= 6, double);
++                    let r = self.low(r, es);
++                    self.vwrite(rd as u8, r);
++                    return true;
++                }
++                let (r, bad) = self.n_min_max(a, b, opcode & 1 == 1, double);
 +                let (r, bad) = (self.low(r, es), self.low(bad, es));
 +                let ft = if double { types::F64X2 } else { types::F32X4 };
 +                self.n_or(bad, r, |l| {
@@ -3714,8 +3940,30 @@ index 1a521d1..aea5516 100644
 +    }
 +    Ok(out)
 +}
+diff --git a/crates/recomp/src/rust_backend.rs b/crates/recomp/src/rust_backend.rs
+index d427717..4ca11d9 100644
+--- a/crates/recomp/src/rust_backend.rs
++++ b/crates/recomp/src/rust_backend.rs
+@@ -124,7 +124,7 @@ impl Emitter<'_> {
+ 
+     fn function(&mut self) {
+         let f = self.func;
+-        self.line(0, &format!("pub extern \"C\" fn {}(c: &mut Cpu) {{", fn_name(f.entry)));
++        self.line(0, &format!("pub fn {}(c: &mut Cpu) {{", fn_name(f.entry)));
+         self.line(1, &format!("let mut bb: u64 = {:#x};", f.entry));
+         self.line(1, "loop {");
+         self.line(2, "match bb {");
+@@ -155,7 +155,7 @@ pub fn emit_program(prog: &Program, image_file: &str) -> String {
+     writeln!(out, "static IMAGE: &[u8] = include_bytes!({image_file:?});\n").unwrap();
+     writeln!(out, "static ENTRIES: [kirikae_rt::Entry; {}] = [", prog.functions.len()).unwrap();
+     for f in &prog.functions {
+-        writeln!(out, "    kirikae_rt::Entry {{ addr: {:#x}, func: {} }},", f.entry, fn_name(f.entry)).unwrap();
++        writeln!(out, "    kirikae_rt::guest_entry!({:#x}, {}),", f.entry, fn_name(f.entry)).unwrap();
+     }
+     out.push_str("];\n\n");
+     out.push_str("fn main() {\n    kirikae_rt::program_main(IMAGE, &ENTRIES)\n}\n\n");
 diff --git a/crates/recomp/tests/clif_ops.rs b/crates/recomp/tests/clif_ops.rs
-index 2be98cc..cb093d3 100644
+index 2be98cc..a9e19f9 100644
 --- a/crates/recomp/tests/clif_ops.rs
 +++ b/crates/recomp/tests/clif_ops.rs
 @@ -8,6 +8,13 @@ use kirikae_recomp::clif::{host_isa, Compiler};
@@ -3741,6 +3989,7 @@ index 2be98cc..cb093d3 100644
          for (k, v) in case.inputs.iter().enumerate() {
              cpu[abi::OFF_X / 8 + k] = *v;
          }
+-        f(cpu.as_mut_ptr());
 +        // The runtime mirrors FPCR.FZ into the host thread (`host_flush`); the
 +        // last operand of a floating-point op is FPCR.
 +        let fpcr = case.op.name().starts_with('f').then(|| case.args.last()).flatten().map(|a| match a {
@@ -3749,7 +3998,7 @@ index 2be98cc..cb093d3 100644
 +            _ => 0,
 +        });
 +        kirikae_rt::cpu::host_flush(fpcr.is_some_and(|f| f & 1 << 24 != 0));
-         f(cpu.as_mut_ptr());
++        f(cpu.as_mut_ptr().wrapping_add(abi::CPU_BIAS / 8));
 +        kirikae_rt::cpu::host_flush(false);
          let got = cpu[abi::OFF_X / 8 + 5];
          assert_eq!(got, case.expected(), "{:?}({:x?}) inputs {:x?}", case.op, case.args, case.inputs);
@@ -3832,7 +4081,7 @@ index 2be98cc..cb093d3 100644
 +    run_cases(&cases);
 +}
 diff --git a/crates/recomp/tests/fast_regs.rs b/crates/recomp/tests/fast_regs.rs
-index 221ef11..6fc3302 100644
+index 221ef11..0d0ff60 100644
 --- a/crates/recomp/tests/fast_regs.rs
 +++ b/crates/recomp/tests/fast_regs.rs
 @@ -3,10 +3,17 @@ use std::collections::BTreeSet;
@@ -3864,7 +4113,7 @@ index 221ef11..6fc3302 100644
          Stmt::SetSp(op(Op::Sub, vec![Expr::Sp, c(16)])),
          Stmt::Return(Expr::Reg(30)),
      ];
-@@ -196,17 +204,24 @@ impl State {
+@@ -196,15 +204,22 @@ impl State {
          State { cpu, mem }
      }
  
@@ -3880,16 +4129,15 @@ index 221ef11..6fc3302 100644
 +            (base.add(abi::OFF_TAIL_LIMIT) as *mut u64).write_unaligned(u64::MAX);
              base.add(abi::OFF_HALTED).write(0);
          }
-         f(self.cpu.as_mut_ptr());
-     }
- 
-+    fn pc(&self) -> u64 {
-+        self.cpu[abi::OFF_PC / 8]
+-        f(self.cpu.as_mut_ptr());
++        f(self.cpu.as_mut_ptr().wrapping_add(abi::CPU_BIAS / 8));
 +    }
 +
-     fn observed(&self) -> (Vec<u64>, Vec<u8>) {
-         (self.cpu[abi::OFF_X / 8..abi::OFF_NZCV / 8 + 2].to_vec(), self.mem.clone())
++    fn pc(&self) -> u64 {
++        self.cpu[abi::OFF_PC / 8]
      }
+ 
+     fn observed(&self) -> (Vec<u64>, Vec<u8>) {
 @@ -220,25 +235,100 @@ fn fast_registers_match_memory_registers() {
      let mut entries: BTreeSet<u64> = funcs.iter().map(|f| f.entry).collect();
      entries.insert(CALLEE);
@@ -3998,7 +4246,7 @@ index 221ef11..6fc3302 100644
  }
 diff --git a/crates/recomp/tests/flag_conds.rs b/crates/recomp/tests/flag_conds.rs
 new file mode 100644
-index 0000000..ebea01d
+index 0000000..ba9299e
 --- /dev/null
 +++ b/crates/recomp/tests/flag_conds.rs
 @@ -0,0 +1,182 @@
@@ -4094,7 +4342,7 @@ index 0000000..ebea01d
 +                        (base.add(abi::OFF_MEM) as *mut *mut u8).write_unaligned(mem.as_mut_ptr());
 +                        (base.add(abi::OFF_BUDGET) as *mut u32).write_unaligned(1 << 30);
 +                    }
-+                    f(cpu.as_mut_ptr());
++                    f(cpu.as_mut_ptr().wrapping_add(abi::CPU_BIAS / 8));
 +                    let flags = reference(*setter, a, b);
 +                    let want = ops::cond(flags, *cc as u64);
 +                    let inc = 1 - ops::cond(flags, (*cc ^ 1) as u64);
@@ -4171,7 +4419,7 @@ index 0000000..ebea01d
 +                        put(abi::OFF_X + 8 * 30, f.entry + 0x80);
 +                        (base.add(abi::OFF_BUDGET) as *mut u32).write_unaligned(1 << 30);
 +                    }
-+                    run(cpu.as_mut_ptr());
++                    run(cpu.as_mut_ptr().wrapping_add(abi::CPU_BIAS / 8));
 +                    let get = |off: usize| unsafe { (base.add(off) as *const u64).read_unaligned() };
 +                    let what = format!("double {double} zero {zero} cc {cc} a {a} b {b} fast {fast}");
 +                    assert_eq!(get(abi::OFF_X + 8 * 3), if holds { 44 } else { 55 }, "csel {what}");
@@ -4186,10 +4434,10 @@ index 0000000..ebea01d
 +}
 diff --git a/crates/recomp/tests/vector_regs.rs b/crates/recomp/tests/vector_regs.rs
 new file mode 100644
-index 0000000..7b16492
+index 0000000..ae5c4be
 --- /dev/null
 +++ b/crates/recomp/tests/vector_regs.rs
-@@ -0,0 +1,271 @@
+@@ -0,0 +1,317 @@
 +//! Whole V registers are kept as 128-bit values and instructions that write
 +//! both halves the same way are lowered as vector operations (`vpair` in
 +//! clif.rs). Random AdvSIMD/FP words, lifted and compiled in both register
@@ -4317,6 +4565,24 @@ index 0000000..7b16492
 +    }
 +}
 +
++fn nan32(x: u32) -> bool {
++    x << 1 > 0xff00_0000
++}
++
++fn nan64(x: u64) -> bool {
++    x << 1 > 0xffe0_0000_0000_0000
++}
++
++fn has_nan(v: &[[u64; 2]; 32]) -> bool {
++    v.iter().flatten().any(|&x| nan64(x) || nan32(x as u32) || nan32((x >> 32) as u32))
++}
++
++/// Equal, or NaNs in the same places: what the fast float mode promises.
++fn same_numbers(a: u64, b: u64) -> bool {
++    let lane = |a: u32, b: u32| a == b || nan32(a) && nan32(b);
++    a == b || nan64(a) && nan64(b) || lane(a as u32, b as u32) && lane((a >> 32) as u32, (b >> 32) as u32)
++}
++
 +#[test]
 +fn vector_instructions_match_the_ir() {
 +    run(1);
@@ -4395,8 +4661,8 @@ index 0000000..7b16492
 +    // Each function needs its own address: they are one instruction apart.
 +    let entries: BTreeSet<u64> = funcs.iter().map(|f| f.entry).collect();
 +    let mut compiled = Vec::new();
-+    // The fast float mode differs only for a result that rounds up to the
-+    // smallest normal, which these operands do not produce.
++    // The fast float mode differs in the bits of a NaN and for a result that
++    // rounds up to the smallest normal, which these operands do not produce.
 +    for (fast, fp) in [(false, FpMode::Exact), (true, FpMode::Exact), (true, FpMode::Fast)] {
 +        let mut c = jit(fast);
 +        c.set_fp_mode(fp);
@@ -4409,6 +4675,7 @@ index 0000000..7b16492
 +
 +    let base_mem: Vec<u8> = (0..MEM).map(|_| r.next() as u8).collect();
 +    let mut failures = Vec::new();
++    let mut fast_runs = 0;
 +    for (k, seq) in sequences.iter().enumerate() {
 +        for run in 0..3 {
 +            let fpcr = [0u64, 1 << 24, 1 << 24 | 1 << 25][run % 3];
@@ -4424,6 +4691,19 @@ index 0000000..7b16492
 +                }
 +            }
 +            for (fast, (_, ptrs)) in compiled.iter().enumerate() {
++                let nan_bits_differ = fast == 2;
++                let mut m = Model { x: m.x, sp: m.sp, v: m.v, fpcr, mem: m.mem.clone() };
++                if nan_bits_differ {
++                    // One instruction: only quiet NaNs. A sequence could do integer
++                    // work on a NaN's bits, so there it runs without any.
++                    for h in m.v.iter_mut().flatten() {
++                        for s in [0, 32] {
++                            if nan32((*h >> s) as u32) {
++                                *h = if len == 1 { *h | 0x40_0000 << s } else { *h & !(0xffff_ffff << s) | 0x3f80_0000 << s };
++                            }
++                        }
++                    }
++                }
 +                let mut cpu = vec![0u64; 512];
 +                let base = cpu.as_mut_ptr() as *mut u8;
 +                let mut mem = m.mem.clone();
@@ -4440,16 +4720,29 @@ index 0000000..7b16492
 +                    (base.add(abi::OFF_BUDGET) as *mut u32).write_unaligned(1 << 30);
 +                }
 +                kirikae_rt::cpu::host_flush(fpcr & 1 << 24 != 0);
-+                ptrs[k](cpu.as_mut_ptr());
++                ptrs[k](cpu.as_mut_ptr().wrapping_add(abi::CPU_BIAS / 8));
 +                kirikae_rt::cpu::host_flush(false);
 +                let mut want = Model { x: m.x, sp: m.sp, v: m.v, fpcr, mem: m.mem.clone() };
++                let mut nans = has_nan(&want.v);
 +                for (_, insn) in *seq {
 +                    want.exec(insn);
++                    nans |= has_nan(&want.v);
++                }
++                if nan_bits_differ {
++                    if len > 1 && nans {
++                        continue;
++                    }
++                    fast_runs += 1;
 +                }
 +                let got_v: Vec<[u64; 2]> =
 +                    (0..32).map(|i| unsafe { (base.add(abi::OFF_V + 16 * i) as *const [u64; 2]).read_unaligned() }).collect();
 +                let got_x: Vec<u64> = (0..31).map(|i| unsafe { (base.add(abi::OFF_X + 8 * i) as *const u64).read_unaligned() }).collect();
-+                if got_v != want.v || got_x[..30] != want.x[..30] || mem != want.mem {
++                let same_v = if nan_bits_differ {
++                    got_v.iter().flatten().zip(want.v.iter().flatten()).all(|(&a, &b)| same_numbers(a, b))
++                } else {
++                    got_v == want.v
++                };
++                if !same_v || got_x[..30] != want.x[..30] || mem != want.mem {
 +                    let bad: Vec<_> = (0..32).filter(|&i| got_v[i] != want.v[i]).map(|i| (i, got_v[i], want.v[i])).collect();
 +                    let w: Vec<String> = seq.iter().map(|(w, _)| format!("{w:08x}")).collect();
 +                    failures.push(format!("{w:?} mode {fast} fpcr {fpcr:#x}: v {bad:x?} x-ok {} mem-ok {}", got_x[..30] == want.x[..30], mem == want.mem));
@@ -4457,60 +4750,101 @@ index 0000000..7b16492
 +            }
 +        }
 +    }
++    assert!(fast_runs > sequences.len() / 2, "only {fast_runs} runs of the fast mode");
 +    let n = failures.len();
 +    failures.truncate(30);
 +    assert!(n == 0, "{n} mismatches over {} words:\n{}", insns.len(), failures.join("\n"));
 +}
 diff --git a/crates/rt/src/abi.rs b/crates/rt/src/abi.rs
-index b6ae9dd..110505e 100644
+index b6ae9dd..561bb02 100644
 --- a/crates/rt/src/abi.rs
 +++ b/crates/rt/src/abi.rs
-@@ -4,8 +4,25 @@ use kirikae_a64::{Op, SysReg};
+@@ -4,7 +4,66 @@ use kirikae_a64::{Op, SysReg};
  
  use crate::cpu::Cpu;
  
+-pub type GuestFn = extern "C" fn(&mut Cpu);
 +/// Compiled guest code. On x86-64 it uses the System V convention on every
 +/// OS: unlike Windows x64 it saves no vector registers, and guest code calls
 +/// guest code far more often than anything else.
 +#[cfg(target_arch = "x86_64")]
-+pub type GuestFn = extern "sysv64" fn(&mut Cpu);
++pub type GuestFn = extern "sysv64" fn(CpuPtr);
 +#[cfg(not(target_arch = "x86_64"))]
- pub type GuestFn = extern "C" fn(&mut Cpu);
- 
++pub type GuestFn = extern "C" fn(CpuPtr);
++
++/// Compiled code gets the CPU state's address plus this: the general
++/// registers are then within a signed byte of it, which makes instructions
++/// that access them three bytes shorter.
++pub const CPU_BIAS: usize = 0x80;
++const _: () = assert!(OFF_X == 0 && OFF_SP + 8 == 2 * CPU_BIAS);
++
++/// The CPU state as compiled code gets it.
++#[repr(transparent)]
++pub struct CpuPtr(*mut u8);
++
++impl CpuPtr {
++    pub fn new(c: &mut Cpu) -> CpuPtr {
++        CpuPtr((c as *mut Cpu).cast::<u8>().wrapping_add(CPU_BIAS))
++    }
++
++    /// # Safety
++    /// The state must be alive and not otherwise in use.
++    pub unsafe fn get<'a>(self) -> &'a mut Cpu {
++        // SAFETY: made by `new` (or the same sum in compiled code).
++        unsafe { &mut *self.0.wrapping_sub(CPU_BIAS).cast::<Cpu>() }
++    }
++}
++
 +/// Defines a Rust function with the `GuestFn` convention.
 +#[macro_export]
 +macro_rules! guest_fn {
 +    ($(#[$m:meta])* $v:vis fn $name:ident($c:ident: &mut $cpu:ty) $body:block) => {
 +        #[cfg(target_arch = "x86_64")]
-+        $(#[$m])* $v extern "sysv64" fn $name($c: &mut $cpu) $body
++        $(#[$m])* $v extern "sysv64" fn $name(p: $crate::abi::CpuPtr) {
++            fn body($c: &mut $cpu) $body
++            // SAFETY: compiled code and the runtime pass the thread's own state.
++            body(unsafe { p.get() })
++        }
 +        #[cfg(not(target_arch = "x86_64"))]
-+        $(#[$m])* $v extern "C" fn $name($c: &mut $cpu) $body
++        $(#[$m])* $v extern "C" fn $name(p: $crate::abi::CpuPtr) {
++            fn body($c: &mut $cpu) $body
++            // SAFETY: as above.
++            body(unsafe { p.get() })
++        }
 +    };
 +}
 +
++/// An `Entry` for a plain Rust function.
++#[macro_export]
++macro_rules! guest_entry {
++    ($addr:expr, $f:path) => {{
++        $crate::guest_fn! {
++            fn entry(c: &mut $crate::Cpu) { $f(c) }
++        }
++        $crate::Entry { addr: $addr, func: entry }
++    }};
++}
+ 
  #[repr(C)]
  #[derive(Clone, Copy)]
- pub struct Entry {
-@@ -25,21 +42,60 @@ pub const OFF_EXCL_LO: usize = offset_of!(Cpu, excl_lo);
+@@ -25,21 +84,58 @@ pub const OFF_EXCL_LO: usize = offset_of!(Cpu, excl_lo);
  pub const OFF_EXCL_HI: usize = offset_of!(Cpu, excl_hi);
  pub const OFF_BUDGET: usize = Cpu::OFF_BUDGET;
  pub const OFF_MEM: usize = Cpu::OFF_MEM;
-+pub const OFF_CALL_SITES: usize = Cpu::OFF_CALL_SITES;
++pub const OFF_TPIDR: usize = offset_of!(Cpu, tpidr_el0);
++pub const OFF_TPIDRRO: usize = offset_of!(Cpu, tpidrro_el0);
++/// The table of compiled code for indirect calls: for guest address
++/// `LOAD_BASE + i`, the 32-bit word at byte `i` is the distance of its
++/// compiled function from `OFF_CODE_BASE`, or 0 if there is none or it was not
++/// called yet. `OFF_TARGETS_SIZE` is its size in bytes.
++pub const OFF_TARGETS: usize = Cpu::OFF_TARGETS;
++pub const OFF_TARGETS_SIZE: usize = Cpu::OFF_TARGETS_SIZE;
++pub const OFF_CODE_BASE: usize = Cpu::OFF_CODE_BASE;
 +/// Generated code turns a jump out of a function into a host call of the
 +/// target (a tail call) only while the host stack pointer is above the
 +/// address here; below it, it returns and lets the caller dispatch, so chains
 +/// of tail jumps cannot exhaust the host stack. `u64::MAX` disables them.
 +pub const OFF_TAIL_LIMIT: usize = Cpu::OFF_TAIL_LIMIT;
-+pub const OFF_ENTRIES_M1: usize = Cpu::OFF_ENTRIES_M1;
-+
-+/// Slots of the indirect call cache. A slot holds 1 + the index in the
-+/// compiled-function table of the last target called from the sites that
-+/// hash to it, or 0; generated code checks the entry's address before calling.
-+pub const CALL_SITES: usize = 1 << 20;
-+
-+pub fn call_site(addr: u64) -> u64 {
-+    (addr >> 2) & (CALL_SITES as u64 - 1)
-+}
  
  pub fn helpers() -> Vec<(&'static str, *const u8)> {
      vec![
@@ -4552,22 +4886,23 @@ index b6ae9dd..110505e 100644
  #[unsafe(no_mangle)]
  pub extern "C" fn kirikae_svc(c: &mut Cpu, imm: u32) {
      crate::horizon::svc(c, imm as u16);
-@@ -55,6 +111,20 @@ pub extern "C" fn kirikae_call_indirect(c: &mut Cpu, ret: u64) {
+@@ -55,6 +151,21 @@ pub extern "C" fn kirikae_call_indirect(c: &mut Cpu, ret: u64) {
      crate::process::call_indirect(c, ret);
  }
  
-+/// An indirect call whose site cache missed: call it as
-+/// `kirikae_call_indirect` and remember a compiled target in slot `site`.
++/// An indirect call to an address that is not in the table of compiled code:
++/// call it as `kirikae_call_indirect` and enter a compiled target there.
 +#[unsafe(no_mangle)]
-+pub extern "C" fn kirikae_call_site(c: &mut Cpu, ret: u64, site: u64) {
-+    crate::process::call_site(c, ret, site);
++pub extern "C" fn kirikae_call_site(c: &mut Cpu, ret: u64) {
++    crate::process::call_site(c, ret);
 +}
 +
-+/// A tail jump to `c.pc` whose site cache missed: if compiled code is there,
-+/// remember it in slot `site` and run it; otherwise return with `c.pc` as is.
++/// A tail jump to `c.pc`, which is not in the table of compiled code: if
++/// compiled code is there, enter it and run it; otherwise return with `c.pc`
++/// as is.
 +#[unsafe(no_mangle)]
-+pub extern "C" fn kirikae_tail_site(c: &mut Cpu, site: u64) {
-+    crate::process::tail_site(c, site);
++pub extern "C" fn kirikae_tail_site(c: &mut Cpu) {
++    crate::process::tail_site(c);
 +}
 +
  #[unsafe(no_mangle)]
@@ -4732,7 +5067,7 @@ index 8203893..4ded0e1 100644
              if let Some(entry) = st.waiters.iter_mut().find(|e| e.id == w.id) {
                  entry.kind = WaitKind::Mutex;
 diff --git a/crates/rt/src/cpu.rs b/crates/rt/src/cpu.rs
-index 163e36c..ccb983a 100644
+index 163e36c..b2745e2 100644
 --- a/crates/rt/src/cpu.rs
 +++ b/crates/rt/src/cpu.rs
 @@ -24,8 +24,15 @@ pub struct Cpu {
@@ -4744,26 +5079,27 @@ index 163e36c..ccb983a 100644
 +    tail_limit: u64,
      pub(crate) sched_seen: u64,
      mem: *mut u8,
-+    /// Per-call-site caches of indirect call targets (`abi::CALL_SITES`)
-+    /// and the compiled-function table less one entry, for generated code.
-+    call_sites: *const std::sync::atomic::AtomicU32,
-+    entries_m1: *const crate::abi::Entry,
++    /// For indirect calls in generated code; see `abi::OFF_TARGETS`.
++    targets: *const std::sync::atomic::AtomicU32,
++    targets_size: u64,
++    code_base: u64,
      pub(crate) process: &'static Process,
      pub thread: Arc<KThread>,
  }
-@@ -62,8 +69,11 @@ impl Cpu {
+@@ -62,8 +69,12 @@ impl Cpu {
              excl_hi: 0,
              halted: false,
              budget: crate::sched::POLL_INTERVAL,
 +            tail_limit: u64::MAX,
              sched_seen: 0,
              mem: process.memory.base(),
-+            call_sites: process.call_sites.as_ptr(),
-+            entries_m1: process.entries().as_ptr().wrapping_sub(1),
++            targets: process.targets.slots.as_ptr(),
++            targets_size: 4 * process.targets.slots.len() as u64,
++            code_base: process.targets.code_base,
              process,
              thread,
          }
-@@ -71,8 +81,9 @@ impl Cpu {
+@@ -71,8 +82,9 @@ impl Cpu {
  
      #[inline(always)]
      fn host(&self, addr: u64) -> *mut u8 {
@@ -4775,7 +5111,7 @@ index 163e36c..ccb983a 100644
      }
  
      accessors! {
-@@ -174,7 +185,10 @@ impl Cpu {
+@@ -174,7 +186,10 @@ impl Cpu {
      pub fn set_sysreg(&mut self, r: SysReg, value: u64) {
          match r {
              SysReg::TpidrEl0 => self.tpidr_el0 = value,
@@ -4787,17 +5123,18 @@ index 163e36c..ccb983a 100644
              SysReg::Fpsr => self.fpsr = value,
              _ => {}
          }
-@@ -182,6 +196,9 @@ impl Cpu {
+@@ -182,6 +197,10 @@ impl Cpu {
  
      pub(crate) const OFF_BUDGET: usize = std::mem::offset_of!(Cpu, budget);
      pub(crate) const OFF_MEM: usize = std::mem::offset_of!(Cpu, mem);
 +    pub(crate) const OFF_TAIL_LIMIT: usize = std::mem::offset_of!(Cpu, tail_limit);
-+    pub(crate) const OFF_CALL_SITES: usize = std::mem::offset_of!(Cpu, call_sites);
-+    pub(crate) const OFF_ENTRIES_M1: usize = std::mem::offset_of!(Cpu, entries_m1);
++    pub(crate) const OFF_TARGETS: usize = std::mem::offset_of!(Cpu, targets);
++    pub(crate) const OFF_TARGETS_SIZE: usize = std::mem::offset_of!(Cpu, targets_size);
++    pub(crate) const OFF_CODE_BASE: usize = std::mem::offset_of!(Cpu, code_base);
  
      pub(crate) fn refill_budget(&mut self) {
          self.budget = crate::sched::POLL_INTERVAL;
-@@ -202,6 +219,13 @@ impl Cpu {
+@@ -202,6 +221,13 @@ impl Cpu {
          self.pc = HALT_PC;
      }
  
@@ -4811,7 +5148,7 @@ index 163e36c..ccb983a 100644
      pub fn process(&self) -> &'static Process {
          self.process
      }
-@@ -243,3 +267,48 @@ unsafe fn cas128(p: *mut u8, old: [u64; 2], new: [u64; 2]) -> bool {
+@@ -243,3 +269,48 @@ unsafe fn cas128(p: *mut u8, old: [u64; 2], new: [u64; 2]) -> bool {
      }
      true
  }
@@ -6097,7 +6434,7 @@ index 69e549f..bc4963e 100644
          let v = unsafe { self.device.create_sampler(&info, None).unwrap() };
          self.samplers.insert(*s, v);
 diff --git a/crates/rt/src/hle.rs b/crates/rt/src/hle.rs
-index a2039c8..21cb93f 100644
+index a2039c8..8eb1255 100644
 --- a/crates/rt/src/hle.rs
 +++ b/crates/rt/src/hle.rs
 @@ -45,7 +45,8 @@ impl Table {
@@ -6118,6 +6455,15 @@ index a2039c8..21cb93f 100644
  
  pub fn call_guest(c: &mut Cpu, addr: u64, compiled: bool) {
      let (lr, sp) = (c.x[30], c.sp);
+@@ -62,7 +64,7 @@ pub fn call_guest(c: &mut Cpu, addr: u64, compiled: bool) {
+     c.pc = addr;
+     if compiled {
+         match c.process().lookup_compiled(addr) {
+-            Some(f) => f(c),
++            Some(f) => f(crate::abi::CpuPtr::new(c)),
+             None => c.process().warn_once(format!("hle: no recompiled function at {addr:#x} to call")),
+         }
+     }
 diff --git a/crates/rt/src/horizon.rs b/crates/rt/src/horizon.rs
 index fa7a372..c34b2bb 100644
 --- a/crates/rt/src/horizon.rs
@@ -7030,10 +7376,10 @@ index dfbdad6..a5f5612 100644
      fn physical_memory_fills_gaps_and_merges() {
          let m = GuestMemory::new().unwrap();
 diff --git a/crates/rt/src/process.rs b/crates/rt/src/process.rs
-index d3fadc8..2a4d28e 100644
+index d3fadc8..d066a23 100644
 --- a/crates/rt/src/process.rs
 +++ b/crates/rt/src/process.rs
-@@ -8,16 +8,17 @@ use kirikae_a64::Insn;
+@@ -8,16 +8,18 @@ use kirikae_a64::Insn;
  use kirikae_loader::{Executable, Module, LOAD_BASE};
  
  use crate::cpu::Cpu;
@@ -7042,6 +7388,7 @@ index d3fadc8..2a4d28e 100644
  use crate::kernel::{KObject, KThread};
  use crate::mem::{perm, state, GuestMemory, PAGE};
  
++use crate::abi::CpuPtr;
  pub use crate::abi::{Entry, GuestFn};
  
  pub const DEFAULT_STACK_SIZE: u64 = 0x10_0000;
@@ -7054,15 +7401,57 @@ index d3fadc8..2a4d28e 100644
  
  #[derive(Default)]
  pub struct Stats {
-@@ -86,6 +87,7 @@ pub struct Process {
+@@ -72,6 +74,41 @@ impl Stats {
+     }
+ }
+ 
++/// The table of compiled code for indirect calls (`abi::OFF_TARGETS`).
++/// Filled as functions are called, so only the pages in use take memory.
++pub(crate) struct Targets {
++    pub slots: Box<[AtomicU32]>,
++    pub code_base: u64,
++}
++
++impl Targets {
++    /// Guest code further than this above `LOAD_BASE` is not in the table.
++    const MAX_SPAN: u64 = 1 << 28;
++
++    fn new(entries: &[Entry]) -> Targets {
++        let host = |e: &Entry| e.func as usize as u64;
++        let (low, high) = (entries.iter().map(host).min().unwrap_or(1), entries.iter().map(host).max().unwrap_or(1));
++        let code_base = low - 1;
++        let first = entries.first().map_or(0, |e| e.addr);
++        let span = match entries.last() {
++            Some(last) if first >= LOAD_BASE && high - code_base <= u32::MAX as u64 => (last.addr - LOAD_BASE + 4).min(Self::MAX_SPAN),
++            _ => 0,
++        };
++        // Zeroed pages straight from the system, not touched until used.
++        let slots = Box::into_raw(vec![0u32; (span / 4) as usize].into_boxed_slice());
++        // SAFETY: `AtomicU32` has the layout of `u32`.
++        Targets { slots: unsafe { Box::from_raw(slots as *mut [AtomicU32]) }, code_base }
++    }
++
++    fn enter(&self, e: &Entry) {
++        if let Some(i) = e.addr.checked_sub(LOAD_BASE)
++            && let Some(slot) = self.slots.get((i / 4) as usize)
++        {
++            slot.store((e.func as usize as u64 - self.code_base) as u32, Ordering::Relaxed);
++        }
++    }
++}
++
+ enum Sink {
+     Stdout,
+     Capture(Vec<u8>),
+@@ -86,6 +123,7 @@ pub struct Process {
      stack_size: u64,
      entries: &'static [Entry],
      lookup_cache: Box<[AtomicU32]>,
-+    pub(crate) call_sites: Box<[AtomicU32]>,
++    pub(crate) targets: Targets,
      pub(crate) interp_cache: std::sync::RwLock<HashMap<u64, Arc<Insn>>>,
      pub(crate) heap: Mutex<u64>,
      pub(crate) physical: AtomicU64,
-@@ -123,6 +125,36 @@ impl Process {
+@@ -123,6 +161,32 @@ impl Process {
          Some(self.entries[i].func)
      }
  
@@ -7075,10 +7464,6 @@ index d3fadc8..2a4d28e 100644
 +        }
 +        let e = &self.entries[i as usize - 1];
 +        (e.addr == pc).then_some(e.func)
-+    }
-+
-+    pub(crate) fn entries(&self) -> &'static [Entry] {
-+        self.entries
 +    }
 +
 +    /// The index in `entries` of compiled code at `pc` (not HLE).
@@ -7099,7 +7484,7 @@ index d3fadc8..2a4d28e 100644
      pub fn lookup_compiled(&self, pc: u64) -> Option<GuestFn> {
          let i = self.entries.binary_search_by_key(&pc, |e| e.addr).ok()?;
          Some(self.entries[i].func)
-@@ -296,12 +328,13 @@ fn start_stats(p: &'static Process) {
+@@ -296,12 +360,13 @@ fn start_stats(p: &'static Process) {
                      eprintln!("kirikae:         µs per draw: {}; crops {} of {} calls copied, {} crop images made", parts.join(", "), r.crop_copies, r.crop_calls, r.crop_images);
                  }
                  eprintln!(
@@ -7114,7 +7499,16 @@ index d3fadc8..2a4d28e 100644
                      r.patches,
                      r.ring_bytes >> 20,
                      r.cbuf_bytes >> 20,
-@@ -453,9 +486,52 @@ pub fn run_until(c: &mut Cpu, stop_pc: u64, stop_sp: u64) {
+@@ -426,7 +491,7 @@ pub fn run_until(c: &mut Cpu, stop_pc: u64, stop_sp: u64) {
+                     crate::prof::set(crate::prof::Cat::Native);
+                 }
+                 let ret = c.x[30];
+-                f(c);
++                f(CpuPtr::new(c));
+                 entering = c.pc != ret;
+             }
+             None => {
+@@ -453,9 +518,52 @@ pub fn run_until(c: &mut Cpu, stop_pc: u64, stop_sp: u64) {
  #[inline(never)]
  pub fn call_indirect(c: &mut Cpu, ret: u64) {
      let sp = c.sp;
@@ -7124,25 +7518,7 @@ index d3fadc8..2a4d28e 100644
 +        let p = c.process();
 +        if let Some(f) = p.lookup_compiled_cached(c.pc) {
 +            p.stats.count_native();
-+            f(c);
-+            if c.halted || (c.pc == ret && c.sp >= sp) {
-+                return;
-+            }
-+        }
-+    }
-+    run_until(c, ret, sp);
-+}
-+
-+/// `call_indirect` from a generated call site whose cache missed.
-+#[inline(never)]
-+pub fn call_site(c: &mut Cpu, ret: u64, site: u64) {
-+    let sp = c.sp;
-+    if !crate::prof::on() && !c.halted {
-+        let p = c.process();
-+        if let Some(i) = p.compiled_index(c.pc) {
-+            p.call_sites[site as usize].store(i as u32 + 1, Ordering::Relaxed);
-+            p.stats.count_native();
-+            (p.entries[i].func)(c);
++            f(CpuPtr::new(c));
 +            if c.halted || (c.pc == ret && c.sp >= sp) {
 +                return;
 +            }
@@ -7151,23 +7527,41 @@ index d3fadc8..2a4d28e 100644
      run_until(c, ret, sp);
  }
  
++/// See `abi::kirikae_call_site`.
++#[inline(never)]
++pub fn call_site(c: &mut Cpu, ret: u64) {
++    let sp = c.sp;
++    if !crate::prof::on() && !c.halted {
++        let p = c.process();
++        if let Some(i) = p.compiled_index(c.pc) {
++            p.targets.enter(&p.entries[i]);
++            p.stats.count_native();
++            (p.entries[i].func)(CpuPtr::new(c));
++            if c.halted || (c.pc == ret && c.sp >= sp) {
++                return;
++            }
++        }
++    }
++    run_until(c, ret, sp);
++}
++
 +/// See `abi::kirikae_tail_site`.
-+pub fn tail_site(c: &mut Cpu, site: u64) {
++pub fn tail_site(c: &mut Cpu) {
 +    if crate::prof::on() || c.halted {
 +        return;
 +    }
 +    let p = c.process();
 +    if let Some(i) = p.compiled_index(c.pc) {
-+        p.call_sites[site as usize].store(i as u32 + 1, Ordering::Relaxed);
++        p.targets.enter(&p.entries[i]);
 +        p.stats.count_native();
-+        (p.entries[i].func)(c);
++        (p.entries[i].func)(CpuPtr::new(c));
 +    }
 +}
 +
  pub struct RunOptions {
      pub capture_output: bool,
  }
-@@ -494,13 +570,18 @@ pub fn run_executable(exe: &Executable, entries: &'static [Entry], opts: RunOpti
+@@ -494,13 +602,18 @@ pub fn run_executable(exe: &Executable, entries: &'static [Entry], opts: RunOpti
      if !entries.windows(2).all(|w| w[0].addr < w[1].addr) {
          return Err("the recompiled function table is not sorted".into());
      }
@@ -7189,11 +7583,11 @@ index d3fadc8..2a4d28e 100644
  
      let process: &'static Process = Box::leak(Box::new(Process {
          memory,
-@@ -515,13 +596,14 @@ pub fn run_executable(exe: &Executable, entries: &'static [Entry], opts: RunOpti
+@@ -515,13 +628,14 @@ pub fn run_executable(exe: &Executable, entries: &'static [Entry], opts: RunOpti
          stack_size,
          entries,
          lookup_cache: (0..LOOKUP_SLOTS).map(|_| AtomicU32::new(0)).collect(),
-+        call_sites: (0..crate::abi::CALL_SITES).map(|_| AtomicU32::new(0)).collect(),
++        targets: Targets::new(entries),
          interp_cache: std::sync::RwLock::new(HashMap::new()),
          heap: Mutex::new(0),
          physical: AtomicU64::new(0),
@@ -7205,7 +7599,7 @@ index d3fadc8..2a4d28e 100644
          exception_context: std::sync::OnceLock::new(),
          gpu: Default::default(),
          hle: Default::default(),
-@@ -540,8 +622,11 @@ pub fn run_executable(exe: &Executable, entries: &'static [Entry], opts: RunOpti
+@@ -540,8 +654,11 @@ pub fn run_executable(exe: &Executable, entries: &'static [Entry], opts: RunOpti
          start: Instant::now(),
      }));
  
@@ -7219,7 +7613,7 @@ index d3fadc8..2a4d28e 100644
          start_stats(process);
      }
      crate::nvn::install(process);
-@@ -625,3 +710,4 @@ pub fn program_main(package: &'static [u8], entries: &'static [Entry]) -> ! {
+@@ -625,3 +742,4 @@ pub fn program_main(package: &'static [u8], entries: &'static [Entry]) -> ! {
          }
      }
  }

@@ -220,3 +220,34 @@ Same test as on 2026-12-12 (60-70 s of roaming and grabbing, 1x, 60 fps mode), t
 
 With the old build (803aab3) right next to the new one on the same busy PC, 9-1 went from 49.3 fps (60 % late frames) to 58.2-58.9 fps (5-11 %).
 - Linux (WSL, software Vulkan): builds, all recompiler and runtime tests pass, 25 of 25 starts show a frame.
+
+### Shorter recompiled code (2026-12-13)
+The late frames in 9-1 are plain main-thread work, spread over about 2400 functions with no hot spot. What they shared was code size: the x86 code of the hottest functions was about 17 times the size of the guest code. Four changes, all in the recompiler and runtime:
+
+- `--fp fast` no longer checks every float result for NaN. The result is NaN in the same cases as on the Switch, but the sign and payload bits of the NaN can differ. `--fp exact` still keeps every bit.
+- Calls between recompiled functions are near calls (5 bytes instead of 13), and no longer write the guest pc first.
+- Compiled code gets the CPU state pointer plus 0x80, so x0-x30 and sp are reached with one-byte offsets.
+- Indirect calls look the target up in one table indexed by guest address (`abi::OFF_TARGETS`), instead of a cache per call site with an address check. TPIDR reads are inline.
+
+`game.exe` went from 432 to 353 MB, the 500 hottest functions from 3978 to 2416 KB.
+
+60 fps mode, 70 s of roaming, old build (f9d2f21) and new build in turns on the same PC:
+
+| Level | frames >= 18 ms before | after |
+|---|---|---|
+| 9-1 | 22.3, 23.3, 16.4 % | 6.6, 2.5, 11.6 % |
+| 9-1, average fps | 56.7, 55.8, 57.7 | 59.1, 59.8, 58.7 |
+| 7-C | 2.1, 1.4 % | 0.5, 1.5 % |
+
+One 7-C run of each build is left out: the scripted player went back to the lobby and the level loaded again (a 2.7 s frame). 9-1 is better but still not locked to 60 on this laptop.
+
+- Standing still without the limit the gain is smaller, 3-7 %, with large differences between rounds. The laptop is power limited, so the clock moves with everything else that runs.
+- Tried without gain: ranking the hot list again with the roaming samples (+0.6 +- 2.7 %).
+- Not tried: leaving out stores of registers that no caller reads. Register stores are about 5 % of the hot instructions, so it could give 1-2 % for a whole-program analysis.
+
+### Characters' arms: the wrong buffer in the skinning shader (2026-12-13)
+Every character had its arms stretched out to the sides, with sawtooth edges (reported by the user from the pictures). The game's only compute shader skins the meshes: each vertex blends up to four bone matrices. The bone matrices and weights in guest memory were right, the result was not.
+
+Cause: guest shaders load from plain GPU addresses, and the translator must find out which buffer an address belongs to. `storage_source` in `crates/maxwell/src/translate.rs` walks back through the instructions that made the address. For a register copy (`MOV`) it also followed the first operand, which MOV does not have: the field is encoded as 0, so the search went on with whatever R0 held, here an address in the vertex buffer. Loads of some matrix elements then read the wrong buffer. The search now skips that field, and stops at loaded data, which is never part of an address's base.
+
+Test: `a_copied_address_keeps_its_storage_buffer`. How it was found: dump the inputs of one dispatch, compute the skinning in Python, and compare it with what the GPU wrote.
