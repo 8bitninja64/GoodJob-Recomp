@@ -773,6 +773,37 @@ index 7af80c6..2970e2e 100644
      let started = std::time::Instant::now();
      let report = build(&source, &opts)?;
      println!(
+diff --git a/crates/kirikae/tests/end_to_end.rs b/crates/kirikae/tests/end_to_end.rs
+index 2f05738..da59b6b 100644
+--- a/crates/kirikae/tests/end_to_end.rs
++++ b/crates/kirikae/tests/end_to_end.rs
+@@ -3,7 +3,7 @@ use std::process::{Command, Output};
+ 
+ use kirikae_loader::Source;
+ use kirikae_recomp::project::{build, Backend, BuildOptions, BuildReport};
+-use kirikae_testkit::{hello_nro, parallel_threads_nro, threads_nro, HELLO_EXPECTED, THREADS_EXPECTED};
++use kirikae_testkit::{hello_nro, parallel_threads_nro, semaphore_nro, threads_nro, HELLO_EXPECTED, SEMAPHORE_EXPECTED, THREADS_EXPECTED};
+ 
+ fn out_dir(name: &str) -> PathBuf {
+     let dir = std::env::temp_dir().join(format!("kirikae-e2e-{name}-{}", std::process::id()));
+@@ -65,6 +65,17 @@ fn check_parallel_threads(backend: Backend, fast_regs: bool, name: &str) {
+     let _ = std::fs::remove_dir_all(report.executable.parent().unwrap());
+ }
+ 
++#[test]
++fn cranelift_semaphore() {
++    let (report, run) = build_and_run(&semaphore_nro(), "semaphore-clif-fast", Backend::Cranelift, true);
++    assert_eq!(String::from_utf8_lossy(&run.stdout), SEMAPHORE_EXPECTED);
++    for i in 0..30 {
++        let run = run_built(&report, &[("KIRIKAE_LOCK_HANDOFF", if i % 3 == 0 { "1" } else { "0" })]);
++        assert_eq!(String::from_utf8_lossy(&run.stdout), SEMAPHORE_EXPECTED);
++    }
++    let _ = std::fs::remove_dir_all(report.executable.parent().unwrap());
++}
++
+ #[test]
+ fn rust_backend_parallel_threads() {
+     check_parallel_threads(Backend::Rust, false, "pthreads-rust");
 diff --git a/crates/maxwell/src/translate.rs b/crates/maxwell/src/translate.rs
 index c014160..c2f7760 100644
 --- a/crates/maxwell/src/translate.rs
@@ -4542,6 +4573,164 @@ index b6ae9dd..110505e 100644
  #[unsafe(no_mangle)]
  pub extern "C" fn kirikae_poll_slow(c: &mut Cpu) -> u32 {
      c.refill_budget();
+diff --git a/crates/rt/src/arbiter.rs b/crates/rt/src/arbiter.rs
+index 8203893..4ded0e1 100644
+--- a/crates/rt/src/arbiter.rs
++++ b/crates/rt/src/arbiter.rs
+@@ -1,6 +1,8 @@
++use std::cell::Cell;
+ use std::collections::HashMap;
+ use std::sync::atomic::Ordering;
+ use std::sync::Arc;
++use std::time::{Duration, Instant};
+ 
+ use crate::cpu::Cpu;
+ use crate::horizon::{ok, RESULT_INVALID_STATE, RESULT_TIMED_OUT};
+@@ -13,10 +15,42 @@ fn priority(c: &Cpu) -> i32 {
+     c.thread.priority.load(Ordering::Relaxed)
+ }
+ 
++/// Result for a condition variable waiter woken with its mutex free: it has to
++/// take the mutex before the call returns.
++const RELOCK: u64 = u64::MAX;
++
++thread_local! {
++    /// The mutex this thread was last woken for without getting it, and when.
++    static MISSED: Cell<Option<(u64, Instant)>> = const { Cell::new(None) };
++}
++
++/// A thread that comes back for a mutex this soon after being woken for it
++/// lost it to another thread; the next release hands it over.
++const MISSED_FOR: Duration = Duration::from_micros(200);
++
++/// `KIRIKAE_LOCK_HANDOFF=1` always makes the first waiter the owner on release,
++/// as Horizon does.
++fn always_hand_over() -> bool {
++    crate::env_var!("KIRIKAE_LOCK_HANDOFF").is_some_and(|v| v == "1")
++}
++
++/// Horizon makes the first waiter the owner. Here waking a thread takes far
++/// longer than guest mutexes are held, and meanwhile every other thread would
++/// queue up behind a sleeping owner: a thread that signals a semaphore twice
++/// would wait for the thread it just woke. So the mutex becomes free and its
++/// waiters are woken to take it. ArbitrateLock's callers check the owner and
++/// try again; condition variable waiters take it in `relock`. A waiter that
++/// missed it once is handed the mutex, so none starves.
+ fn unlock_mutex(c: &Cpu, st: &mut SyncState, addr: u64) {
+     let queue = st.queue(WaitKind::Mutex, addr);
+-    match queue.first() {
+-        None => c.st32(addr, 0),
++    let next = queue.iter().find(|w| w.hand_over).or(if always_hand_over() { queue.first() } else { None });
++    match next {
++        None => {
++            c.st32(addr, 0);
++            for w in &queue {
++                st.wake(w.id, if w.mutex != 0 { RELOCK } else { 0 });
++            }
++        }
+         Some(next) => {
+             let more = if queue.len() > 1 { HAS_WAITERS } else { 0 };
+             c.st32(addr, (next.tag | more) as u64);
+@@ -78,12 +112,20 @@ pub fn arbitrate_lock(c: &mut Cpu) {
+             return;
+         }
+         let id = st.add_waiter(WaitKind::Mutex, addr, 0, tag, priority(c));
++        if MISSED.take().is_some_and(|(a, at)| a == addr && at.elapsed() < MISSED_FOR) {
++            st.hand_over(id);
++        }
+         inherit(c, &mut st);
+         id
+     };
+     let what = || format!("ArbitrateLock({addr:#x}, owner {owner:#x}) from {}", p.describe(c.x[30]));
+     match sched::block(c, -1, what, |st| st.woken.remove(&id)) {
+-        Some(r) => c.x[0] = r,
++        Some(r) => {
++            if c.ld32(addr) as u32 & !HAS_WAITERS != tag {
++                MISSED.set(Some((addr, Instant::now())));
++            }
++            c.x[0] = r;
++        }
+         None => {
+             let mut st = p.sched.lock();
+             st.remove(id);
+@@ -105,6 +147,33 @@ pub fn arbitrate_unlock(c: &mut Cpu) {
+     ok(c);
+ }
+ 
++/// Ends WaitProcessWideKeyAtomic with result `r`, taking the mutex first if
++/// this thread was woken without it.
++fn end_key_wait(c: &mut Cpu, r: u64, mutex: u64, tag: u32) {
++    if r != RELOCK {
++        c.x[0] = r;
++        return;
++    }
++    let p = c.process();
++    let id = {
++        let mut st = p.sched.lock();
++        if c.update32(mutex, |word| Some(if word == 0 { tag } else { word | HAS_WAITERS })) == 0 {
++            drop(st);
++            ok(c);
++            return;
++        }
++        let id = st.add_waiter(WaitKind::Mutex, mutex, 0, tag, priority(c));
++        st.hand_over(id);
++        inherit(c, &mut st);
++        id
++    };
++    let what = || format!("WaitProcessWideKeyAtomic re-lock of {mutex:#x}");
++    match sched::block(c, -1, what, |st| st.woken.remove(&id)) {
++        Some(r) => c.x[0] = r,
++        None => c.halt(),
++    }
++}
++
+ pub fn wait_process_wide_key(c: &mut Cpu) {
+     let (mutex, key, tag, timeout) = (c.x[0], c.x[1], c.x[2] as u32, c.x[3] as i64);
+     let p = c.process();
+@@ -119,7 +188,7 @@ pub fn wait_process_wide_key(c: &mut Cpu) {
+     };
+     let what = || format!("WaitProcessWideKeyAtomic(cv {key:#x}, mutex {mutex:#x}) from {}", p.describe(c.x[30]));
+     if let Some(r) = sched::block(c, timeout, what, |st| st.woken.remove(&id)) {
+-        c.x[0] = r;
++        end_key_wait(c, r, mutex, tag);
+         return;
+     }
+     let still_cv = {
+@@ -133,7 +202,7 @@ pub fn wait_process_wide_key(c: &mut Cpu) {
+             None => match st.woken.remove(&id) {
+                 Some(r) => {
+                     drop(st);
+-                    c.x[0] = r;
++                    end_key_wait(c, r, mutex, tag);
+                     return;
+                 }
+                 None => true,
+@@ -146,7 +215,7 @@ pub fn wait_process_wide_key(c: &mut Cpu) {
+     }
+     let what = || format!("WaitProcessWideKeyAtomic re-lock of {mutex:#x}");
+     match sched::block(c, -1, what, |st| st.woken.remove(&id)) {
+-        Some(r) => c.x[0] = r,
++        Some(r) => end_key_wait(c, r, mutex, tag),
+         None => c.halt(),
+     }
+ }
+@@ -158,9 +227,14 @@ pub fn signal_process_wide_key(c: &mut Cpu) {
+     let queue = st.queue(WaitKind::CondVar, key);
+     let n = if count <= 0 { queue.len() } else { (count as usize).min(queue.len()) };
+     for w in &queue[..n] {
+-        let old = c.update32(w.mutex, |word| Some(if word == 0 { w.tag } else { word | HAS_WAITERS }));
++        let free = !always_hand_over();
++        let old = c.update32(w.mutex, |word| match word {
++            0 if free => None,
++            0 => Some(w.tag),
++            _ => Some(word | HAS_WAITERS),
++        });
+         if old == 0 {
+-            st.wake(w.id, 0);
++            st.wake(w.id, if free { RELOCK } else { 0 });
+         } else {
+             if let Some(entry) = st.waiters.iter_mut().find(|e| e.id == w.id) {
+                 entry.kind = WaitKind::Mutex;
 diff --git a/crates/rt/src/cpu.rs b/crates/rt/src/cpu.rs
 index 163e36c..ccb983a 100644
 --- a/crates/rt/src/cpu.rs
@@ -6978,7 +7167,7 @@ index e3ed99d..9d74536 100644
              *h.entry(word).or_default() += 1;
          }
 diff --git a/crates/rt/src/sched.rs b/crates/rt/src/sched.rs
-index 662e06b..9259552 100644
+index 662e06b..1358791 100644
 --- a/crates/rt/src/sched.rs
 +++ b/crates/rt/src/sched.rs
 @@ -12,11 +12,26 @@ pub const POLL_INTERVAL: u32 = 2048;
@@ -7058,7 +7247,38 @@ index 662e06b..9259552 100644
              r.running = true;
          }
          self.publish(&st);
-@@ -684,6 +709,7 @@ pub fn spawn(p: &'static Process, thread: Arc<KThread>, setup: impl FnOnce(&mut
+@@ -344,6 +369,8 @@ pub struct Waiter {
+     pub mutex: u64,
+     pub tag: u32,
+     pub priority: i32,
++    /// Must get the mutex itself on release, not just a chance to take it.
++    pub hand_over: bool,
+     cond: Arc<Condvar>,
+ }
+ 
+@@ -361,7 +388,7 @@ impl SyncState {
+     pub fn add_waiter(&mut self, kind: WaitKind, key: u64, mutex: u64, tag: u32, priority: i32) -> u64 {
+         self.next_id += 1;
+         let id = self.next_id;
+-        self.waiters.push(Waiter { id, kind, key, mutex, tag, priority, cond: my_cond() });
++        self.waiters.push(Waiter { id, kind, key, mutex, tag, priority, hand_over: false, cond: my_cond() });
+         id
+     }
+ 
+@@ -371,6 +398,12 @@ impl SyncState {
+         q
+     }
+ 
++    pub fn hand_over(&mut self, id: u64) {
++        if let Some(w) = self.waiters.iter_mut().find(|w| w.id == id) {
++            w.hand_over = true;
++        }
++    }
++
+     pub fn remove(&mut self, id: u64) -> Option<Waiter> {
+         let i = self.waiters.iter().position(|w| w.id == id)?;
+         Some(self.waiters.remove(i))
+@@ -684,6 +717,7 @@ pub fn spawn(p: &'static Process, thread: Arc<KThread>, setup: impl FnOnce(&mut
      std::thread::Builder::new().name(format!("guest-{}", thread.id)).stack_size(HOST_STACK).spawn(move || {
          p.sched.gil.acquire(&thread);
          let mut c = Cpu::new(p, thread.clone());
@@ -7066,7 +7286,7 @@ index 662e06b..9259552 100644
          c.x[30] = HALT_PC;
          c.tpidrro_el0 = thread.tls;
          setup(&mut c);
-@@ -738,7 +764,7 @@ mod tests {
+@@ -738,7 +772,7 @@ mod tests {
          let mut st = GilState::default();
          for t in threads {
              let seq = st.tick();
@@ -7075,7 +7295,7 @@ index 662e06b..9259552 100644
          }
          st
      }
-@@ -774,6 +800,16 @@ mod tests {
+@@ -774,6 +808,16 @@ mod tests {
          assert_eq!(chosen(&mut st), [Some(3), Some(2), Some(1), None]);
      }
  
@@ -8327,3 +8547,165 @@ index bbd6a31..13f7ee0 100644
  struct ParcelReader<'a> {
      payload: &'a [u8],
      pos: usize,
+diff --git a/crates/rt/tests/interpreter.rs b/crates/rt/tests/interpreter.rs
+index 7d9f052..81e561d 100644
+--- a/crates/rt/tests/interpreter.rs
++++ b/crates/rt/tests/interpreter.rs
+@@ -1,5 +1,5 @@
+ use kirikae_rt::{run, RunOptions};
+-use kirikae_testkit::{deadlock_nro, hello_nro, threads_nro, HELLO_EXPECTED, THREADS_EXPECTED};
++use kirikae_testkit::{deadlock_nro, hello_nro, semaphore_nro, threads_nro, HELLO_EXPECTED, SEMAPHORE_EXPECTED, THREADS_EXPECTED};
+ 
+ fn capture() -> RunOptions {
+     RunOptions { capture_output: true }
+@@ -23,6 +23,15 @@ fn threads_share_a_mutex() {
+     }
+ }
+ 
++#[test]
++fn semaphore_loses_no_wakeup() {
++    for _ in 0..5 {
++        let r = run(&semaphore_nro(), &[], capture()).unwrap();
++        assert_eq!(String::from_utf8_lossy(&r.output), SEMAPHORE_EXPECTED);
++        assert_eq!(r.exit_code, 0);
++    }
++}
++
+ #[test]
+ fn reports_deadlock() {
+     let r = run(&deadlock_nro(), &[], capture()).unwrap();
+diff --git a/crates/testkit/src/lib.rs b/crates/testkit/src/lib.rs
+index eecfdbd..fe22d1c 100644
+--- a/crates/testkit/src/lib.rs
++++ b/crates/testkit/src/lib.rs
+@@ -18,6 +18,10 @@ pub const THREAD_ITERATIONS: u32 = 200;
+ pub const THREAD_ATOMIC_ITERATIONS: u32 = 20000;
+ pub const THREADS_EXPECTED: &str = "threads: 40400\n";
+ 
++pub const SEMAPHORE_WORKERS: u32 = 3;
++pub const SEMAPHORE_ITERATIONS: u32 = 4000;
++pub const SEMAPHORE_EXPECTED: &str = "taken: 12000\n";
++
+ const SVC_EXIT_PROCESS: u32 = 0x07;
+ const SVC_CREATE_THREAD: u32 = 0x08;
+ const SVC_START_THREAD: u32 = 0x09;
+@@ -26,6 +30,8 @@ const SVC_SLEEP_THREAD: u32 = 0x0b;
+ const SVC_WAIT_SYNCHRONIZATION: u32 = 0x18;
+ const SVC_ARBITRATE_LOCK: u32 = 0x1a;
+ const SVC_ARBITRATE_UNLOCK: u32 = 0x1b;
++const SVC_WAIT_PROCESS_WIDE_KEY: u32 = 0x1c;
++const SVC_SIGNAL_PROCESS_WIDE_KEY: u32 = 0x1d;
+ const SVC_OUTPUT_DEBUG_STRING: u32 = 0x27;
+ const SVC_WAIT_FOR_ADDRESS: u32 = 0x34;
+ const SVC_SIGNAL_TO_ADDRESS: u32 = 0x35;
+@@ -317,6 +323,110 @@ fn threads_program(cores: Option<[u32; 2]>) -> Vec<u8> {
+     p.finish(0x9000)
+ }
+ 
++/// A semaphore made of a mutex and a condition variable, as the SDK makes it:
++/// the main thread releases it as often as the workers take it, waking one or
++/// all of them, and the workers wait with and without a timeout. A lost
++/// wake-up leaves every thread waiting; a worker that returns from a wait
++/// without the mutex adds 100000 to the number printed.
++pub fn semaphore_nro() -> Vec<u8> {
++    const HAS_WAITERS: (u32, u32) = (2, 0);
++    const OWNER_MASK: (u32, u32) = (1, 30);
++    const MAIN_HANDLE: u64 = 0x1_0001;
++    let data = LOAD_BASE + DATA as u64;
++    let mut p = Program::new();
++    let label = p.string("msg_taken", b"taken: ");
++    for (i, name) in ["mutex", "key", "count", "taken", "done", "slot0", "slot1", "slot2"].iter().enumerate() {
++        p.a.define(name, data + 8 * i as u64);
++    }
++    for k in 0..SEMAPHORE_WORKERS as u64 {
++        p.a.define(&format!("stack{k}_top"), BSS + 0x5000 + 0x4000 * k);
++    }
++
++    let a = &mut p.a;
++    a.label("start");
++    for k in 0..SEMAPHORE_WORKERS {
++        a.addr_of(1, "worker").addr_of(2, &format!("slot{k}")).addr_of(3, &format!("stack{k}_top"));
++        a.emit(asm::movz(true, 4, 44, 0)).emit(asm::movz(true, 5, 1 + k, 0)).emit(asm::svc(SVC_CREATE_THREAD));
++        a.addr_of(9, &format!("slot{k}")).emit(asm::ldst_uimm(2, 0, 1, 9, 0));
++        a.emit(asm::mov_reg(0, 1)).emit(asm::svc(SVC_START_THREAD));
++    }
++    a.addr_of(20, "mutex").addr_of(21, "key").mov_imm(19, MAIN_HANDLE);
++    a.mov_imm(22, (SEMAPHORE_WORKERS * SEMAPHORE_ITERATIONS) as u64);
++    a.label("release");
++    a.bl_to("lock");
++    a.emit(asm::ldst_uimm(2, 1, 9, 20, 16)).emit(asm::add_imm(9, 9, 1)).emit(asm::ldst_uimm(2, 0, 9, 20, 16));
++    a.emit(asm::ldst_uimm(2, 1, 9, 21, 0)).cbz_to(9, "no_waiter");
++    a.emit(asm::mov_reg(0, 21)).emit(asm::movz(true, 1, 1, 0)).tbz_to(22, 0, "signal");
++    a.emit(asm::movn(true, 1, 0, 0));
++    a.label("signal");
++    a.emit(asm::svc(SVC_SIGNAL_PROCESS_WIDE_KEY));
++    a.label("no_waiter");
++    a.bl_to("unlock");
++    a.emit(asm::subs_imm(22, 22, 1)).bcond_to(cond::NE, "release");
++    a.addr_of(23, "done");
++    a.label("wait_done");
++    a.emit(asm::ldst_uimm(2, 1, 9, 23, 0));
++    a.emit(asm::cmp_imm(9, SEMAPHORE_WORKERS)).bcond_to(cond::EQ, "all_done");
++    a.emit(asm::mov_reg(0, 23)).emit(asm::movz(true, 1, 0, 0)).emit(asm::movz(true, 2, SEMAPHORE_WORKERS, 0)).emit(asm::movn(true, 3, 0, 0));
++    a.emit(asm::svc(SVC_WAIT_FOR_ADDRESS));
++    a.b_to("wait_done");
++    a.label("all_done");
++    p.print("msg_taken", label);
++    let a = &mut p.a;
++    a.addr_of(9, "taken").emit(asm::ldst_uimm(2, 1, 0, 9, 0)).bl_to("print_u64");
++    a.emit(asm::svc(SVC_EXIT_PROCESS));
++    p.emit_print_u64();
++
++    let a = &mut p.a;
++    a.label("worker");
++    a.emit(asm::ldst_uimm(2, 1, 19, 0, 0));
++    a.addr_of(20, "mutex").addr_of(21, "key").addr_of(23, "done").mov_imm(22, SEMAPHORE_ITERATIONS as u64);
++    a.label("take");
++    a.bl_to("lock");
++    a.label("check");
++    a.emit(asm::ldst_uimm(2, 1, 9, 20, 16)).cbnz_to(9, "available");
++    a.emit(asm::movn(true, 3, 0, 0)).tbz_to(22, 0, "wait").mov_imm(3, 20_000);
++    a.label("wait");
++    a.emit(asm::mov_reg(0, 20)).emit(asm::mov_reg(1, 21)).emit(asm::mov_reg(2, 19)).emit(asm::svc(SVC_WAIT_PROCESS_WIDE_KEY));
++    a.cbnz_to(0, "take");
++    a.emit(asm::ldst_uimm(2, 1, 9, 20, 0));
++    a.emit(asm::logical_imm(false, 0, 9, 9, 0, OWNER_MASK.0, OWNER_MASK.1));
++    a.emit(asm::addsub_reg(false, true, true, XZR, 9, 19, 0, 0)).bcond_to(cond::EQ, "check");
++    a.mov_imm(10, 100_000).emit(asm::ldst_uimm(2, 1, 9, 20, 24)).emit(asm::add_reg(9, 9, 10)).emit(asm::ldst_uimm(2, 0, 9, 20, 24));
++    a.b_to("take");
++    a.label("available");
++    a.emit(asm::sub_imm(9, 9, 1)).emit(asm::ldst_uimm(2, 0, 9, 20, 16));
++    a.emit(asm::ldst_uimm(2, 1, 9, 20, 24)).emit(asm::add_imm(9, 9, 1)).emit(asm::ldst_uimm(2, 0, 9, 20, 24));
++    a.bl_to("unlock");
++    a.emit(asm::subs_imm(22, 22, 1)).bcond_to(cond::NE, "take");
++    a.label("bump_done");
++    a.emit(asm::ldaxr(false, 9, 23)).emit(asm::addsub_imm(false, false, false, 9, 9, 1, false));
++    a.emit(asm::stlxr(false, 10, 9, 23)).cbnz_to(10, "bump_done");
++    a.emit(asm::mov_reg(0, 23)).emit(asm::movz(true, 1, 0, 0)).emit(asm::movz(true, 2, 0, 0)).emit(asm::movn(true, 3, 0, 0));
++    a.emit(asm::svc(SVC_SIGNAL_TO_ADDRESS));
++    a.emit(asm::svc(SVC_EXIT_THREAD));
++
++    a.label("lock");
++    a.emit(asm::ldaxr(false, 9, 20)).cbnz_to(9, "contended");
++    a.emit(asm::stlxr(false, 10, 19, 20)).cbnz_to(10, "lock").emit(asm::ret());
++    a.label("contended");
++    a.emit(asm::logical_imm(false, 1, 11, 9, 0, HAS_WAITERS.0, HAS_WAITERS.1));
++    a.emit(asm::stlxr(false, 10, 11, 20)).cbnz_to(10, "lock");
++    a.emit(asm::logical_imm(false, 0, 0, 11, 0, OWNER_MASK.0, OWNER_MASK.1));
++    a.emit(asm::mov_reg(1, 20)).emit(asm::mov_reg(2, 19)).emit(asm::svc(SVC_ARBITRATE_LOCK));
++    a.emit(asm::ldst_uimm(2, 1, 9, 20, 0));
++    a.emit(asm::logical_imm(false, 0, 9, 9, 0, OWNER_MASK.0, OWNER_MASK.1));
++    a.emit(asm::addsub_reg(false, true, true, XZR, 9, 19, 0, 0)).bcond_to(cond::NE, "lock").emit(asm::ret());
++    a.label("unlock");
++    a.emit(asm::ldaxr(false, 9, 20));
++    a.emit(asm::addsub_reg(false, true, true, XZR, 9, 19, 0, 0)).bcond_to(cond::NE, "unlock_slow");
++    a.emit(asm::stlxr(false, 10, XZR, 20)).cbnz_to(10, "unlock").emit(asm::ret());
++    a.label("unlock_slow");
++    a.emit(asm::mov_reg(0, 20)).emit(asm::svc(SVC_ARBITRATE_UNLOCK)).emit(asm::ret());
++
++    p.finish(0xd000)
++}
++
+ pub fn deadlock_nro() -> Vec<u8> {
+     let mut p = Program::new();
+     p.a.label("start");
