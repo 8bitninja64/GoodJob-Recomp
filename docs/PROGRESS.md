@@ -251,3 +251,15 @@ Every character had its arms stretched out to the sides, with sawtooth edges (re
 Cause: guest shaders load from plain GPU addresses, and the translator must find out which buffer an address belongs to. `storage_source` in `crates/maxwell/src/translate.rs` walks back through the instructions that made the address. For a register copy (`MOV`) it also followed the first operand, which MOV does not have: the field is encoded as 0, so the search went on with whatever R0 held, here an address in the vertex buffer. Loads of some matrix elements then read the wrong buffer. The search now skips that field, and stops at loaded data, which is never part of an address's base.
 
 Test: `a_copied_address_keeps_its_storage_buffer`. How it was found: dump the inputs of one dispatch, compute the skinning in Python, and compare it with what the GPU wrote.
+
+### The CPU clock decides 9-1: same build, laptop in discrete graphics mode (2026-12-14)
+Build 3b974cc, the same roaming test, after the user switched the laptop to discrete graphics mode and restarted it. Two headless and two windowed runs (960x540) per level:
+
+| Level | frames >= 18 ms, 2026-12-13 | now | without the limit | CPU clock before | now |
+|---|---|---|---|---|---|
+| 9-1 | 2.5-11.6 % | 0.1-0.45 % | 109-135 fps | about 100-130 % | 170-172 % |
+| 7-C | 0.5-1.5 % | 0.02-0.12 % | 140-180 fps | about 94-116 % | 171-174 % |
+
+12 minutes of roaming in 9-1 in a window at 2x: 59.6-59.8 fps, 0.6-0.9 % late frames (pictures every 600 frames included), clock 168 % falling to 160 %, thermal zone at 97 C, GPU 95 W and 86 C.
+
+The GPU ran at the same clock (1620 MHz) both days, so the gain is CPU clock, not graphics speed. Not separated: the restart and less background load (the WMI polling of 2026-12-13 was gone) came together with the mode change.
