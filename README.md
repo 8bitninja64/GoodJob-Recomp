@@ -69,7 +69,7 @@ create `goodjob.cfg` next to `game.exe` containing `fps = 60` (or set `GOODJOB_F
 cannot hold 60 the game still runs at normal speed, just below 60 fps.
 
 On the test laptop (Core i7-10750H, 6 cores) all 32 levels average 58.6 to 60 fps in normal play. Most
-hold 60; "Heat up the rooms" (floor 4) and "Power the giant reactor" (floor 7) dip to about 56 in busy
+hold 60; "Gather the executives" (floor 9) and "Power the giant reactor" (floor 7) dip to about 57 in busy
 moments. Heat or other programs that slow the CPU lower this further. On a CPU with more threads than cores, `one_thread_per_core = 1` may help slightly (it
 keeps the game's main thread off a shared core).
 

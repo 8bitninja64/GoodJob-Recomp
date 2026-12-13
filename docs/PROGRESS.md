@@ -189,3 +189,34 @@ A new guest test program (`semaphore_nro`) releases a semaphore 12000 times for 
 - Tried without gain, not kept: spinning 20 or 50 µs on a mutex whose holder is running, before sleeping; freeing the mutex for ArbitrateLock waiters only.
 - Measuring: compare standing still at the start of the level, without the frame limit, and look at the picture of every run. Walking ended in different places, once in the "back to the lobby" dialog, which runs 25 % faster. Roaming runs differ too much for small changes.
 - The one 2.5 s stall seen in 7-C runs is the level loading again after a restart, not slow code.
+
+### Levels drawn almost black: stale palettes (2026-12-13)
+Now and then a level was drawn almost black for the whole session, with only the background, the UI and shiny parts right (seen in 2-1 and 6-1, in about 1 of 20 starts; the build from before the vector work had it too).
+
+Cause: objects take their colours from small palette textures (32x32 and 16x16). The game writes them to staging memory and copies them with the 2D engine. `Renderer::blit` used the image it already had for the staging address and never looked at guest memory again, so when a level's staging buffer landed on an address used before, the level got an older palette. Staging addresses depend on loading order, hence the rarity.
+
+Fix: `current_surface` in `crates/rt/src/gpu/vulkan/images.rs` reads the surface from guest memory again before a blit, unless the GPU wrote the image. Before: 2 of 48 palette copies were stale in 3 of 4 starts (mostly unseen, the palette was not used by that level). After: 0 of 384 in 8 starts. Test: `a_blit_reads_reused_staging_memory_again` (needs a Vulkan device), which fails without the fix.
+
+- How it was found: start four copies of the game at once (more timing variety), look at the brightness of the picture, and compare one traced frame of a dark run with a normal one. All constant buffers and textures in guest memory were the same; only the palettes, whose contents come from a GPU copy, were left.
+- Not checked: storage images (compute) look up an existing image the same way. No fault seen.
+
+### All 32 levels again with the faster build (2026-12-13)
+Same test as on 2026-12-12 (60-70 s of roaming and grabbing, 1x, 60 fps mode), two sweeps: last night with commit 1e0dd5b and today with 7a1d355 (same game code, palette fix). Every level loads and looks right in today's pictures. Both sweeps ran with other programs using the CPU at times, unlike the first table, so late frames are an upper limit, and the two sweeps of one level can differ a lot.
+
+| Level | avg fps (both sweeps) | lowest 10 s | frames >= 18 ms | first table |
+|---|---|---|---|---|
+| 9-1 Gather the executives | 57.4-58.9 | 53.3 | 4.9-15.5 % | 0.8 % (quiet PC) |
+| 7-C Power the giant reactor | 58.7-59.6 | 57.9 | 1.5-10.9 % | 12.5 % |
+| 1-C | 58.3-59.9 | 56.5 | 1.1-10.1 % | 1.1 % |
+| 7-3 | 59.3-60.0 | 55.9 | 0.2-3.9 % | |
+| 4-2 Heat up the rooms | 59.3-59.7 | 58.4 | 1.4-3.2 % | 8.1 % |
+| 3-3 | 59.7-60.0 | 59.4 | 0.6-3.0 % | 1.5 % |
+| 4-3 | 59.5-59.9 | 57.4 | 1.2-2.4 % | |
+| 3-1 | 59.3-59.7 | 58.4 | 0.5-2.2 % | |
+| 7-1 | 59.6-59.7 | 58.4 | 1.8-2.1 % | |
+| 1-2 | 59.7 | 59.3 | 1.7-2.0 % | |
+| 6-1 Sort the packages | (the test reloads the level) | | | |
+| the other 21 | 59.5-60.0 | 58.9 | 0.1-1.8 % | |
+
+With the old build (803aab3) right next to the new one on the same busy PC, 9-1 went from 49.3 fps (60 % late frames) to 58.2-58.9 fps (5-11 %).
+- Linux (WSL, software Vulkan): builds, all recompiler and runtime tests pass, 25 of 25 starts show a frame.
