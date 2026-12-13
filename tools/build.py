@@ -98,6 +98,9 @@ def main() -> int:
     ap.add_argument("--memory", choices=["direct", "unmasked", "masked"], default=os.environ.get("KIRIKAE_MEMORY", "direct"),
                     help="how recompiled code reaches guest memory: direct (default, ~8%% faster than masked) uses guest "
                          "addresses as they are; masked keeps every address inside guest memory, to isolate faults")
+    ap.add_argument("--fp", choices=["fast", "exact"], default=os.environ.get("KIRIKAE_FP", "fast"),
+                    help="float arithmetic: fast (default) differs from the Switch only for results that round up to the "
+                         "smallest normal number (about 1e-38), which stay instead of becoming zero; exact has no difference")
     a = ap.parse_args()
 
     env = toolchain_env()
@@ -123,7 +126,7 @@ def main() -> int:
         cmd += ["--plugin", plugin]
     if not a.slow_regs:
         cmd.append("--fast-regs")
-    cmd += ["--memory", a.memory]
+    cmd += ["--memory", a.memory, "--fp", a.fp]
     hot = ROOT / "profiles" / "goodjob.hot"
     if hot.exists():
         # Hot functions first and together in game.exe: fewer iTLB/cache misses.

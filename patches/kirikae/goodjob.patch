@@ -24,7 +24,7 @@ index ab83986..21489a6 100644
  
  fn field(w: u32, lo: u32, bits: u32) -> u32 {
 diff --git a/crates/a64/src/lift_fp.rs b/crates/a64/src/lift_fp.rs
-index 9bee607..c923731 100644
+index 9bee607..5dd2e2f 100644
 --- a/crates/a64/src/lift_fp.rs
 +++ b/crates/a64/src/lift_fp.rs
 @@ -6,11 +6,11 @@ const SIGN32: u64 = 0x8000_0000;
@@ -50,7 +50,18 @@ index 9bee607..c923731 100644
      out.push(Stmt::Let(0, lo));
      let upper = match hi {
          Some(hi) => {
-@@ -479,7 +479,7 @@ fn movi_bytes(out: &mut Vec<Stmt>, w: u32) {
+@@ -339,6 +339,10 @@ fn three_same(out: &mut Vec<Stmt>, w: u32) -> Option<()> {
+         (0, 0, 0b11010) => write_halves(out, rd, fpop(Op::FAdd32x2, false), hi(&|h| fpop(Op::FAdd32x2, h))),
+         (0, 1, 0b11010) => write_halves(out, rd, fpop(Op::FSub32x2, false), hi(&|h| fpop(Op::FSub32x2, h))),
+         (1, 0, 0b11011) => write_halves(out, rd, fpop(Op::FMul32x2, false), hi(&|h| fpop(Op::FMul32x2, h))),
++        (1, 0, 0b11111) => {
++            let elems: Vec<Expr> = (0..if q { 4 } else { 2 }).map(|i| op3(Op::FDiv32, lane32(rn, i), lane32(rm, i), fpcr())).collect();
++            write_elems(out, rd, &elems, 32, q);
++        }
+         (0, _, 0b11001) => {
+             let fma = |h: bool| {
+                 let n = if a_bit == 1 { op2(Op::Xor, half(rn, h), c(SIGN32 | SIGN32 << 32)) } else { half(rn, h) };
+@@ -479,7 +483,7 @@ fn movi_bytes(out: &mut Vec<Stmt>, w: u32) {
      out.push(Stmt::SetV { reg: rd, hi: true, value: c(if q { imm } else { 0 }) });
  }
  
@@ -59,7 +70,7 @@ index 9bee607..c923731 100644
      let bit = i * es;
      let half = if bit >= 64 { vhi(n) } else { vlo(n) };
      let v = if bit.is_multiple_of(64) { half } else { op2(Op::Lsr64, half, c((bit % 64) as u64)) };
-@@ -491,7 +491,7 @@ fn elem(n: u32, i: u32, es: u32) -> Expr {
+@@ -491,7 +495,7 @@ fn elem(n: u32, i: u32, es: u32) -> Expr {
      }
  }
  
@@ -68,7 +79,7 @@ index 9bee607..c923731 100644
      let mut r = elems[0].clone();
      for (i, e) in elems.iter().enumerate().skip(1) {
          r = op2(Op::Or, r, op2(Op::Lsl64, e.clone(), c(i as u64 * es as u64)));
-@@ -499,13 +499,13 @@ fn pack(elems: &[Expr], es: u32) -> Expr {
+@@ -499,13 +503,13 @@ fn pack(elems: &[Expr], es: u32) -> Expr {
      r
  }
  
@@ -640,10 +651,17 @@ index 3b096fe..ed17afd 100644
  
  #[inline(always)]
 diff --git a/crates/a64/src/simd/fp.rs b/crates/a64/src/simd/fp.rs
-index f1272a5..2ef6c15 100644
+index f1272a5..89579b3 100644
 --- a/crates/a64/src/simd/fp.rs
 +++ b/crates/a64/src/simd/fp.rs
-@@ -402,7 +402,7 @@ pub fn recip_estimate_int(a: u32) -> u32 {
+@@ -396,13 +396,13 @@ pub fn fma_err(x: f64, y: f64, z: f64, r: f64) -> f64 {
+     (s - r) + (se + pe)
+ }
+ 
+-pub fn recip_estimate_int(a: u32) -> u32 {
++pub const fn recip_estimate_int(a: u32) -> u32 {
+     let a = a * 2 + 1;
+     let b = (1 << 19) / a;
      b.div_ceil(2)
  }
  
@@ -711,10 +729,10 @@ index 0000000..cb83934
 +    }
 +}
 diff --git a/crates/kirikae/src/main.rs b/crates/kirikae/src/main.rs
-index 7af80c6..812754b 100644
+index 7af80c6..2970e2e 100644
 --- a/crates/kirikae/src/main.rs
 +++ b/crates/kirikae/src/main.rs
-@@ -15,12 +15,19 @@ usage:
+@@ -15,12 +15,21 @@ usage:
          [--backend cranelift|rust] [-j <jobs>]
          [--fast-regs]                                keep guest registers in variables
                                                       (experimental; or KIRIKAE_FAST_REGS=1)
@@ -722,6 +740,8 @@ index 7af80c6..812754b 100644
 +                                                     masked (default) keeps every address inside
 +                                                     it; direct uses guest addresses as they are
 +                                                     (or KIRIKAE_MEMORY)
++        [--fp exact|fast]                            fast skips the check for results that round up
++                                                     to the smallest normal float (or KIRIKAE_FP)
          [--plugin <crate dir>]                       link a crate whose install() runs first
          [--profile <file>]                           also compile the addresses a run had to
                                                       interpret (default: <dir>/<name>.profile,
@@ -734,7 +754,7 @@ index 7af80c6..812754b 100644
    kirikae run <file>                                    run with the interpreter only
    kirikae info <file>                                   modules, segments and decoder coverage
                                                       (NRO, NSO, ExeFS folder, DNSP)
-@@ -118,11 +125,15 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
+@@ -118,11 +127,18 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
          opts.jobs = j.parse().map_err(|_| format!("bad job count `{j}`"))?;
      }
      (opts.profile, opts.no_profile) = profile_options(&a)?;
@@ -746,6 +766,9 @@ index 7af80c6..812754b 100644
      }
 +    if let Some(m) = a.option(&["--memory"]).map(String::from).or_else(|| std::env::var("KIRIKAE_MEMORY").ok()) {
 +        opts.mem_mode = m.parse()?;
++    }
++    if let Some(m) = a.option(&["--fp"]).map(String::from).or_else(|| std::env::var("KIRIKAE_FP").ok()) {
++        opts.fp = m.parse()?;
 +    }
      let started = std::time::Instant::now();
      let report = build(&source, &opts)?;
@@ -784,7 +807,7 @@ index c014160..c2f7760 100644
          let mut comps = Vec::new();
          for (k, c) in coords.into_iter().enumerate() {
 diff --git a/crates/recomp/src/clif.rs b/crates/recomp/src/clif.rs
-index 75d28d6..f151c5d 100644
+index 75d28d6..cbac8aa 100644
 --- a/crates/recomp/src/clif.rs
 +++ b/crates/recomp/src/clif.rs
 @@ -1,4 +1,4 @@
@@ -793,7 +816,16 @@ index 75d28d6..f151c5d 100644
  use std::path::{Path, PathBuf};
  use std::sync::atomic::{AtomicUsize, Ordering};
  use std::sync::Mutex;
-@@ -58,20 +58,37 @@ fn cpu_flags() -> MemFlagsData {
+@@ -29,6 +29,8 @@ fn fp_inputs(op: Op) -> usize {
+ 
+ use crate::discover::{build_function, CodeSpace, Function};
+ 
++mod vector;
++
+ const I64: ir::Type = types::I64;
+ const I32: ir::Type = types::I32;
+ 
+@@ -58,20 +60,37 @@ fn cpu_flags() -> MemFlagsData {
      MemFlagsData::trusted()
  }
  
@@ -831,7 +863,7 @@ index 75d28d6..f151c5d 100644
  }
  
  #[derive(Clone, Copy)]
-@@ -79,12 +96,40 @@ struct HelperRefs {
+@@ -79,12 +98,63 @@ struct HelperRefs {
      svc: ir::FuncRef,
      undefined: ir::FuncRef,
      call_indirect: ir::FuncRef,
@@ -859,6 +891,29 @@ index 75d28d6..f151c5d 100644
 +    Direct,
 +}
 +
++/// How exactly recompiled float arithmetic follows AArch64.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum FpMode {
++    /// Bit for bit.
++    #[default]
++    Exact,
++    /// Bit for bit except one case of flush-to-zero: a result a little below
++    /// the smallest normal number (2^-126, or 2^-1022) that rounds up to it is
++    /// kept, where AArch64 gives zero. Saves most of the per-operation checks.
++    Fast,
++}
++
++impl std::str::FromStr for FpMode {
++    type Err = String;
++    fn from_str(s: &str) -> Result<FpMode, String> {
++        match s {
++            "exact" => Ok(FpMode::Exact),
++            "fast" => Ok(FpMode::Fast),
++            _ => Err(format!("bad float mode `{s}` (exact or fast)")),
++        }
++    }
++}
++
 +impl std::str::FromStr for MemMode {
 +    type Err = String;
 +    fn from_str(s: &str) -> Result<MemMode, String> {
@@ -872,15 +927,16 @@ index 75d28d6..f151c5d 100644
  }
  
  pub struct Compiler<M: Module> {
-@@ -95,6 +140,7 @@ pub struct Compiler<M: Module> {
+@@ -95,6 +165,8 @@ pub struct Compiler<M: Module> {
      ctx: Context,
      fctx: FunctionBuilderContext,
      fast_regs: bool,
 +    mem_mode: MemMode,
++    fp: FpMode,
  }
  
  impl<M: Module> Compiler<M> {
-@@ -115,22 +161,33 @@ impl<M: Module> Compiler<M> {
+@@ -115,22 +187,37 @@ impl<M: Module> Compiler<M> {
              svc: declare(m, "kirikae_svc", &[ptr, I32], None)?,
              undefined: declare(m, "kirikae_undefined", &[ptr, I64, I32], None)?,
              call_indirect: declare(m, "kirikae_call_indirect", &[ptr, I64], None)?,
@@ -902,13 +958,17 @@ index 75d28d6..f151c5d 100644
 +        }
          let ctx = module.make_context();
 -        Ok(Compiler { module, helpers, guest_sig, funcs: HashMap::new(), ctx, fctx: FunctionBuilderContext::new(), fast_regs: false })
-+        Ok(Compiler { module, helpers, guest_sig, funcs: HashMap::new(), ctx, fctx: FunctionBuilderContext::new(), fast_regs: false, mem_mode: MemMode::default() })
++        Ok(Compiler { module, helpers, guest_sig, funcs: HashMap::new(), ctx, fctx: FunctionBuilderContext::new(), fast_regs: false, mem_mode: MemMode::default(), fp: FpMode::default() })
      }
  
      pub fn set_fast_regs(&mut self, on: bool) {
          self.fast_regs = on;
      }
  
++    pub fn set_fp_mode(&mut self, mode: FpMode) {
++        self.fp = mode;
++    }
++
 +    pub fn set_mem_mode(&mut self, mode: MemMode) {
 +        self.mem_mode = mode;
 +    }
@@ -916,7 +976,7 @@ index 75d28d6..f151c5d 100644
      pub fn guest(&mut self, addr: u64, linkage: Linkage) -> Result<FuncId, String> {
          if let Some(id) = self.funcs.get(&addr)
              && linkage != Linkage::Export
-@@ -148,7 +205,7 @@ impl<M: Module> Compiler<M> {
+@@ -148,7 +235,7 @@ impl<M: Module> Compiler<M> {
          for b in &f.blocks {
              for insn in &b.insns {
                  for s in &insn.stmts {
@@ -925,7 +985,7 @@ index 75d28d6..f151c5d 100644
                          callees.insert(*t);
                      }
                  }
-@@ -169,15 +226,22 @@ impl<M: Module> Compiler<M> {
+@@ -169,15 +256,22 @@ impl<M: Module> Compiler<M> {
                  svc: m.declare_func_in_func(h.svc, b.func),
                  undefined: m.declare_func_in_func(h.undefined, b.func),
                  call_indirect: m.declare_func_in_func(h.call_indirect, b.func),
@@ -945,19 +1005,20 @@ index 75d28d6..f151c5d 100644
              };
              let callees: HashMap<u64, ir::FuncRef> = callee_ids.iter().map(|(a, id)| (*a, m.declare_func_in_func(*id, b.func))).collect();
 -            Lower::function(&mut b, f, entries, helpers, callees, self.fast_regs);
-+            Lower::function(&mut b, f, entries, helpers, callees, self.fast_regs, self.mem_mode);
++            Lower::function(&mut b, f, entries, helpers, callees, self.fast_regs, self.mem_mode, self.fp);
              b.seal_all_blocks();
              b.finalize(self.module.target_config());
          }
-@@ -191,6 +255,7 @@ struct Lower<'a, 'b> {
+@@ -191,6 +285,8 @@ struct Lower<'a, 'b> {
      b: &'a mut FunctionBuilder<'b>,
      cpu: Value,
      mem: Value,
 +    mem_mode: MemMode,
++    fp: FpMode,
      h: HelperRefs,
      blocks: HashMap<u64, ir::Block>,
      callees: HashMap<u64, ir::FuncRef>,
-@@ -198,9 +263,96 @@ struct Lower<'a, 'b> {
+@@ -198,9 +294,98 @@ struct Lower<'a, 'b> {
      dispatch: Option<ir::Block>,
      block_start: u64,
      cache: Option<Cache>,
@@ -977,6 +1038,8 @@ index 75d28d6..f151c5d 100644
 +    Add { a: Value, b: Value, carry: Option<u64>, narrow: bool },
 +    /// N and Z from `r`, C = V = 0.
 +    Logic { r: Value, narrow: bool },
++    /// FCMP of two floats.
++    Fp { a: Value, b: Value },
  }
  
  type Temps = [Option<Value>; 8];
@@ -1054,7 +1117,7 @@ index 75d28d6..f151c5d 100644
  
  type Regs = u128;
  const SLOTS: u32 = 97;
-@@ -216,6 +368,11 @@ fn v_slot(reg: u8, hi: bool) -> u32 {
+@@ -216,6 +401,11 @@ fn v_slot(reg: u8, hi: bool) -> u32 {
      32 + 2 * reg as u32 + hi as u32
  }
  
@@ -1066,7 +1129,7 @@ index 75d28d6..f151c5d 100644
  fn slot_offset(s: u32) -> usize {
      if s == NZCV_SLOT { abi::OFF_NZCV } else { abi::OFF_X + 8 * s as usize }
  }
-@@ -398,6 +555,33 @@ fn successors(f: &Function, g: &crate::discover::Block) -> Vec<u64> {
+@@ -398,6 +588,33 @@ fn successors(f: &Function, g: &crate::discover::Block) -> Vec<u64> {
      out
  }
  
@@ -1100,7 +1163,7 @@ index 75d28d6..f151c5d 100644
  fn plan_registers(f: &Function) -> HashMap<u64, RegState> {
      let n = f.blocks.len();
      let index: HashMap<u64, usize> = f.blocks.iter().enumerate().map(|(i, g)| (g.start, i)).collect();
-@@ -444,20 +628,125 @@ fn plan_registers(f: &Function) -> HashMap<u64, RegState> {
+@@ -444,20 +661,125 @@ fn plan_registers(f: &Function) -> HashMap<u64, RegState> {
      }
  
      const ALL: Regs = (1 << SLOTS) - 1;
@@ -1235,7 +1298,7 @@ index 75d28d6..f151c5d 100644
                  changed = true;
              }
          }
-@@ -465,17 +754,34 @@ fn plan_registers(f: &Function) -> HashMap<u64, RegState> {
+@@ -465,17 +787,34 @@ fn plan_registers(f: &Function) -> HashMap<u64, RegState> {
              break;
          }
      }
@@ -1268,11 +1331,11 @@ index 75d28d6..f151c5d 100644
  
  impl Lower<'_, '_> {
 -    fn function(b: &mut FunctionBuilder, f: &Function, entries: &BTreeSet<u64>, h: HelperRefs, callees: HashMap<u64, ir::FuncRef>, fast_regs: bool) {
-+    fn function(b: &mut FunctionBuilder, f: &Function, entries: &BTreeSet<u64>, h: HelperRefs, callees: HashMap<u64, ir::FuncRef>, fast_regs: bool, mem_mode: MemMode) {
++    fn function(b: &mut FunctionBuilder, f: &Function, entries: &BTreeSet<u64>, h: HelperRefs, callees: HashMap<u64, ir::FuncRef>, fast_regs: bool, mem_mode: MemMode, fp: FpMode) {
          let entry = b.create_block();
          b.append_block_params_for_function_params(entry);
          b.switch_to_block(entry);
-@@ -491,10 +797,12 @@ impl Lower<'_, '_> {
+@@ -491,27 +830,50 @@ impl Lower<'_, '_> {
          });
          let cache = fast_regs.then(|| Cache {
              vars: (0..SLOTS).map(|_| b.declare_var(I64)).collect(),
@@ -1282,15 +1345,33 @@ index 75d28d6..f151c5d 100644
          });
 -        let mut l = Lower { b, cpu, mem, h, blocks, callees, ret, dispatch, block_start: f.entry, cache };
 +        let (nz_live_in, nz_after_all) = plan_flags(f);
-+        let mut l = Lower { b, cpu, mem, mem_mode, h, blocks, callees, ret, dispatch, block_start: f.entry, cache, flags: None, nz_live_in, nz_after: Vec::new(), insn_index: 0 };
++        let mut l = Lower { b, cpu, mem, mem_mode, fp, h, blocks, callees, ret, dispatch, block_start: f.entry, cache, flags: None, nz_live_in, nz_after: Vec::new(), insn_index: 0 };
          l.edge(f.entry);
          l.b.ins().jump(l.blocks[&f.entry], &[]);
          let _ = entries;
-@@ -505,8 +813,11 @@ impl Lower<'_, '_> {
+ 
++        // Blocks entered from one other block only: the operands of its last
++        // flag-setting instruction are still at hand there.
++        let mut preds: HashMap<u64, Vec<u64>> = HashMap::new();
++        if !has_indirect {
++            for g in &f.blocks {
++                for t in successors(f, g) {
++                    preds.entry(t).or_default().push(g.start);
++                }
++            }
++            preds.remove(&f.entry);
++        }
++        let mut flags_out: HashMap<u64, Flags> = HashMap::new();
+         for g in &f.blocks {
+             l.block_start = g.start;
+             l.b.switch_to_block(l.blocks[&g.start]);
              if let Some(c) = &mut l.cache {
                  c.state = c.entry[&g.start];
              }
-+            l.flags = None;
++            l.flags = match preds.get(&g.start).map(Vec::as_slice) {
++                Some([p]) => flags_out.get(p).copied(),
++                _ => None,
++            };
 +            l.nz_after = nz_after_all[&g.start].clone();
              let mut ended = false;
 -            for insn in &g.insns {
@@ -1299,7 +1380,15 @@ index 75d28d6..f151c5d 100644
                  ended = l.insn(insn);
              }
              if !ended {
-@@ -539,7 +850,8 @@ impl Lower<'_, '_> {
+                 l.goto(g.next);
+             }
++            if let Some(v) = l.flags {
++                flags_out.insert(g.start, v);
++            }
+         }
+ 
+         l.b.switch_to_block(ret);
+@@ -539,7 +901,8 @@ impl Lower<'_, '_> {
              }
              sw.emit(l.b, target, fallback);
              l.b.switch_to_block(fallback);
@@ -1309,7 +1398,7 @@ index 75d28d6..f151c5d 100644
          }
      }
  
-@@ -557,6 +869,20 @@ impl Lower<'_, '_> {
+@@ -557,6 +920,20 @@ impl Lower<'_, '_> {
  
      fn read(&mut self, s: u32) -> Value {
          let Some(c) = &mut self.cache else { return self.load_cpu(slot_offset(s)) };
@@ -1330,7 +1419,7 @@ index 75d28d6..f151c5d 100644
          let var = c.vars[s as usize];
          if c.state.valid & (1 << s) != 0 {
              return self.b.use_var(var);
-@@ -568,19 +894,80 @@ impl Lower<'_, '_> {
+@@ -568,19 +945,82 @@ impl Lower<'_, '_> {
      }
  
      fn write(&mut self, s: u32, v: Value) {
@@ -1403,6 +1492,8 @@ index 75d28d6..f151c5d 100644
 +                if pair {
 +                    self.b.ins().store(vec_flags(), v, self.cpu, (abi::OFF_V + 16 * reg) as i32);
 +                } else {
++                    // The low half is a plain MOVSD.
++                    let v = if hi { v } else { self.vcast(types::F64X2, v) };
 +                    let x = self.b.ins().extractlane(v, hi as u8);
 +                    self.store_cpu(slot_offset(s), x);
 +                }
@@ -1411,7 +1502,7 @@ index 75d28d6..f151c5d 100644
              let v = self.b.use_var(self.var(s));
              self.store_cpu(slot_offset(s), v);
          }
-@@ -588,6 +975,22 @@ impl Lower<'_, '_> {
+@@ -588,6 +1028,22 @@ impl Lower<'_, '_> {
  
      fn load_vars(&mut self, set: Regs) {
          for s in slots(set) {
@@ -1434,7 +1525,7 @@ index 75d28d6..f151c5d 100644
              let v = self.load_cpu(slot_offset(s));
              self.b.def_var(self.var(s), v);
          }
-@@ -600,6 +1003,7 @@ impl Lower<'_, '_> {
+@@ -600,6 +1056,7 @@ impl Lower<'_, '_> {
      }
  
      fn sync(&mut self) {
@@ -1442,7 +1533,7 @@ index 75d28d6..f151c5d 100644
          self.flush();
          if let Some(c) = &mut self.cache {
              c.state = RegState::default();
-@@ -610,10 +1014,26 @@ impl Lower<'_, '_> {
+@@ -610,10 +1067,26 @@ impl Lower<'_, '_> {
          let Some(c) = &mut self.cache else { return };
          let (cur, to) = (c.state, c.entry[&target]);
          c.state = RegState { valid: cur.valid | to.valid, dirty: cur.dirty & to.dirty };
@@ -1470,7 +1561,7 @@ index 75d28d6..f151c5d 100644
      fn leave(&mut self) {
          self.flush();
          self.b.ins().jump(self.ret, &[]);
-@@ -629,8 +1049,49 @@ impl Lower<'_, '_> {
+@@ -629,8 +1102,49 @@ impl Lower<'_, '_> {
      }
  
      fn host(&mut self, addr: Value) -> Value {
@@ -1522,7 +1613,7 @@ index 75d28d6..f151c5d 100644
      }
  
      fn call_op(&mut self, op: Op, args: &[Value]) -> Value {
-@@ -653,12 +1114,12 @@ impl Lower<'_, '_> {
+@@ -653,12 +1167,12 @@ impl Lower<'_, '_> {
              Expr::V { reg, hi } => self.read(v_slot(*reg, *hi)),
              Expr::Load { size, addr } => {
                  let a = self.expr(addr, t);
@@ -1540,7 +1631,7 @@ index 75d28d6..f151c5d 100644
                  }
              }
              Expr::SysReg(SysReg::Fpcr) => self.load_cpu(abi::OFF_FPCR),
-@@ -688,6 +1149,13 @@ impl Lower<'_, '_> {
+@@ -688,6 +1202,13 @@ impl Lower<'_, '_> {
              Some(Expr::Const(v)) => Some(*v),
              _ => None,
          };
@@ -1554,7 +1645,7 @@ index 75d28d6..f151c5d 100644
          match op {
              Op::Ubfm64 | Op::Ubfm32 | Op::Sbfm64 | Op::Sbfm32 | Op::Bfm64 | Op::Bfm32 | Op::Extr64 | Op::Extr32 | Op::Cond => {
                  if let Some(v) = self.op_with_immediates(op, args, t, &k) {
-@@ -793,6 +1261,18 @@ impl Lower<'_, '_> {
+@@ -793,6 +1314,18 @@ impl Lower<'_, '_> {
              | Op::FCmp64 => {
                  let fpcr = *v.last().unwrap();
                  let (r, ok) = self.fp_scalar(op, &v);
@@ -1573,7 +1664,7 @@ index 75d28d6..f151c5d 100644
                  let double = fp_double(op);
                  let n = fp_inputs(op);
                  let no_fz = self.no_flush(fpcr);
-@@ -805,6 +1285,20 @@ impl Lower<'_, '_> {
+@@ -805,6 +1338,20 @@ impl Lower<'_, '_> {
                  };
                  self.fp_or_call(op, &v, r, ok)
              }
@@ -1594,7 +1685,7 @@ index 75d28d6..f151c5d 100644
              Op::FAdd32x2 | Op::FSub32x2 | Op::FMul32x2 | Op::FMulAdd32x2 => {
                  let fpcr = *v.last().unwrap();
                  let lanes: Vec<(Value, Value)> = v[..v.len() - 1].iter().map(|&x| self.lanes32(x)).collect();
-@@ -818,6 +1312,16 @@ impl Lower<'_, '_> {
+@@ -818,6 +1365,16 @@ impl Lower<'_, '_> {
                  let hi: Vec<Value> = lanes.iter().map(|l| l.1).collect();
                  let (r_lo, ok_lo) = self.fp_scalar(one, &lo);
                  let (r_hi, ok_hi) = self.fp_scalar(one, &hi);
@@ -1611,7 +1702,7 @@ index 75d28d6..f151c5d 100644
                  let fz_lo = self.flush_free(&lo, Some(r_lo), false);
                  let fz_hi = self.flush_free(&hi, Some(r_hi), false);
                  let r_hi = self.b.ins().ishl_imm_u(r_hi, 32);
-@@ -835,6 +1339,15 @@ impl Lower<'_, '_> {
+@@ -835,6 +1392,15 @@ impl Lower<'_, '_> {
                  let r = if widen { self.b.ins().fpromote(types::F64, f) } else { self.b.ins().fdemote(types::F32, f) };
                  let ordered = self.b.ins().fcmp(FloatCC::Ordered, r, r);
                  let bits = self.float_as_bits(r, widen);
@@ -1627,7 +1718,7 @@ index 75d28d6..f151c5d 100644
                  let input_ok = self.flush_free(&[v[0]], None, !widen);
                  let fz_ok = if widen {
                      input_ok
-@@ -847,6 +1360,42 @@ impl Lower<'_, '_> {
+@@ -847,6 +1413,43 @@ impl Lower<'_, '_> {
                  let ok = self.b.ins().band(ordered, fz_ok);
                  self.fp_or_call(op, &v, bits, ok)
              }
@@ -1643,6 +1734,7 @@ index 75d28d6..f151c5d 100644
 +                let (r, ok) = self.min_max_number(v[0], v[1], double, min);
 +                self.fp_or_call(op, &v, r, ok)
 +            }
++            Op::FRecpEst32 => self.recip_estimate32(v[0], v[1]),
 +            Op::FRsqrtEst32 => self.rsqrt_estimate32(v[0], v[1]),
 +            Op::FRecpStep32 | Op::FRsqrtStep32 if HOST_FLUSHES => {
 +                let rsqrt = op == Op::FRsqrtStep32;
@@ -1670,7 +1762,7 @@ index 75d28d6..f151c5d 100644
              Op::FToInt32 | Op::FToInt64 | Op::FFromInt32 | Op::FFromInt64 => match k(1) {
                  Some(mode) => match self.fp_convert(op, v[0], mode) {
                      Some(r) => r,
-@@ -858,6 +1407,366 @@ impl Lower<'_, '_> {
+@@ -858,6 +1461,409 @@ impl Lower<'_, '_> {
          }
      }
  
@@ -1748,10 +1840,14 @@ index 75d28d6..f151c5d 100644
 +    /// Condition `cc` straight from the operands of the instruction that set
 +    /// NZCV, without unpacking the flags word. `None` falls back to it.
 +    fn cond_direct(&mut self, f: Flags, cc: u64) -> Option<Value> {
-+        let narrow_of = |f: &Flags| match f {
-+            Flags::Add { narrow, .. } | Flags::Logic { narrow, .. } => *narrow,
++        let narrow = match f {
++            Flags::Add { narrow, .. } | Flags::Logic { narrow, .. } => narrow,
++            Flags::Fp { a, b } => {
++                let Some(test) = vector::fp_cond(cc) else { return Some(self.iconst(1)) };
++                let c = self.b.ins().fcmp(test, a, b);
++                return Some(self.bool64(c));
++            }
 +        };
-+        let narrow = narrow_of(&f);
 +        let fit = |l: &mut Self, v: Value| if narrow { l.r32(v) } else { v };
 +        let icmp = |l: &mut Self, cc: IntCC, a: Value, b: Value| {
 +            let c = l.b.ins().icmp(cc, a, b);
@@ -1834,7 +1930,8 @@ index 75d28d6..f151c5d 100644
 +            return false;
 +        };
 +        // The high half is evaluated after the low half is written.
-+        if d != d2 || reads_v(hi, *d) {
++        // Plain loads are `whole_register_move`.
++        if d != d2 || reads_v(hi, *d) || matches!(lo, Expr::Load { .. }) {
 +            return false;
 +        }
 +        let mut lets: Lets = [None; 8];
@@ -1848,6 +1945,48 @@ index 75d28d6..f151c5d 100644
 +        let v = self.vpair(lo, hi, &lets, &mut tv);
 +        self.vwrite(*d, v);
 +        true
++    }
++
++    /// Two statements that load or store both halves of one V register, as
++    /// one 16-byte access. Besides being shorter, a later 16-byte load can
++    /// take its value from one store but not from two halves.
++    fn whole_register_move(&mut self, s: &Stmt, next: &Stmt, lets: &Lets, t: &Temps) -> bool {
++        match (s, next) {
++            (
++                Stmt::Store { size: 8, addr: a, value: Expr::V { reg, hi: false } },
++                Stmt::Store { size: 8, addr: a2, value: Expr::V { reg: r2, hi: true } },
++            ) if reg == r2 && plus8(a, a2, lets) => {
++                let x = self.expr(a, t);
++                let v = self.vread(*reg);
++                let (p, o) = self.host_offset(x);
++                self.b.ins().store(guest_flags(), v, p, o);
++                true
++            }
++            (
++                Stmt::SetV { reg, hi: false, value: Expr::Load { size: 8, addr: a } },
++                Stmt::SetV { reg: r2, hi: true, value: Expr::Load { size: 8, addr: a2 } },
++            ) if reg == r2 && plus8(a, a2, lets) => {
++                let x = self.expr(a, t);
++                let (p, o) = self.host_offset(x);
++                let v = self.b.ins().load(types::I64X2, guest_flags(), p, o);
++                self.vwrite(*reg, v);
++                true
++            }
++            (
++                Stmt::SetV { reg, hi: false, value: Expr::Load { size: size @ (4 | 8), addr } },
++                Stmt::SetV { reg: r2, hi: true, value: Expr::Const(0) },
++            ) if reg == r2 => {
++                let x = self.expr(addr, t);
++                let (p, o) = self.host_offset(x);
++                let (ty, vt) = if *size == 8 { (types::F64, types::F64X2) } else { (types::F32, types::F32X4) };
++                let f = self.b.ins().load(ty, guest_flags(), p, o);
++                let v = self.b.ins().scalar_to_vector(vt, f);
++                let v = self.vcast(types::I64X2, v);
++                self.vwrite(*reg, v);
++                true
++            }
++            _ => false,
++        }
 +    }
 +
 +    /// A scalar expression of a vector instruction, its temporaries computed
@@ -2030,14 +2169,10 @@ index 75d28d6..f151c5d 100644
 +        })
 +    }
 +
-+    fn flip(&mut self, v: Value, invert: bool) -> Value {
-+        if invert { self.b.ins().bxor_imm_u(v, 1) } else { v }
-+    }
-+
      fn bits_as_float(&mut self, v: Value, double: bool) -> Value {
          if double {
              self.b.ins().bitcast(types::F64, MemFlagsData::new(), v)
-@@ -876,12 +1785,54 @@ impl Lower<'_, '_> {
+@@ -876,12 +1882,54 @@ impl Lower<'_, '_> {
          }
      }
  
@@ -2092,7 +2227,21 @@ index 75d28d6..f151c5d 100644
      fn no_flush(&mut self, fpcr: Value) -> Value {
          let fz = self.b.ins().band_imm_u(fpcr, 1 << 24);
          self.b.ins().icmp_imm_u(IntCC::Equal, fz, 0)
-@@ -940,11 +1891,33 @@ impl Lower<'_, '_> {
+@@ -927,24 +1975,62 @@ impl Lower<'_, '_> {
+             Op::FSqrt32 | Op::FSqrt64 => self.b.ins().sqrt(f[0]),
+             Op::FMulAdd32 | Op::FMulAdd64 => self.b.ins().fma(f[1], f[2], f[0]),
+             _ => {
+-                let uno = self.b.ins().fcmp(FloatCC::Unordered, f[0], f[1]);
+-                let eq = self.b.ins().fcmp(FloatCC::Equal, f[0], f[1]);
+-                let lt = self.b.ins().fcmp(FloatCC::LessThan, f[0], f[1]);
+-                let [a, b, less, greater] = [0b0011u64, 0b0110, 0b1000, 0b0010].map(|x| self.iconst(x << 28));
+-                let r = self.b.ins().select(lt, less, greater);
+-                let r = self.b.ins().select(eq, b, r);
+-                return (self.b.ins().select(uno, a, r), None);
++                return (self.fp_flags(f[0], f[1]), None);
+             }
+         };
+         let ordered = self.b.ins().fcmp(FloatCC::Ordered, r, r);
          (self.float_as_bits(r, double), Some(ordered))
      }
  
@@ -2117,6 +2266,28 @@ index 75d28d6..f151c5d 100644
 +        self.fp_or_call(Op::FRsqrtEst32, &[x, fpcr], fast, normal)
 +    }
 +
++    /// FRECPE on a single: a normal input below 2^126 reads the runtime's
++    /// table; anything else calls the exact helper.
++    fn recip_estimate32(&mut self, x: Value, fpcr: Value) -> Value {
++        let bits = self.b.ins().band_imm_u(x, 0x7fff_ffff);
++        let off = self.b.ins().iadd_imm_s(bits, -0x0080_0000);
++        let normal = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, off, 252 << 23);
++        let idx = self.b.ins().ushr_imm_u(bits, 15);
++        let idx = self.b.ins().band_imm_u(idx, 0xff);
++        let table = self.b.ins().symbol_value(I64, self.h.rsqrt_table);
++        let p = self.b.ins().iadd(table, idx);
++        let est = self.b.ins().uload8(I64, MemFlagsData::trusted().with_readonly(), p, 512);
++        let exp = self.b.ins().ushr_imm_u(bits, 23);
++        let k = self.b.ins().iconst(I64, 253);
++        let exp = self.b.ins().isub(k, exp);
++        let exp = self.b.ins().ishl_imm_u(exp, 23);
++        let frac = self.b.ins().ishl_imm_u(est, 15);
++        let sign = self.b.ins().band_imm_u(x, 0x8000_0000);
++        let fast = self.b.ins().bor(exp, frac);
++        let fast = self.b.ins().bor(fast, sign);
++        self.fp_or_call(Op::FRecpEst32, &[x, fpcr], fast, normal)
++    }
++
      fn fp_or_call(&mut self, op: Op, v: &[Value], fast: Value, ok: Value) -> Value {
          let slow = self.b.create_block();
          let done = self.b.create_block();
@@ -2126,7 +2297,7 @@ index 75d28d6..f151c5d 100644
          self.b.switch_to_block(slow);
          let r = self.call_op(op, v);
          self.b.ins().jump(done, &[BlockArg::Value(r)]);
-@@ -1148,6 +2121,7 @@ impl Lower<'_, '_> {
+@@ -1148,6 +2234,7 @@ impl Lower<'_, '_> {
          self.b.ins().store(cpu_flags(), left, self.cpu, abi::OFF_BUDGET as i32);
          let slow = self.b.create_block();
          self.b.ins().brif(left, dest, args, slow, &[]);
@@ -2134,7 +2305,7 @@ index 75d28d6..f151c5d 100644
          self.b.switch_to_block(slow);
          let dirty = self.cache.as_ref().map(|c| c.state.dirty);
          if let Some(d) = dirty {
-@@ -1165,7 +2139,10 @@ impl Lower<'_, '_> {
+@@ -1165,7 +2252,10 @@ impl Lower<'_, '_> {
          let saved = self.cache.as_ref().map(|c| c.state);
          if let Some(&blk) = self.blocks.get(&target) {
              self.edge(target);
@@ -2146,7 +2317,7 @@ index 75d28d6..f151c5d 100644
                  let reload = self.cache.as_ref().map_or(0, |c| c.entry[&target].valid);
                  self.poll_then(blk, &[], reload);
              } else {
-@@ -1173,17 +2150,97 @@ impl Lower<'_, '_> {
+@@ -1173,17 +2263,97 @@ impl Lower<'_, '_> {
              }
          } else {
              self.set_pc_const(target);
@@ -2245,17 +2416,34 @@ index 75d28d6..f151c5d 100644
          self.b.ins().brif(wrong, resume, &[], cont, &[]);
          self.b.switch_to_block(resume);
          self.sync();
-@@ -1197,6 +2254,9 @@ impl Lower<'_, '_> {
+@@ -1197,8 +2367,25 @@ impl Lower<'_, '_> {
      }
  
      fn insn(&mut self, insn: &Insn) -> bool {
-+        if self.vector_insn(insn) {
++        if self.native_fp(insn) || self.vector_insn(insn) {
 +            return false;
 +        }
          let mut t: Temps = [None; 8];
-         for s in &insn.stmts {
+-        for s in &insn.stmts {
++        let mut lets: Lets = [None; 8];
++        let mut skip = false;
++        for (i, s) in insn.stmts.iter().enumerate() {
++            if std::mem::take(&mut skip) {
++                continue;
++            }
++            if let Stmt::Let(k, e) = s {
++                lets[*k as usize] = Some(e);
++            }
++            if let Some(next) = insn.stmts.get(i + 1)
++                && self.whole_register_move(s, next, &lets, &t)
++            {
++                skip = true;
++                continue;
++            }
              match s {
-@@ -1209,10 +2269,32 @@ impl Lower<'_, '_> {
+                 Stmt::Let(n, e) => t[*n as usize] = Some(self.expr(e, &t)),
+                 Stmt::SetReg(n, e) => {
+@@ -1209,10 +2396,32 @@ impl Lower<'_, '_> {
                      let v = self.expr(e, &t);
                      self.write(SP_SLOT, v);
                  }
@@ -2292,7 +2480,16 @@ index 75d28d6..f151c5d 100644
                  Stmt::SetV { reg, hi, value } => {
                      let v = self.expr(value, &t);
                      self.write(v_slot(*reg, *hi), v);
-@@ -1225,12 +2307,12 @@ impl Lower<'_, '_> {
+@@ -1222,15 +2431,21 @@ impl Lower<'_, '_> {
+                     let id = self.b.ins().iconst(I32, *r as i64);
+                     self.b.ins().call(self.h.set_sysreg, &[self.cpu, id, v]);
+                 }
++                Stmt::Store { size: size @ (4 | 8), addr, value: Expr::V { reg, hi: false } } => {
++                    let a = self.expr(addr, &t);
++                    let f = self.fread(*reg as u32, *size == 8);
++                    let (p, o) = self.host_offset(a);
++                    self.b.ins().store(guest_flags(), f, p, o);
++                }
                  Stmt::Store { size, addr, value } => {
                      let a = self.expr(addr, &t);
                      let v = self.expr(value, &t);
@@ -2310,7 +2507,7 @@ index 75d28d6..f151c5d 100644
                      };
                  }
                  Stmt::Monitor { addr, lo, hi } => {
-@@ -1260,6 +2342,7 @@ impl Lower<'_, '_> {
+@@ -1260,6 +2475,7 @@ impl Lower<'_, '_> {
                  Stmt::Svc(imm) => {
                      let next = insn.next();
                      self.set_pc_const(next);
@@ -2318,7 +2515,7 @@ index 75d28d6..f151c5d 100644
                      self.sync();
                      let imm = self.b.ins().iconst(I32, *imm as i64);
                      self.b.ins().call(self.h.svc, &[self.cpu, imm]);
-@@ -1284,6 +2367,7 @@ impl Lower<'_, '_> {
+@@ -1284,6 +2500,7 @@ impl Lower<'_, '_> {
                  Stmt::Return(e) => {
                      let v = self.expr(e, &t);
                      self.set_pc(v);
@@ -2326,7 +2523,7 @@ index 75d28d6..f151c5d 100644
                      self.leave();
                      return true;
                  }
-@@ -1327,8 +2411,7 @@ impl Lower<'_, '_> {
+@@ -1327,8 +2544,7 @@ impl Lower<'_, '_> {
                      let v = self.expr(e, &t);
                      self.set_pc(v);
                      self.sync();
@@ -2336,7 +2533,7 @@ index 75d28d6..f151c5d 100644
                      self.after_call(insn.next());
                      return true;
                  }
-@@ -1377,20 +2460,27 @@ pub struct CompileReport {
+@@ -1377,20 +2593,28 @@ pub struct CompileReport {
  pub fn compile_program(
      space: &CodeSpace,
      entries: &BTreeSet<u64>,
@@ -2346,6 +2543,7 @@ index 75d28d6..f151c5d 100644
      jobs: usize,
      fast_regs: bool,
 +    mem_mode: MemMode,
++    fp: FpMode,
      progress: &(dyn Fn(usize, usize) + Sync),
  ) -> Result<CompileReport, String> {
      std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -2365,11 +2563,12 @@ index 75d28d6..f151c5d 100644
      let obj_path = |i: usize| dir.join(format!("chunk{i:05}.obj"));
  
      std::thread::scope(|scope| {
-@@ -1404,8 +2494,18 @@ pub fn compile_program(
+@@ -1404,8 +2628,19 @@ pub fn compile_program(
                      let result = (|| -> Result<(), String> {
                          let mut c = object_compiler(isa.clone(), &format!("chunk{i}"))?;
                          c.set_fast_regs(fast_regs);
 +                        c.set_mem_mode(mem_mode);
++                        c.set_fp_mode(fp);
                          for &entry in chunks[i] {
                              let f = build_function(space, entry, entries);
 +                            let f = crate::discover::inline_small_leaves(f, |t| {
@@ -2384,6 +2583,933 @@ index 75d28d6..f151c5d 100644
                              instructions.fetch_add(f.insn_count(), Ordering::Relaxed);
                              c.compile(&f, entries)?;
                          }
+diff --git a/crates/recomp/src/clif/vector.rs b/crates/recomp/src/clif/vector.rs
+new file mode 100644
+index 0000000..f6e7f14
+--- /dev/null
++++ b/crates/recomp/src/clif/vector.rs
+@@ -0,0 +1,921 @@
++//! Native lowering of the common AdvSIMD and scalar FP instructions.
++//!
++//! The lifter describes these lane by lane on 64-bit halves, which is exact
++//! but makes every lane travel through a general register. Here the same
++//! instructions become whole 128-bit (or scalar) host operations. Results the
++//! host computes differently (NaNs, the tininess edge of flush-to-zero,
++//! subnormals through min/max) branch to the same exact helpers the IR uses.
++//! `tests/vector_regs.rs` checks every form against the IR.
++//!
++//! Only words the lifter turns into IR are handled, so the register and flag
++//! plans computed from that IR hold here too.
++
++use super::*;
++
++fn bits(w: u32, lo: u32, n: u32) -> u32 {
++    (w >> lo) & ((1 << n) - 1)
++}
++
++fn lane_type(es: u32) -> ir::Type {
++    match es {
++        8 => types::I8X16,
++        16 => types::I16X8,
++        32 => types::I32X4,
++        _ => types::I64X2,
++    }
++}
++
++/// Byte mask that picks elements of size `es` from the concatenation of two
++/// registers, one per result element.
++fn pick(es: u32, f: impl Fn(u8) -> u8) -> [u8; 16] {
++    let eb = (es / 8) as u8;
++    std::array::from_fn(|i| f(i as u8 / eb) * eb + i as u8 % eb)
++}
++
++#[derive(Clone, Copy, PartialEq)]
++enum Bin {
++    Add,
++    Sub,
++    Mul,
++    Div,
++}
++
++impl Lower<'_, '_> {
++    /// Lowers `insn` natively; false leaves it to the IR.
++    pub(super) fn native_fp(&mut self, insn: &Insn) -> bool {
++        if !HOST_FLUSHES || insn.stmts.iter().any(|s| matches!(s, Stmt::Simd(_) | Stmt::Undefined(_))) {
++            return false;
++        }
++        let w = insn.word;
++        if w & 0x9f20_0400 == 0x0e20_0400 {
++            self.n_three_same(w)
++        } else if w & 0x9f3e_0c00 == 0x0e20_0800 {
++            self.n_two_reg_misc(w)
++        } else if w & 0xbf20_8c00 == 0x0e00_0800 {
++            self.n_permute(w)
++        } else if w & 0xbfe0_8400 == 0x2e00_0000 {
++            self.n_ext(w)
++        } else if w & 0xffe0_8400 == 0x6e00_0400 {
++            self.n_ins_element(w)
++        } else if w & 0xffe0_fc00 == 0x4e00_1c00 {
++            self.n_ins_general(w)
++        } else if w & 0xbfe0_fc00 == 0x0e00_0400 || w & 0xffe0_fc00 == 0x5e00_0400 {
++            self.n_dup_element(w)
++        } else if w & 0xbfe0_fc00 == 0x0e00_0c00 {
++            self.n_dup_general(w)
++        } else if w & 0x9f80_0400 == 0x0f00_0400 && bits(w, 19, 4) != 0 {
++            self.n_shift(w)
++        } else if w & 0x9f00_0400 == 0x0f00_0000 || w & 0xdf00_0400 == 0x5f00_0000 {
++            self.n_by_element(w)
++        } else if bits(w, 22, 2) <= 1 {
++            if w & 0xff20_0c00 == 0x1e20_0800 {
++                self.n_fp_dp2(w)
++            } else if w & 0xff00_0000 == 0x1f00_0000 {
++                self.n_fp_dp3(w)
++            } else if w & 0xff20_7c00 == 0x1e20_4000 {
++                self.n_fp_dp1(w)
++            } else if w & 0xff20_3c00 == 0x1e20_2000 {
++                self.n_fp_compare(w)
++            } else if w & 0xff20_0c00 == 0x1e20_0c00 {
++                self.n_fp_select(w)
++            } else {
++                false
++            }
++        } else {
++            false
++        }
++    }
++
++    fn vconst128(&mut self, v: u128) -> Value {
++        let k = self.b.func.dfg.constants.insert(ir::ConstantData::from(v.to_le_bytes().to_vec()));
++        self.b.ins().vconst(types::I64X2, k)
++    }
++
++    fn vsplat(&mut self, x: u64, es: u32) -> Value {
++        let m = if es == 64 { x } else { x & ((1 << es) - 1) };
++        let mut v = 0u128;
++        for i in 0..128 / es {
++            v |= (m as u128) << (i * es);
++        }
++        let c = self.vconst128(v);
++        self.vcast(lane_type(es), c)
++    }
++
++    /// Writes a vector result; a 64-bit form clears the upper half.
++    fn n_write(&mut self, rd: u32, v: Value, q: bool) -> bool {
++        let v = self.vcast(types::I64X2, v);
++        let v = if q { v } else { self.low(v, 64) };
++        self.vwrite(rd as u8, v);
++        true
++    }
++
++    /// Keeps the low `n` bits of a register.
++    fn low(&mut self, v: Value, n: u32) -> Value {
++        let m = self.vconst128((1u128 << n) - 1);
++        self.b.ins().band(v, m)
++    }
++
++    fn vlanes(&mut self, reg: u32, es: u32) -> Value {
++        let v = self.vread(reg as u8);
++        self.vcast(lane_type(es), v)
++    }
++
++    fn vf32(&mut self, v: Value) -> Value {
++        self.vcast(types::F32X4, v)
++    }
++
++    /// Writes one half of a register; `v` holds the current other half, which
++    /// the caller read with `vread`.
++    fn vwrite_half(&mut self, reg: u32, v: Value, hi: bool) -> bool {
++        let v = self.vcast(types::I64X2, v);
++        let slot = v_slot(reg as u8, hi);
++        let Some(c) = &mut self.cache else {
++            let x = self.b.ins().extractlane(v, hi as u8);
++            self.store_cpu(slot_offset(slot), x);
++            return true;
++        };
++        c.state.valid |= 1 << slot;
++        c.state.dirty |= 1 << slot;
++        let var = c.vvars[reg as usize];
++        self.b.def_var(var, v);
++        true
++    }
++
++    /// The result is `slow` when any lane of `bad` is set, otherwise `fast`.
++    fn n_or(&mut self, bad: Value, fast: Value, slow: impl FnOnce(&mut Self) -> Value) -> Value {
++        let any = self.b.ins().vany_true(bad);
++        self.n_branch(any, fast, slow)
++    }
++
++    fn n_branch(&mut self, bad: Value, fast: Value, slow: impl FnOnce(&mut Self) -> Value) -> Value {
++        let fast = self.vcast(types::I64X2, fast);
++        let cold = self.b.create_block();
++        let done = self.b.create_block();
++        self.b.append_block_param(done, types::I64X2);
++        self.b.ins().brif(bad, cold, &[], done, &[BlockArg::Value(fast)]);
++        self.b.set_cold_block(cold);
++        self.b.switch_to_block(cold);
++        let r = slow(self);
++        self.b.ins().jump(done, &[BlockArg::Value(r)]);
++        self.b.switch_to_block(done);
++        self.b.block_params(done)[0]
++    }
++
++    /// Lanes that are NaN or, when that is kept exact, ± the smallest normal
++    /// (see `not_min_normal`).
++    fn n_bad32(&mut self, r: Value) -> Value {
++        if self.fp == FpMode::Fast {
++            let r = self.vf32(r);
++            return self.b.ins().fcmp(FloatCC::Unordered, r, r);
++        }
++        let b = self.vcast(types::I32X4, r);
++        let m = self.vsplat(0x7fff_ffff, 32);
++        let a = self.b.ins().band(b, m);
++        let inf = self.vsplat(0x7f80_0000, 32);
++        let min = self.vsplat(0x0080_0000, 32);
++        // `a` has no sign bit, so a signed compare (one SSE instruction) works.
++        let nan = self.b.ins().icmp(IntCC::SignedGreaterThan, a, inf);
++        let edge = self.b.ins().icmp(IntCC::Equal, a, min);
++        self.b.ins().bor(nan, edge)
++    }
++
++    /// `f(half)` for the halves in use, as one register.
++    fn n_halves(&mut self, q: bool, mut f: impl FnMut(&mut Self, u8) -> Value) -> Value {
++        let lo = f(self, 0);
++        let v = self.b.ins().scalar_to_vector(types::I64X2, lo);
++        if !q {
++            return v;
++        }
++        let hi = f(self, 1);
++        self.b.ins().insertlane(v, hi, 1)
++    }
++
++    /// The exact helper on each 32-bit lane.
++    fn n_lanes_slow(&mut self, o: Op, ins: &[Value], q: bool) -> Value {
++        self.n_halves(q, |me, h| {
++            let fpcr = me.load_cpu(abi::OFF_FPCR);
++            let mut one = |l: u8| {
++                let mut args: Vec<Value> = Vec::new();
++                for &x in ins {
++                    let x = me.vcast(types::I32X4, x);
++                    let e = me.b.ins().extractlane(x, 2 * h + l);
++                    args.push(me.z64(e));
++                }
++                args.push(fpcr);
++                me.call_op(o, &args)
++            };
++            let (lo, hi) = (one(0), one(1));
++            let hi = me.b.ins().ishl_imm_u(hi, 32);
++            me.b.ins().bor(lo, hi)
++        })
++    }
++
++    /// Four- or two-lane single precision arithmetic.
++    fn n_arith(&mut self, o: Bin, x: Value, y: Value, q: bool) -> Value {
++        let (a, b) = (self.vf32(x), self.vf32(y));
++        let (r, slow) = match o {
++            Bin::Add => (self.b.ins().fadd(a, b), Op::FAdd32x2),
++            Bin::Sub => (self.b.ins().fsub(a, b), Op::FSub32x2),
++            Bin::Mul => (self.b.ins().fmul(a, b), Op::FMul32x2),
++            Bin::Div => (self.b.ins().fdiv(a, b), Op::FDiv32),
++        };
++        self.n_checked(r, slow, &[x, y], q)
++    }
++
++    fn n_checked(&mut self, r: Value, slow: Op, ins: &[Value], q: bool) -> Value {
++        let r = self.vcast(types::I64X2, r);
++        let r = if q { r } else { self.low(r, 64) };
++        let bad = self.n_bad32(r);
++        self.n_or(bad, r, |l| {
++            if slow == Op::FDiv32 {
++                return l.n_lanes_slow(slow, ins, q);
++            }
++            // The packed helpers take two lanes per call.
++            l.n_halves(q, |l, h| {
++                let mut args: Vec<Value> = ins.iter().map(|&x| l.b.ins().extractlane(x, h)).collect();
++                args.push(l.load_cpu(abi::OFF_FPCR));
++                l.call_op(slow, &args)
++            })
++        })
++    }
++
++    /// Min or max, and the lanes that need the exact path. The host's
++    /// instructions return the second operand for NaNs and equal values, so
++    /// NaN lanes are bad and equal zeros merge their signs; a subnormal operand
++    /// comes back unflushed.
++    fn n_min_max(&mut self, x: Value, y: Value, min: bool, double: bool) -> (Value, Value) {
++        let (ft, es) = if double { (types::F64X2, 64) } else { (types::F32X4, 32) };
++        let it = lane_type(es);
++        let (a, b) = (self.vcast(ft, x), self.vcast(ft, y));
++        let pseudo = |l: &mut Self, a: Value, b: Value| {
++            // `b < a ? b : a` (min) or `a < b ? b : a` (max): one MINPS/MAXPS.
++            let c = if min { l.b.ins().fcmp(FloatCC::LessThan, b, a) } else { l.b.ins().fcmp(FloatCC::LessThan, a, b) };
++            let c = l.vcast(ft, c);
++            let r = l.b.ins().bitselect(c, b, a);
++            l.vcast(it, r)
++        };
++        let r1 = pseudo(self, a, b);
++        let r2 = pseudo(self, b, a);
++        let r = if min { self.b.ins().bor(r1, r2) } else { self.b.ins().band(r1, r2) };
++        let nan = self.b.ins().fcmp(FloatCC::Unordered, a, b);
++        // Times one: an operand the host compared as zero becomes zero.
++        let r = self.vcast(ft, r);
++        let one = self.vsplat(if double { 1f64.to_bits() } else { 1f32.to_bits() as u64 }, es);
++        let one = self.vcast(ft, one);
++        let r = self.b.ins().fmul(r, one);
++        (self.vcast(types::I64X2, r), self.vcast(types::I64X2, nan))
++    }
++
++    /// Operands of a pairwise instruction: the even and the odd elements of
++    /// `n` followed by `m`.
++    fn n_pairs(&mut self, rn: u32, rm: u32, es: u32, q: bool) -> (Value, Value) {
++        let (mut n, mut m) = (self.vread(rn as u8), self.vread(rm as u8));
++        if !q {
++            n = self.vshuffle(n, m, pick(64, |i| 2 * i));
++            m = n;
++        }
++        let a = self.vshuffle(n, m, pick(es, |i| 2 * i));
++        let b = self.vshuffle(n, m, pick(es, |i| 2 * i + 1));
++        (a, b)
++    }
++
++    fn n_three_same(&mut self, w: u32) -> bool {
++        let (q, u) = (bits(w, 30, 1) == 1, bits(w, 29, 1));
++        let (size, rm, opcode, rn, rd) = (bits(w, 22, 2), bits(w, 16, 5), bits(w, 11, 5), bits(w, 5, 5), bits(w, 0, 5));
++        if opcode == 0b00011 {
++            let (n, m) = (self.vread(rn as u8), self.vread(rm as u8));
++            let r = match (u, size) {
++                (0, 0) => self.b.ins().band(n, m),
++                (0, 1) => self.b.ins().band_not(n, m),
++                (0, 2) => self.b.ins().bor(n, m),
++                (0, _) => {
++                    let m = self.b.ins().bnot(m);
++                    self.b.ins().bor(n, m)
++                }
++                (_, 0) => self.b.ins().bxor(n, m),
++                (_, _) => {
++                    let d = self.vread(rd as u8);
++                    match size {
++                        1 => self.b.ins().bitselect(d, n, m),
++                        2 => self.b.ins().bitselect(m, n, d),
++                        _ => self.b.ins().bitselect(m, d, n),
++                    }
++                }
++            };
++            return self.n_write(rd, r, q);
++        }
++        if opcode >= 0b11000 {
++            return size & 1 == 0 && self.n_three_same_fp(w);
++        }
++        let es = 8u32 << size;
++        if size == 3 && !q {
++            return false;
++        }
++        let ty = lane_type(es);
++        let signed = u == 0;
++        if opcode == 0b10111 && u == 0 || matches!(opcode, 0b10100 | 0b10101) && size != 3 {
++            let (a, b) = self.n_pairs(rn, rm, es, q);
++            let (a, b) = (self.vcast(ty, a), self.vcast(ty, b));
++            let r = match (opcode, signed) {
++                (0b10111, _) => self.b.ins().iadd(a, b),
++                (0b10100, true) => self.b.ins().smax(a, b),
++                (0b10100, false) => self.b.ins().umax(a, b),
++                (_, true) => self.b.ins().smin(a, b),
++                (_, false) => self.b.ins().umin(a, b),
++            };
++            return self.n_write(rd, r, q);
++        }
++        let (a, b) = (self.vlanes(rn, es), self.vlanes(rm, es));
++        let r = match (u, opcode) {
++            (0, 0b00110) => self.b.ins().icmp(IntCC::SignedGreaterThan, a, b),
++            (1, 0b00110) => self.b.ins().icmp(IntCC::UnsignedGreaterThan, a, b),
++            (0, 0b00111) => self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, a, b),
++            (1, 0b00111) => self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, a, b),
++            (0, 0b10001) => {
++                let t = self.b.ins().band(a, b);
++                let zero = self.vsplat(0, es);
++                self.b.ins().icmp(IntCC::NotEqual, t, zero)
++            }
++            (1, 0b10001) => self.b.ins().icmp(IntCC::Equal, a, b),
++            (0, 0b10000) => self.b.ins().iadd(a, b),
++            (1, 0b10000) => self.b.ins().isub(a, b),
++            (0, 0b01100) if size != 3 => self.b.ins().smax(a, b),
++            (1, 0b01100) if size != 3 => self.b.ins().umax(a, b),
++            (0, 0b01101) if size != 3 => self.b.ins().smin(a, b),
++            (1, 0b01101) if size != 3 => self.b.ins().umin(a, b),
++            (0, 0b10011) if size == 1 || size == 2 => self.b.ins().imul(a, b),
++            _ => return false,
++        };
++        self.n_write(rd, r, q)
++    }
++
++    /// Single precision FP of the three-same class.
++    fn n_three_same_fp(&mut self, w: u32) -> bool {
++        let (q, u, a_bit) = (bits(w, 30, 1) == 1, bits(w, 29, 1), bits(w, 23, 1));
++        let (rm, opcode, rn, rd) = (bits(w, 16, 5), bits(w, 11, 5), bits(w, 5, 5), bits(w, 0, 5));
++        let r = match (u, a_bit, opcode) {
++            (0, _, 0b11010) | (1, 0, 0b11011) | (1, 0, 0b11111) => {
++                let (a, b) = (self.vread(rn as u8), self.vread(rm as u8));
++                let o = match (opcode, a_bit) {
++                    (0b11010, 0) => Bin::Add,
++                    (0b11010, _) => Bin::Sub,
++                    (0b11011, _) => Bin::Mul,
++                    _ => Bin::Div,
++                };
++                self.n_arith(o, a, b, q)
++            }
++            (1, 0, 0b11010) => {
++                let (a, b) = self.n_pairs(rn, rm, 32, q);
++                self.n_arith(Bin::Add, a, b, q)
++            }
++            (0, _, 0b11001) => {
++                let m = self.vread(rm as u8);
++                self.n_fma(rd, rn, m, a_bit == 1, q)
++            }
++            (_, _, 0b11110) | (_, _, 0b11000) => {
++                let (a, b) = if u == 0 { (self.vread(rn as u8), self.vread(rm as u8)) } else { self.n_pairs(rn, rm, 32, q) };
++                let min = a_bit == 1;
++                let slow = match (min, opcode) {
++                    (false, 0b11110) => Op::FMax32,
++                    (true, 0b11110) => Op::FMin32,
++                    (false, _) => Op::FMaxNm32,
++                    _ => Op::FMinNm32,
++                };
++                let (mut r, mut bad) = self.n_min_max(a, b, min, false);
++                if !q {
++                    r = self.low(r, 64);
++                    bad = self.low(bad, 64);
++                }
++                self.n_or(bad, r, |l| l.n_lanes_slow(slow, &[a, b], q))
++            }
++            (0, 0, 0b11100) | (1, _, 0b11100) => {
++                let (a, b) = (self.vread(rn as u8), self.vread(rm as u8));
++                let (a, b) = (self.vf32(a), self.vf32(b));
++                let cc = match (u, a_bit) {
++                    (0, _) => FloatCC::Equal,
++                    (_, 0) => FloatCC::GreaterThanOrEqual,
++                    _ => FloatCC::GreaterThan,
++                };
++                self.b.ins().fcmp(cc, a, b)
++            }
++            _ => return false,
++        };
++        self.n_write(rd, r, q)
++    }
++
++    /// `rd + rn * m`, or `rd - rn * m`.
++    fn n_fma(&mut self, rd: u32, rn: u32, m: Value, sub: bool, q: bool) -> Value {
++        let (d, mut n) = (self.vread(rd as u8), self.vread(rn as u8));
++        if sub {
++            let s = self.vconst128(0x8000_0000_8000_0000_8000_0000_8000_0000);
++            n = self.b.ins().bxor(n, s);
++        }
++        let (fd, fa, fm) = (self.vf32(d), self.vf32(n), self.vf32(m));
++        let r = self.b.ins().fma(fa, fm, fd);
++        self.n_checked(r, Op::FMulAdd32x2, &[d, n, m], q)
++    }
++
++    fn n_two_reg_misc(&mut self, w: u32) -> bool {
++        let (q, u) = (bits(w, 30, 1) == 1, bits(w, 29, 1));
++        let (size, opcode, rn, rd) = (bits(w, 22, 2), bits(w, 12, 5), bits(w, 5, 5), bits(w, 0, 5));
++        let es = 8u32 << size;
++        let r = match (u, size, opcode) {
++            (1, 0, 0b00101) => {
++                let n = self.vread(rn as u8);
++                self.b.ins().bnot(n)
++            }
++            (0, 0..=2, 0b10010) => {
++                // XTN / XTN2.
++                let n = self.vread(rn as u8);
++                let eb = (es / 8) as usize;
++                let narrow = |i: usize| (i / eb * 2 * eb + i % eb) as u8;
++                if !q {
++                    let r = self.n_table(n, std::array::from_fn(|i| if i < 8 { narrow(i) } else { 0x80 }));
++                    return self.n_write(rd, r, true);
++                }
++                let d = self.vread(rd as u8);
++                let r = self.vshuffle(d, n, std::array::from_fn(|i| if i < 8 { i as u8 } else { 16 + narrow(i - 8) }));
++                return self.vwrite_half(rd, r, true);
++            }
++            (_, 0..=2, 0b00000) if u == 0 || size < 2 => {
++                // REV64, REV32.
++                let block = if u == 0 { 8usize } else { 4 };
++                let eb = (es / 8) as usize;
++                let n = self.vread(rn as u8);
++                let from = |i: usize| ((i / block + 1) * block - eb - (i % block) / eb * eb + i % eb) as u8;
++                self.vshuffle(n, n, std::array::from_fn(from))
++            }
++            (_, 2..=3, 0b01111) if size == 2 || q => {
++                let n = self.vlanes(rn, es);
++                let sign = self.vsplat(1 << (es - 1), es);
++                if u == 1 { self.b.ins().bxor(n, sign) } else { self.b.ins().band_not(n, sign) }
++            }
++            (_, 2, 0b01100..=0b01110) => {
++                let cc = match (u, opcode) {
++                    (0, 0b01100) => FloatCC::GreaterThan,
++                    (1, 0b01100) => FloatCC::GreaterThanOrEqual,
++                    (0, 0b01101) => FloatCC::Equal,
++                    (1, 0b01101) => FloatCC::LessThanOrEqual,
++                    (0, _) => FloatCC::LessThan,
++                    _ => return false,
++                };
++                let n = self.vread(rn as u8);
++                let n = self.vf32(n);
++                let zero = self.vconst128(0);
++                let zero = self.vf32(zero);
++                self.b.ins().fcmp(cc, n, zero)
++            }
++            (_, _, 0b01000..=0b01011) if size != 3 || q => {
++                let n = self.vlanes(rn, es);
++                let zero = self.vsplat(0, es);
++                match (u, opcode) {
++                    (0, 0b01000) => self.b.ins().icmp(IntCC::SignedGreaterThan, n, zero),
++                    (1, 0b01000) => self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, n, zero),
++                    (0, 0b01001) => self.b.ins().icmp(IntCC::Equal, n, zero),
++                    (1, 0b01001) => self.b.ins().icmp(IntCC::SignedLessThanOrEqual, n, zero),
++                    (0, 0b01010) => self.b.ins().icmp(IntCC::SignedLessThan, n, zero),
++                    (0, 0b01011) => self.b.ins().iabs(n),
++                    (1, 0b01011) => self.b.ins().isub(zero, n),
++                    _ => return false,
++                }
++            }
++            (_, 0, 0b11101) => {
++                let n = self.vlanes(rn, 32);
++                if u == 0 { self.b.ins().fcvt_from_sint(types::F32X4, n) } else { self.b.ins().fcvt_from_uint(types::F32X4, n) }
++            }
++            _ => return false,
++        };
++        self.n_write(rd, r, q)
++    }
++
++    /// Bytes of `v` by index; 0x80 gives zero.
++    fn n_table(&mut self, v: Value, m: [u8; 16]) -> Value {
++        let v = self.vcast(types::I8X16, v);
++        let k = self.vconst128(u128::from_le_bytes(m));
++        let k = self.vcast(types::I8X16, k);
++        if cfg!(target_arch = "x86_64") { self.b.ins().x86_pshufb(v, k) } else { self.b.ins().swizzle(v, k) }
++    }
++
++    /// UZP, TRN and ZIP.
++    fn n_permute(&mut self, w: u32) -> bool {
++        let q = bits(w, 30, 1) == 1;
++        let (size, rm, opc, rn, rd) = (bits(w, 22, 2), bits(w, 16, 5), bits(w, 12, 3), bits(w, 5, 5), bits(w, 0, 5));
++        if (size == 3 && !q) || opc & 3 == 0 {
++            return false;
++        }
++        let es = 8u32 << size;
++        // `per` elements in a register, `n` of them in use.
++        let per = (128 / es) as u8;
++        let n = if q { per } else { per / 2 };
++        let odd = (opc >> 2) as u8;
++        let from = |k: u8| -> u8 {
++            if k >= n {
++                return k;
++            }
++            match opc & 3 {
++                1 if k < n / 2 => 2 * k + odd,
++                1 => per + 2 * (k - n / 2) + odd,
++                2 => k / 2 * 2 + odd + k % 2 * per,
++                _ => k / 2 + odd * (n / 2) + k % 2 * per,
++            }
++        };
++        let (a, b) = (self.vread(rn as u8), self.vread(rm as u8));
++        let r = self.vshuffle(a, b, pick(es, from));
++        self.n_write(rd, r, q)
++    }
++
++    fn n_ext(&mut self, w: u32) -> bool {
++        let q = bits(w, 30, 1) == 1;
++        let (rm, imm, rn, rd) = (bits(w, 16, 5), bits(w, 11, 4) as u8, bits(w, 5, 5), bits(w, 0, 5));
++        if !q && imm >= 8 {
++            return false;
++        }
++        let (a, b) = (self.vread(rn as u8), self.vread(rm as u8));
++        let r = if q {
++            self.vshuffle(a, b, std::array::from_fn(|i| imm + i as u8))
++        } else {
++            let c = self.vshuffle(a, b, pick(64, |i| 2 * i));
++            self.vshuffle(c, c, std::array::from_fn(|i| (imm + i as u8) & 15))
++        };
++        self.n_write(rd, r, q)
++    }
++
++    fn n_ins_element(&mut self, w: u32) -> bool {
++        let (imm5, imm4, rn, rd) = (bits(w, 16, 5), bits(w, 11, 4), bits(w, 5, 5), bits(w, 0, 5));
++        let size = imm5.trailing_zeros();
++        if size != 2 && size != 3 {
++            return false;
++        }
++        let es = 8u32 << size;
++        let (to, from) = ((imm5 >> (size + 1)) as u8, (imm4 >> size) as u8);
++        let n = self.vread(rn as u8);
++        let d = self.vread(rd as u8);
++        let r = if es == 64 {
++            self.vshuffle(d, n, pick(64, |i| if i == to { 2 + from } else { i }))
++        } else {
++            let n = self.vf32(n);
++            let x = self.b.ins().extractlane(n, from);
++            let d = self.vf32(d);
++            self.b.ins().insertlane(d, x, to)
++        };
++        self.vwrite_half(rd, r, to as u32 * es >= 64)
++    }
++
++    fn n_ins_general(&mut self, w: u32) -> bool {
++        let (imm5, rn, rd) = (bits(w, 16, 5), bits(w, 5, 5), bits(w, 0, 5));
++        let size = imm5.trailing_zeros();
++        if size > 3 {
++            return false;
++        }
++        let es = 8u32 << size;
++        let to = imm5 >> (size + 1);
++        let x = if rn == 31 { self.iconst(0) } else { self.read(x_slot(rn as u8)) };
++        let x = if es == 64 { x } else { self.b.ins().ireduce(lane_type(es).lane_type(), x) };
++        let d = self.vlanes(rd, es);
++        let r = self.b.ins().insertlane(d, x, to as u8);
++        self.vwrite_half(rd, r, to * es >= 64)
++    }
++
++    fn n_dup_element(&mut self, w: u32) -> bool {
++        let scalar = w >> 28 & 1 == 1;
++        let q = bits(w, 30, 1) == 1 && !scalar;
++        let (imm5, rn, rd) = (bits(w, 16, 5), bits(w, 5, 5), bits(w, 0, 5));
++        let size = imm5.trailing_zeros();
++        if size != 2 && size != 3 || size == 3 && !scalar && !q {
++            return false;
++        }
++        let es = 8u32 << size;
++        let from = (imm5 >> (size + 1)) as u8;
++        let n = self.vread(rn as u8);
++        let r = self.vshuffle(n, n, pick(es, |_| from));
++        let r = if q { r } else { self.low(r, if scalar { es } else { 64 }) };
++        self.n_write(rd, r, true)
++    }
++
++    fn n_dup_general(&mut self, w: u32) -> bool {
++        let q = bits(w, 30, 1) == 1;
++        let (imm5, rn, rd) = (bits(w, 16, 5), bits(w, 5, 5), bits(w, 0, 5));
++        let size = imm5.trailing_zeros();
++        if size > 3 || size == 3 && !q {
++            return false;
++        }
++        let ty = lane_type(8 << size);
++        let x = if rn == 31 { self.iconst(0) } else { self.read(x_slot(rn as u8)) };
++        let x = if size == 3 { x } else { self.b.ins().ireduce(ty.lane_type(), x) };
++        let r = self.b.ins().splat(ty, x);
++        self.n_write(rd, r, q)
++    }
++
++    /// SHL, SSHR/USHR, SSRA/USRA and SSHLL/USHLL by immediate.
++    fn n_shift(&mut self, w: u32) -> bool {
++        let (q, u) = (bits(w, 30, 1) == 1, bits(w, 29, 1));
++        let (immh, immb, opcode, rn, rd) = (bits(w, 19, 4), bits(w, 16, 3), bits(w, 11, 5), bits(w, 5, 5), bits(w, 0, 5));
++        let es = 8u32 << (31 - immh.leading_zeros());
++        let imm = immh << 3 | immb;
++        match opcode {
++            0b01010 if u == 0 && (es < 64 || q) => {
++                let n = self.vlanes(rn, es);
++                let k = self.b.ins().iconst(I32, (imm - es) as i64);
++                let r = self.b.ins().ishl(n, k);
++                self.n_write(rd, r, q)
++            }
++            0b00000 | 0b00010 if es < 64 || q => {
++                let shift = 2 * es - imm;
++                let n = self.vlanes(rn, es);
++                let k = self.b.ins().iconst(I32, shift.min(es - 1) as i64);
++                let mut r = if u == 0 {
++                    self.b.ins().sshr(n, k)
++                } else if shift >= es {
++                    self.vsplat(0, es)
++                } else {
++                    self.b.ins().ushr(n, k)
++                };
++                if opcode == 0b00010 {
++                    let d = self.vlanes(rd, es);
++                    r = self.b.ins().iadd(d, r);
++                }
++                self.n_write(rd, r, q)
++            }
++            0b10100 if es < 64 => {
++                let n = self.vlanes(rn, es);
++                let r = match (u, q) {
++                    (0, false) => self.b.ins().swiden_low(n),
++                    (0, true) => self.b.ins().swiden_high(n),
++                    (_, false) => self.b.ins().uwiden_low(n),
++                    (_, true) => self.b.ins().uwiden_high(n),
++                };
++                let k = self.b.ins().iconst(I32, (imm - es) as i64);
++                let r = if imm == es { r } else { self.b.ins().ishl(r, k) };
++                self.n_write(rd, r, true)
++            }
++            _ => false,
++        }
++    }
++
++    /// FMUL, FMLA and FMLS by element.
++    fn n_by_element(&mut self, w: u32) -> bool {
++        let scalar = w >> 28 & 1 == 1;
++        let q = bits(w, 30, 1) == 1;
++        let (u, size, opcode) = (bits(w, 29, 1), bits(w, 22, 2), bits(w, 12, 4));
++        if u != 0 || size != 0b10 || !matches!(opcode, 0b0001 | 0b0101 | 0b1001) {
++            return false;
++        }
++        let index = (bits(w, 11, 1) << 1 | bits(w, 21, 1)) as u8;
++        let (rm, rn, rd) = (bits(w, 16, 5), bits(w, 5, 5), bits(w, 0, 5));
++        let m = self.vread(rm as u8);
++        if scalar {
++            let m = self.vf32(m);
++            let m = self.b.ins().extractlane(m, index);
++            let n = self.fread(rn, false);
++            let r = if opcode == 0b1001 {
++                let r = self.b.ins().fmul(n, m);
++                self.n_scalar(r, Op::FMul32, &[n, m], false)
++            } else {
++                let n = if opcode == 0b0101 { self.b.ins().fneg(n) } else { n };
++                let d = self.fread(rd, false);
++                let r = self.b.ins().fma(n, m, d);
++                self.n_scalar(r, Op::FMulAdd32, &[d, n, m], false)
++            };
++            self.vwrite(rd as u8, r);
++            return true;
++        }
++        let m = self.vshuffle(m, m, pick(32, |_| index));
++        let r = if opcode == 0b1001 {
++            let n = self.vread(rn as u8);
++            self.n_arith(Bin::Mul, n, m, q)
++        } else {
++            self.n_fma(rd, rn, m, opcode == 0b0101, q)
++        };
++        self.n_write(rd, r, q)
++    }
++
++    /// The scalar in the low lane of a V register.
++    pub(super) fn fread(&mut self, reg: u32, double: bool) -> Value {
++        let v = self.vread_low(reg as u8);
++        let v = self.vcast(if double { types::F64X2 } else { types::F32X4 }, v);
++        self.b.ins().extractlane(v, 0)
++    }
++
++    /// A V register of which only the low half is used.
++    fn vread_low(&mut self, reg: u8) -> Value {
++        let (lo, hi) = (v_slot(reg, false), v_slot(reg, true));
++        let state = self.cache.as_ref().map(|c| c.state.valid);
++        if let Some(valid) = state {
++            let var = self.cache.as_ref().unwrap().vvars[reg as usize];
++            if valid >> lo & 1 != 0 {
++                return self.b.use_var(var);
++            }
++            if valid >> hi & 1 != 0 {
++                self.read(lo);
++                return self.b.use_var(var);
++            }
++        }
++        let x = self.b.ins().load(types::F64, cpu_flags(), self.cpu, slot_offset(lo) as i32);
++        let v = self.b.ins().scalar_to_vector(types::F64X2, x);
++        let v = self.vcast(types::I64X2, v);
++        if let Some(c) = &mut self.cache {
++            c.state.valid |= 1 << lo;
++            let var = c.vvars[reg as usize];
++            self.b.def_var(var, v);
++        }
++        v
++    }
++
++    fn fbits(&mut self, f: Value, double: bool) -> Value {
++        self.b.ins().bitcast(if double { I64 } else { I32 }, MemFlagsData::new(), f)
++    }
++
++    /// A scalar result as a whole register, other bits zero.
++    fn fwhole(&mut self, f: Value, double: bool) -> Value {
++        let v = self.b.ins().scalar_to_vector(if double { types::F64X2 } else { types::F32X4 }, f);
++        self.vcast(types::I64X2, v)
++    }
++
++    /// A scalar arithmetic result; NaNs and the smallest normal take the
++    /// exact path (so do results near the largest number, which makes the
++    /// test one comparison).
++    fn n_scalar(&mut self, r: Value, op: Op, ins: &[Value], double: bool) -> Value {
++        let fast = self.fwhole(r, double);
++        if self.fp == FpMode::Fast {
++            let nan = self.b.ins().fcmp(FloatCC::Unordered, r, r);
++            return self.n_branch(nan, fast, |l| l.n_scalar_slow(op, ins, double));
++        }
++        let b = self.fbits(r, double);
++        let (top, min, limit) = if double {
++            let t = self.b.ins().ushr_imm_u(b, 32);
++            (self.b.ins().ireduce(I32, t), 0x0010_0000, 0x7fe0_0000)
++        } else {
++            (b, 0x0080_0000, 0x7f00_0000)
++        };
++        let a = self.b.ins().band_imm_u(top, 0x7fff_ffff);
++        let a = self.b.ins().bxor_imm_u(a, min);
++        let a = self.b.ins().iadd_imm_s(a, -1);
++        let bad = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThanOrEqual, a, limit - 1);
++        self.n_branch(bad, fast, |l| l.n_scalar_slow(op, ins, double))
++    }
++
++    fn n_scalar_slow(&mut self, op: Op, ins: &[Value], double: bool) -> Value {
++        let mut args: Vec<Value> = Vec::new();
++        for &x in ins {
++            let x = self.fbits(x, double);
++            args.push(if double { x } else { self.z64(x) });
++        }
++        args.push(self.load_cpu(abi::OFF_FPCR));
++        let r = self.call_op(op, &args);
++        self.b.ins().scalar_to_vector(types::I64X2, r)
++    }
++
++    fn n_fp_dp2(&mut self, w: u32) -> bool {
++        let double = bits(w, 22, 2) == 1;
++        let (rm, opcode, rn, rd) = (bits(w, 16, 5), bits(w, 12, 4), bits(w, 5, 5), bits(w, 0, 5));
++        let o = |s: Op, d: Op| if double { d } else { s };
++        let r = match opcode {
++            0..=3 | 8 => {
++                let (a, b) = (self.fread(rn, double), self.fread(rm, double));
++                let (r, op) = match opcode {
++                    0 | 8 => (self.b.ins().fmul(a, b), o(Op::FMul32, Op::FMul64)),
++                    1 => (self.b.ins().fdiv(a, b), o(Op::FDiv32, Op::FDiv64)),
++                    2 => (self.b.ins().fadd(a, b), o(Op::FAdd32, Op::FAdd64)),
++                    _ => (self.b.ins().fsub(a, b), o(Op::FSub32, Op::FSub64)),
++                };
++                let r = self.n_scalar(r, op, &[a, b], double);
++                if opcode == 8 {
++                    let s = self.vconst128(if double { 1 << 63 } else { 1 << 31 });
++                    self.b.ins().bxor(r, s)
++                } else {
++                    r
++                }
++            }
++            4..=7 => {
++                let op = match opcode {
++                    4 => o(Op::FMax32, Op::FMax64),
++                    5 => o(Op::FMin32, Op::FMin64),
++                    6 => o(Op::FMaxNm32, Op::FMaxNm64),
++                    _ => o(Op::FMinNm32, Op::FMinNm64),
++                };
++                let (a, b) = (self.vread_low(rn as u8), self.vread_low(rm as u8));
++                let (r, bad) = self.n_min_max(a, b, opcode & 1 == 1, double);
++                let es = if double { 64 } else { 32 };
++                let (r, bad) = (self.low(r, es), self.low(bad, es));
++                let ft = if double { types::F64X2 } else { types::F32X4 };
++                self.n_or(bad, r, |l| {
++                    let (a, b) = (l.vcast(ft, a), l.vcast(ft, b));
++                    let (a, b) = (l.b.ins().extractlane(a, 0), l.b.ins().extractlane(b, 0));
++                    l.n_scalar_slow(op, &[a, b], double)
++                })
++            }
++            _ => return false,
++        };
++        self.vwrite(rd as u8, r);
++        true
++    }
++
++    /// FMADD, FMSUB, FNMADD and FNMSUB.
++    fn n_fp_dp3(&mut self, w: u32) -> bool {
++        let double = bits(w, 22, 2) == 1;
++        let (rm, ra, rn, rd) = (bits(w, 16, 5), bits(w, 10, 5), bits(w, 5, 5), bits(w, 0, 5));
++        let (o1, o0) = (bits(w, 21, 1) == 1, bits(w, 15, 1) == 1);
++        let (mut a, mut n, m) = (self.fread(ra, double), self.fread(rn, double), self.fread(rm, double));
++        if o1 {
++            a = self.b.ins().fneg(a);
++        }
++        if o1 != o0 {
++            n = self.b.ins().fneg(n);
++        }
++        let r = self.b.ins().fma(n, m, a);
++        let r = self.n_scalar(r, if double { Op::FMulAdd64 } else { Op::FMulAdd32 }, &[a, n, m], double);
++        self.vwrite(rd as u8, r);
++        true
++    }
++
++    /// FMOV, FABS, FNEG and FSQRT.
++    fn n_fp_dp1(&mut self, w: u32) -> bool {
++        let double = bits(w, 22, 2) == 1;
++        let (opcode, rn, rd) = (bits(w, 15, 6), bits(w, 5, 5), bits(w, 0, 5));
++        let es = if double { 64 } else { 32 };
++        let r = match opcode {
++            0..=2 => {
++                let n = self.vread_low(rn as u8);
++                let r = self.low(n, if opcode == 1 { es - 1 } else { es });
++                if opcode == 2 {
++                    let s = self.vconst128(1 << (es - 1));
++                    self.b.ins().bxor(r, s)
++                } else {
++                    r
++                }
++            }
++            3 => {
++                let n = self.fread(rn, double);
++                let r = self.b.ins().sqrt(n);
++                self.n_scalar(r, if double { Op::FSqrt64 } else { Op::FSqrt32 }, &[n], double)
++            }
++            _ => return false,
++        };
++        self.vwrite(rd as u8, r);
++        true
++    }
++
++    fn n_fp_compare(&mut self, w: u32) -> bool {
++        if bits(w, 0, 3) != 0 || bits(w, 14, 2) != 0 {
++            return false;
++        }
++        let double = bits(w, 22, 2) == 1;
++        let (rm, rn) = (bits(w, 16, 5), bits(w, 5, 5));
++        let a = self.fread(rn, double);
++        let b = if bits(w, 3, 1) == 0 {
++            self.fread(rm, double)
++        } else if double {
++            self.b.ins().f64const(0.0)
++        } else {
++            self.b.ins().f32const(0.0)
++        };
++        let v = self.fp_flags(a, b);
++        self.write(NZCV_SLOT, v);
++        self.flags = Some(Flags::Fp { a, b });
++        true
++    }
++
++    /// FCSEL through general registers: a float select would be a branch.
++    fn n_fp_select(&mut self, w: u32) -> bool {
++        let double = bits(w, 22, 2) == 1;
++        let (rm, cond, rn, rd) = (bits(w, 16, 5), bits(w, 12, 4), bits(w, 5, 5), bits(w, 0, 5));
++        let holds = self.op(Op::Cond, &[Expr::Nzcv, Expr::Const(cond as u64)], &[None; 8]);
++        let ty = if double { types::I64X2 } else { types::I32X4 };
++        let (n, m) = (self.fread(rn, double), self.fread(rm, double));
++        let (n, m) = (self.fbits(n, double), self.fbits(m, double));
++        let r = self.b.ins().select(holds, n, m);
++        let r = self.b.ins().scalar_to_vector(ty, r);
++        self.n_write(rd, r, true)
++    }
++
++    /// The NZCV word of an FP comparison.
++    pub(super) fn fp_flags(&mut self, a: Value, b: Value) -> Value {
++        let uno = self.b.ins().fcmp(FloatCC::Unordered, a, b);
++        let eq = self.b.ins().fcmp(FloatCC::Equal, a, b);
++        let lt = self.b.ins().fcmp(FloatCC::LessThan, a, b);
++        let [u, e, less, greater] = [0b0011u64, 0b0110, 0b1000, 0b0010].map(|x| self.iconst(x << 28));
++        let r = self.b.ins().select(lt, less, greater);
++        let r = self.b.ins().select(eq, e, r);
++        self.b.ins().select(uno, u, r)
++    }
++}
++
++/// The comparison that gives condition `cc` after FCMP; `None` is "always".
++pub(super) fn fp_cond(cc: u64) -> Option<FloatCC> {
++    use FloatCC::*;
++    Some(match cc {
++        0 => Equal,
++        1 => NotEqual,
++        2 | 5 => UnorderedOrGreaterThanOrEqual,
++        3 | 4 => LessThan,
++        6 => Unordered,
++        7 => Ordered,
++        8 => UnorderedOrGreaterThan,
++        9 => LessThanOrEqual,
++        10 => GreaterThanOrEqual,
++        11 => UnorderedOrLessThan,
++        12 => GreaterThan,
++        13 => UnorderedOrLessThanOrEqual,
++        _ => return None,
++    })
++}
 diff --git a/crates/recomp/src/discover.rs b/crates/recomp/src/discover.rs
 index b5abfb6..7f392f8 100644
 --- a/crates/recomp/src/discover.rs
@@ -2485,14 +3611,15 @@ index b5abfb6..7f392f8 100644
 +    f
 +}
 diff --git a/crates/recomp/src/project.rs b/crates/recomp/src/project.rs
-index 1a521d1..dca6f8e 100644
+index 1a521d1..aea5516 100644
 --- a/crates/recomp/src/project.rs
 +++ b/crates/recomp/src/project.rs
-@@ -23,9 +23,12 @@ pub struct BuildOptions {
+@@ -23,9 +23,13 @@ pub struct BuildOptions {
      pub backend: Backend,
      pub jobs: usize,
      pub fast_regs: bool,
 +    pub mem_mode: clif::MemMode,
++    pub fp: clif::FpMode,
      pub profile: Option<PathBuf>,
      pub no_profile: bool,
      pub plugins: Vec<PathBuf>,
@@ -2501,11 +3628,12 @@ index 1a521d1..dca6f8e 100644
  }
  
  impl BuildOptions {
-@@ -37,9 +40,11 @@ impl BuildOptions {
+@@ -37,9 +41,12 @@ impl BuildOptions {
              backend: Backend::Cranelift,
              jobs: std::thread::available_parallelism().map_or(4, |n| n.get()),
              fast_regs: false,
 +            mem_mode: clif::MemMode::default(),
++            fp: clif::FpMode::default(),
              profile: None,
              no_profile: false,
              plugins: Vec::new(),
@@ -2513,7 +3641,7 @@ index 1a521d1..dca6f8e 100644
          }
      }
  }
-@@ -330,13 +335,21 @@ pub fn build(source: &Source, opts: &BuildOptions) -> Result<BuildReport, String
+@@ -330,13 +337,21 @@ pub fn build(source: &Source, opts: &BuildOptions) -> Result<BuildReport, String
                      eprintln!("kirikae: code generation {done}/{total} objects");
                  }
              };
@@ -2522,7 +3650,7 @@ index 1a521d1..dca6f8e 100644
 +                Some(path) => read_hot(path)?,
 +                None => Vec::new(),
 +            };
-+            let rep = clif::compile_program(&space, &entries, &hot, &project.join("obj"), FUNCTIONS_PER_OBJECT, opts.jobs, opts.fast_regs, opts.mem_mode, &progress)?;
++            let rep = clif::compile_program(&space, &entries, &hot, &project.join("obj"), FUNCTIONS_PER_OBJECT, opts.jobs, opts.fast_regs, opts.mem_mode, opts.fp, &progress)?;
              eprintln!("kirikae: generated {} instructions in {:.1}s", rep.instructions, t1.elapsed().as_secs_f64());
              let list: String = rep.objects.iter().map(|o| format!("{}\n", o.display())).collect();
              write(project.join("objects.txt"), list.as_bytes())?;
@@ -2536,7 +3664,7 @@ index 1a521d1..dca6f8e 100644
              write(src.join("main.rs"), CLIF_MAIN.replace("@PLUGINS@", &installs).as_bytes())?;
              (rep.functions, rep.instructions, reachable, space.words())
          }
-@@ -540,3 +553,18 @@ mod tests {
+@@ -540,3 +555,18 @@ mod tests {
          assert_ne!(guest_identity(std::slice::from_ref(&a)), guest_identity(std::slice::from_ref(&renamed)));
      }
  }
@@ -2556,7 +3684,7 @@ index 1a521d1..dca6f8e 100644
 +    Ok(out)
 +}
 diff --git a/crates/recomp/tests/clif_ops.rs b/crates/recomp/tests/clif_ops.rs
-index 2be98cc..905c3e0 100644
+index 2be98cc..cb093d3 100644
 --- a/crates/recomp/tests/clif_ops.rs
 +++ b/crates/recomp/tests/clif_ops.rs
 @@ -8,6 +8,13 @@ use kirikae_recomp::clif::{host_isa, Compiler};
@@ -2615,7 +3743,7 @@ index 2be98cc..905c3e0 100644
              let inputs = [tiny32(f1, r % 3), tiny32(f2, (r >> 3) % 3), fpcr, 0, 0];
              let inputs = if op == Op::FSqrt32 { [inputs[0] & 0x7fff_ffff, fpcr, 0, 0, 0] } else { inputs };
              cases.push(Case { op, args: regs(op.arity()), inputs });
-@@ -231,3 +247,54 @@ fn flush_to_zero_edges_match_shared_semantics() {
+@@ -231,3 +247,56 @@ fn flush_to_zero_edges_match_shared_semantics() {
      }
      run_cases(&cases);
  }
@@ -2653,7 +3781,7 @@ index 2be98cc..905c3e0 100644
 +}
 +
 +#[test]
-+fn rsqrt_estimate_matches_for_every_table_entry() {
++fn estimates_match_for_every_table_entry() {
 +    let mut rng = Rng(0x0005_9e7e_0000_0001);
 +    let mut cases = Vec::new();
 +    let fpcrs = [0u64, 1 << 24, 1 << 25];
@@ -2665,7 +3793,9 @@ index 2be98cc..905c3e0 100644
 +            let sign = if top % 7 == 0 { 1u64 << 31 } else { 0 };
 +            let x = sign | exp << 23 | top << 15 | low;
 +            let fpcr = fpcrs[(exp + top) as usize % fpcrs.len()];
-+            cases.push(Case { op: Op::FRsqrtEst32, args: regs(2), inputs: [x | rng.next() << 32, fpcr, 0, 0, 0] });
++            for op in [Op::FRsqrtEst32, Op::FRecpEst32] {
++                cases.push(Case { op, args: regs(2), inputs: [x | rng.next() << 32, fpcr, 0, 0, 0] });
++            }
 +        }
 +    }
 +    run_cases(&cases);
@@ -2837,10 +3967,10 @@ index 221ef11..6fc3302 100644
  }
 diff --git a/crates/recomp/tests/flag_conds.rs b/crates/recomp/tests/flag_conds.rs
 new file mode 100644
-index 0000000..94521c0
+index 0000000..ebea01d
 --- /dev/null
 +++ b/crates/recomp/tests/flag_conds.rs
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,182 @@
 +//! Conditions read straight after a flag-setting instruction are computed
 +//! from its operands (`cond_direct`); check every condition code against the
 +//! packed-flags interpreter, in both register modes.
@@ -2945,12 +4075,90 @@ index 0000000..94521c0
 +        }
 +    }
 +}
++
++/// `fcmp` (or `fcmpe`, or against zero) on s0/s1 or d0/d1, then `csel`, `fcsel`
++/// and `cset`, against the packed flags of `ops::fcmp*`.
++#[test]
++fn conditions_after_fcmp_match_packed_flags() {
++    let mut funcs = Vec::new();
++    for double in [false, true] {
++        for zero in [false, true] {
++            for (cc, split) in (0..16u32).flat_map(|cc| [(cc, false), (cc, true)]) {
++                let ty = (double as u32) << 22;
++                let setter = [
++                    0x1e20_2000 | ty | if zero { 8 } else { 1 << 16 },
++                    0x5400_0006 | 5 << 5, // b.vs to the second copy of the readers
++                ];
++                let readers = [
++                    0x9a85_0083 | cc << 12,
++                    0x1e23_0c44 | ty | cc << 12, // fcsel v4, v2, v3, cc
++                    0x9a9f_07e6 | (cc ^ 1) << 12,
++                    0xd65f_03c0,
++                ];
++                let entry = 0x1_0000 + 0x100 * funcs.len() as u64;
++                let block = |start: u64, words: &[u32]| {
++                    let insns = words.iter().enumerate().map(|(i, w)| lift(start + 4 * i as u64, *w)).collect();
++                    Block { start, insns, next: start + 4 * words.len() as u64 }
++                };
++                let blocks = if split {
++                    vec![block(entry, &setter), block(entry + 8, &readers), block(entry + 24, &readers)]
++                } else {
++                    vec![block(entry, &[&setter[..1], &readers[..]].concat())]
++                };
++                funcs.push((double, zero, cc, Function { entry, blocks }));
++            }
++        }
++    }
++    let entries: BTreeSet<u64> = funcs.iter().map(|f| f.3.entry).collect();
++    let f32s = [0.0f32, -0.0, 1.0, -1.0, 2.5, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
++    for fast in [false, true] {
++        let mut c = jit(fast);
++        let ids: Vec<_> = funcs.iter().map(|f| c.compile(&f.3, &entries).unwrap()).collect();
++        c.module.finalize_definitions().unwrap();
++        for ((double, zero, cc, f), id) in funcs.iter().zip(ids) {
++            let run: Jitted = unsafe { std::mem::transmute(c.module.get_finalized_function(id)) };
++            for a in f32s {
++                for b in f32s {
++                    let enc = |x: f32| if *double { (x as f64).to_bits() } else { x.to_bits() as u64 };
++                    let rhs = if *zero { 0 } else { enc(b) };
++                    let nzcv = if *double { ops::fcmp64(enc(a), rhs, 0) } else { ops::fcmp32(enc(a), rhs, 0) };
++                    // cc 15 is "always", like 14.
++                    let holds = ops::cond(nzcv, *cc as u64) != 0;
++                    let junk = 0x1234_5678_0000_0000u64;
++                    let high = if *double { 0 } else { junk };
++                    let mut cpu = vec![0u64; 512];
++                    let base = cpu.as_mut_ptr() as *mut u8;
++                    unsafe {
++                        let put = |off: usize, v: u64| (base.add(off) as *mut u64).write_unaligned(v);
++                        put(abi::OFF_V, enc(a) | high);
++                        put(abi::OFF_V + 16, enc(b) | high);
++                        put(abi::OFF_V + 32, 0x1111_1111 | high);
++                        put(abi::OFF_V + 40, 5);
++                        put(abi::OFF_V + 48, 0x2222_2222 | high);
++                        put(abi::OFF_X + 8 * 4, 44);
++                        put(abi::OFF_X + 8 * 5, 55);
++                        put(abi::OFF_X + 8 * 30, f.entry + 0x80);
++                        (base.add(abi::OFF_BUDGET) as *mut u32).write_unaligned(1 << 30);
++                    }
++                    run(cpu.as_mut_ptr());
++                    let get = |off: usize| unsafe { (base.add(off) as *const u64).read_unaligned() };
++                    let what = format!("double {double} zero {zero} cc {cc} a {a} b {b} fast {fast}");
++                    assert_eq!(get(abi::OFF_X + 8 * 3), if holds { 44 } else { 55 }, "csel {what}");
++                    // The inverse of "always" is "always" too, so CSET gives 0 there.
++                    assert_eq!(get(abi::OFF_X + 8 * 6), (holds && *cc < 14) as u64, "cset {what}");
++                    assert_eq!(get(abi::OFF_V + 64), if holds { 0x1111_1111 } else { 0x2222_2222 }, "fcsel {what}");
++                    assert_eq!(get(abi::OFF_V + 72), 0, "fcsel high {what}");
++                }
++            }
++        }
++    }
++}
 diff --git a/crates/recomp/tests/vector_regs.rs b/crates/recomp/tests/vector_regs.rs
 new file mode 100644
-index 0000000..0a99460
+index 0000000..7b16492
 --- /dev/null
 +++ b/crates/recomp/tests/vector_regs.rs
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,271 @@
 +//! Whole V registers are kept as 128-bit values and instructions that write
 +//! both halves the same way are lowered as vector operations (`vpair` in
 +//! clif.rs). Random AdvSIMD/FP words, lifted and compiled in both register
@@ -2960,7 +4168,7 @@ index 0000000..0a99460
 +
 +use cranelift_jit::{JITBuilder, JITModule};
 +use kirikae_a64::{lift, Expr, Insn, Stmt, SysReg};
-+use kirikae_recomp::clif::{host_isa, Compiler};
++use kirikae_recomp::clif::{host_isa, Compiler, FpMode};
 +use kirikae_recomp::{Block, Function};
 +use kirikae_rt::abi;
 +use kirikae_rt::mem::ADDR_MASK;
@@ -3080,6 +4288,17 @@ index 0000000..0a99460
 +
 +#[test]
 +fn vector_instructions_match_the_ir() {
++    run(1);
++}
++
++/// Several instructions in one block, so registers stay partly valid or dirty
++/// between them.
++#[test]
++fn vector_sequences_match_the_ir() {
++    run(10);
++}
++
++fn run(len: usize) {
 +    let mut r = Rng(0x5eed_0f_ae55_1234);
 +    // AdvSIMD data processing, FP data processing and SIMD&FP loads/stores.
 +    let classes: [(u32, u32); 4] = [(0x0e00_0000, 0x0e00_0000), (0x0c00_0000, 0x3e00_0000), (0x0d00_0000, 0x3e00_0000), (0x3c00_0000, 0x3e00_0000)];
@@ -3092,7 +4311,7 @@ index 0000000..0a99460
 +    ];
 +    let mut words: Vec<u32> = hot.to_vec();
 +    // (fixed bits, random bits) of the forms the game uses most.
-+    let forms: [(u32, u32); 11] = [
++    let forms: [(u32, u32); 15] = [
 +        (0x0e20_0400, 0x60df_fbff), // three same (integer and FP)
 +        (0x0f00_0000, 0x70ff_fbff), // by element
 +        (0x0e00_0800, 0x40df_73ff), // zip/uzp/trn
@@ -3103,7 +4322,11 @@ index 0000000..0a99460
 +        (0x2c00_0000, 0xc3ff_ffff), // ldp/stp
 +        (0x0c00_0000, 0x4040_ffff), // LD/ST multiple
 +        (0x0f00_0400, 0x6007_fbff), // modified immediate
-+        (0x1e20_0800, 0xc01f_f3ff), // scalar FP two-source
++        (0x1e20_0800, 0x00df_f3ff), // scalar FP two-source
++        (0x1f00_0000, 0x007f_ffff), // scalar FP three-source
++        (0x1e20_4000, 0x0041_83ff), // scalar FP one-source
++        (0x5f80_1000, 0x003f_ebff), // scalar by element
++        (0x0f00_0400, 0x607f_fbff), // shifts by immediate
 +    ];
 +    while words.len() < 200_000 {
 +        let w = if r.next() % 4 == 0 {
@@ -3116,29 +4339,36 @@ index 0000000..0a99460
 +        words.push(w);
 +    }
 +    for w in words {
-+        let addr = 0x1_0000 + 4 * insns.len() as u64;
++        // A gap after each sequence holds its return.
++        let addr = 0x1_0000 + 4 * (insns.len() + insns.len() / len) as u64;
 +        let insn = lift(addr, w);
 +        if usable(&insn) && seen.insert(w) {
 +            insns.push((w, insn));
 +        }
-+        if insns.len() >= 6000 {
++        if insns.len() >= 9000 {
 +            break;
 +        }
 +    }
 +    assert!(insns.len() > 1000, "only {} usable words", insns.len());
 +
-+    let funcs: Vec<Function> = insns
++    let sequences: Vec<&[(u32, Insn)]> = insns.chunks_exact(len).collect();
++    let funcs: Vec<Function> = sequences
 +        .iter()
-+        .map(|(_, i)| {
-+            let ret = lift(i.addr + 4, 0xd65f_03c0);
-+            Function { entry: i.addr, blocks: vec![Block { start: i.addr, insns: vec![i.clone(), ret], next: i.addr + 8 }] }
++        .map(|seq| {
++            let (start, end) = (seq[0].1.addr, seq[len - 1].1.addr + 4);
++            let mut list: Vec<Insn> = seq.iter().map(|(_, i)| i.clone()).collect();
++            list.push(lift(end, 0xd65f_03c0));
++            Function { entry: start, blocks: vec![Block { start, insns: list, next: end + 4 }] }
 +        })
 +        .collect();
 +    // Each function needs its own address: they are one instruction apart.
 +    let entries: BTreeSet<u64> = funcs.iter().map(|f| f.entry).collect();
 +    let mut compiled = Vec::new();
-+    for fast in [false, true] {
++    // The fast float mode differs only for a result that rounds up to the
++    // smallest normal, which these operands do not produce.
++    for (fast, fp) in [(false, FpMode::Exact), (true, FpMode::Exact), (true, FpMode::Fast)] {
 +        let mut c = jit(fast);
++        c.set_fp_mode(fp);
 +        let ids: Vec<_> = funcs.iter().map(|f| c.compile(f, &entries).unwrap()).collect();
 +        c.module.finalize_definitions().unwrap();
 +        let ptrs: Vec<Jitted> =
@@ -3148,14 +4378,14 @@ index 0000000..0a99460
 +
 +    let base_mem: Vec<u8> = (0..MEM).map(|_| r.next() as u8).collect();
 +    let mut failures = Vec::new();
-+    for (k, (w, insn)) in insns.iter().enumerate() {
++    for (k, seq) in sequences.iter().enumerate() {
 +        for run in 0..3 {
 +            let fpcr = [0u64, 1 << 24, 1 << 24 | 1 << 25][run % 3];
 +            let mut m = Model { x: [0; 31], sp: 0, v: [[0; 2]; 32], fpcr, mem: base_mem.clone() };
 +            for x in &mut m.x {
 +                *x = 0x2000 + (r.next() % 0x8000) & !7;
 +            }
-+            m.x[30] = insn.addr + 4;
++            m.x[30] = seq[len - 1].1.addr + 4;
 +            m.sp = 0x9000;
 +            for v in &mut m.v {
 +                for h in v.iter_mut() {
@@ -3182,13 +4412,16 @@ index 0000000..0a99460
 +                ptrs[k](cpu.as_mut_ptr());
 +                kirikae_rt::cpu::host_flush(false);
 +                let mut want = Model { x: m.x, sp: m.sp, v: m.v, fpcr, mem: m.mem.clone() };
-+                want.exec(insn);
++                for (_, insn) in *seq {
++                    want.exec(insn);
++                }
 +                let got_v: Vec<[u64; 2]> =
 +                    (0..32).map(|i| unsafe { (base.add(abi::OFF_V + 16 * i) as *const [u64; 2]).read_unaligned() }).collect();
 +                let got_x: Vec<u64> = (0..31).map(|i| unsafe { (base.add(abi::OFF_X + 8 * i) as *const u64).read_unaligned() }).collect();
 +                if got_v != want.v || got_x[..30] != want.x[..30] || mem != want.mem {
 +                    let bad: Vec<_> = (0..32).filter(|&i| got_v[i] != want.v[i]).map(|i| (i, got_v[i], want.v[i])).collect();
-+                    failures.push(format!("{w:08x} fast {fast} fpcr {fpcr:#x}: v {bad:x?} x-ok {} mem-ok {}", got_x[..30] == want.x[..30], mem == want.mem));
++                    let w: Vec<String> = seq.iter().map(|(w, _)| format!("{w:08x}")).collect();
++                    failures.push(format!("{w:?} mode {fast} fpcr {fpcr:#x}: v {bad:x?} x-ok {} mem-ok {}", got_x[..30] == want.x[..30], mem == want.mem));
 +                }
 +            }
 +        }
@@ -3198,7 +4431,7 @@ index 0000000..0a99460
 +    assert!(n == 0, "{n} mismatches over {} words:\n{}", insns.len(), failures.join("\n"));
 +}
 diff --git a/crates/rt/src/abi.rs b/crates/rt/src/abi.rs
-index b6ae9dd..04bb791 100644
+index b6ae9dd..110505e 100644
 --- a/crates/rt/src/abi.rs
 +++ b/crates/rt/src/abi.rs
 @@ -4,8 +4,25 @@ use kirikae_a64::{Op, SysReg};
@@ -3227,7 +4460,7 @@ index b6ae9dd..04bb791 100644
  #[repr(C)]
  #[derive(Clone, Copy)]
  pub struct Entry {
-@@ -25,21 +42,55 @@ pub const OFF_EXCL_LO: usize = offset_of!(Cpu, excl_lo);
+@@ -25,21 +42,60 @@ pub const OFF_EXCL_LO: usize = offset_of!(Cpu, excl_lo);
  pub const OFF_EXCL_HI: usize = offset_of!(Cpu, excl_hi);
  pub const OFF_BUDGET: usize = Cpu::OFF_BUDGET;
  pub const OFF_MEM: usize = Cpu::OFF_MEM;
@@ -3267,14 +4500,19 @@ index b6ae9dd..04bb791 100644
  
 +/// FRSQRTE's 8-bit estimate for a positive normal single, indexed by bits
 +/// 15..24 of the input (lowest exponent bit and top 8 fraction bits); read
-+/// by recompiled code. Made from the exact `rsqrt_estimate`.
++/// by recompiled code. Made from the exact `rsqrt_estimate`. Entries 512 and
++/// up are FRECPE's estimate, indexed by the top 8 fraction bits.
 +#[unsafe(no_mangle)]
-+pub static kirikae_rsqrt_table: [u8; 512] = {
-+    let mut t = [0u8; 512];
++pub static kirikae_rsqrt_table: [u8; 768] = {
++    let mut t = [0u8; 768];
 +    let mut i = 0;
 +    while i < 512 {
 +        let scaled = if i & 0x100 != 0 { 0x80 | ((i as u32 & 0xff) >> 1) } else { 0x100 | (i as u32 & 0xff) };
 +        t[i] = kirikae_a64::simd::fp::rsqrt_estimate_int_const(scaled) as u8;
++        i += 1;
++    }
++    while i < 768 {
++        t[i] = kirikae_a64::simd::fp::recip_estimate_int(0x100 | (i as u32 & 0xff)) as u8;
 +        i += 1;
 +    }
 +    t
@@ -3283,7 +4521,7 @@ index b6ae9dd..04bb791 100644
  #[unsafe(no_mangle)]
  pub extern "C" fn kirikae_svc(c: &mut Cpu, imm: u32) {
      crate::horizon::svc(c, imm as u16);
-@@ -55,6 +106,20 @@ pub extern "C" fn kirikae_call_indirect(c: &mut Cpu, ret: u64) {
+@@ -55,6 +111,20 @@ pub extern "C" fn kirikae_call_indirect(c: &mut Cpu, ret: u64) {
      crate::process::call_indirect(c, ret);
  }
  
@@ -5740,7 +6978,7 @@ index e3ed99d..9d74536 100644
              *h.entry(word).or_default() += 1;
          }
 diff --git a/crates/rt/src/sched.rs b/crates/rt/src/sched.rs
-index 662e06b..8878d5c 100644
+index 662e06b..9259552 100644
 --- a/crates/rt/src/sched.rs
 +++ b/crates/rt/src/sched.rs
 @@ -12,11 +12,26 @@ pub const POLL_INTERVAL: u32 = 2048;
@@ -5770,18 +7008,27 @@ index 662e06b..8878d5c 100644
      turn: Arc<Condvar>,
      running: bool,
  }
-@@ -76,7 +91,9 @@ impl GilState {
+@@ -72,11 +87,18 @@ impl GilState {
+                 top[c] = Some(i);
+             }
+         }
++        // Usual case: every runnable thread heads its own core, so there is no
++        // one to move to an idle one.
++        if top.iter().flatten().count() == self.ready.len() {
++            return top;
++        }
++        let now = Instant::now();
+         for core in 0..CORES {
              if top[core].is_some() {
                  continue;
              }
 -            let allowed = |r: &Ready| r.core() != core && r.thread.affinity.load(Ordering::Relaxed) & (1 << core) != 0;
-+            let now = Instant::now();
 +            let starved = |r: &Ready| r.asked.is_some() && r.waiting_since.is_some_and(|t| now.duration_since(t) >= starved_after());
 +            let allowed = |r: &Ready| r.core() != core && (r.thread.affinity.load(Ordering::Relaxed) & (1 << core) != 0 || starved(r));
              let mut suggested = std::mem::take(&mut self.suggested);
              let mut tops = std::mem::take(&mut self.tops);
              suggested.clear();
-@@ -189,7 +206,7 @@ impl Gil {
+@@ -189,7 +211,7 @@ impl Gil {
          let _prof = crate::prof::enter(crate::prof::Cat::LockWait);
          let mut st = self.state.lock().unwrap();
          let seq = st.tick();
@@ -5790,7 +7037,7 @@ index 662e06b..8878d5c 100644
          drop(self.queue(st, me.id));
      }
  
-@@ -204,16 +221,19 @@ impl Gil {
+@@ -204,16 +226,19 @@ impl Gil {
          let asked = st.tick();
          let r = st.ready.iter_mut().find(|r| r.thread.id == id).expect("a queued thread is runnable");
          r.asked = Some(asked);
@@ -5811,7 +7058,7 @@ index 662e06b..8878d5c 100644
              r.running = true;
          }
          self.publish(&st);
-@@ -684,6 +704,7 @@ pub fn spawn(p: &'static Process, thread: Arc<KThread>, setup: impl FnOnce(&mut
+@@ -684,6 +709,7 @@ pub fn spawn(p: &'static Process, thread: Arc<KThread>, setup: impl FnOnce(&mut
      std::thread::Builder::new().name(format!("guest-{}", thread.id)).stack_size(HOST_STACK).spawn(move || {
          p.sched.gil.acquire(&thread);
          let mut c = Cpu::new(p, thread.clone());
@@ -5819,7 +7066,7 @@ index 662e06b..8878d5c 100644
          c.x[30] = HALT_PC;
          c.tpidrro_el0 = thread.tls;
          setup(&mut c);
-@@ -738,7 +759,7 @@ mod tests {
+@@ -738,7 +764,7 @@ mod tests {
          let mut st = GilState::default();
          for t in threads {
              let seq = st.tick();
@@ -5828,7 +7075,7 @@ index 662e06b..8878d5c 100644
          }
          st
      }
-@@ -774,6 +795,16 @@ mod tests {
+@@ -774,6 +800,16 @@ mod tests {
          assert_eq!(chosen(&mut st), [Some(3), Some(2), Some(1), None]);
      }
  

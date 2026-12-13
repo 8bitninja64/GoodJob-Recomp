@@ -155,5 +155,37 @@ Each level entered through a private test shortcut, 60 s of roaming and grabbing
 | 6-1 Sort the packages | (the test left and reloaded the level) | | |
 | the other 20 | 59.8-60.0 | 59.3-60.0 | 0.1-0.7 % |
 
-- Cause of 4-2 and 7-C: not known yet. Not the copy-engine image reads: every level makes the same number of them (about 5900 by the end of the run). Not address masking: 4-2 is the same with direct memory.
+- Cause of 4-2 and 7-C: see the next section.
 
+### Native vector and float code (2026-12-13)
+Cause of the late frames in 4-2 and 7-C: the Unity main thread. While the player carries an object, `HoldableObject.AdjustTargetHeightEnumerator` (main+1353f0) runs several PhysX box casts and overlaps against mesh colliders every frame. That code is mostly NEON, and the recompiler translated it lane by lane through general registers (the hottest function was 44 KB of x86 code).
+
+What changed in the recompiler (all in `patches/kirikae`):
+
+- `crates/recomp/src/clif/vector.rs` compiles most NEON and scalar float instructions directly to host vector instructions: arithmetic, compares, min/max, fused multiply-add, conversions, permutes, shifts, by-element forms. Whole-register loads and stores are one 16-byte access. FCMP and the branch or select that reads it are fused, also across blocks.
+- NaN results still go to the exact helper. `--fp fast` (the default in `tools/build.py`, `KIRIKAE_FP`) leaves out one check: with flush-to-zero on, a result just below the smallest normal number that rounds up to it stays, where the Switch gives zero. `--fp exact` keeps every bit.
+- FRECPE reads a table, like FRSQRTE.
+- The scheduler returns at once when every runnable thread already has its own core, instead of reading the clock and building lists at every system call.
+- `profiles/goodjob.hot` now also has the functions sampled in 4-2 and 7-C (4717 functions).
+
+Standing still, 1x, no frame limit, same view in every run, builds alternated twice, CPU at about 110 % of base clock:
+
+| Level | Before (803aab3) | Native vector and float code | Gain |
+|---|---|---|---|
+| 4-2 | 58-69, median 66 | 83-91, median 86 | +31 % |
+| 9-1 | 51-56, median 53 | 61-67, median 64 | +20 % |
+
+Tests: each of 9000 random vector and float instructions, and random 10-instruction sequences, gives the same bits as the reference in both float modes. 40 of 40 starts show a frame.
+
+### Mutexes are freed, not handed over (2026-12-13)
+Unity's main thread wakes its job workers through SDK semaphores (a mutex and a condition variable). Horizon makes the woken thread the owner of the mutex at once. Here waking a thread takes the host tens of microseconds, so the main thread's next signal had to wait for the worker it had just woken: about 10 % of the main thread's time in 9-1.
+
+`crates/rt/src/arbiter.rs` now frees the mutex and wakes its waiters to take it. The SDK's lock code checks the owner after ArbitrateLock and tries again; for condition variable waiters the runtime takes the mutex before WaitProcessWideKeyAtomic returns. A thread that misses the mutex once is handed it the next time. `KIRIKAE_LOCK_HANDOFF=1` restores the old behaviour.
+
+9-1, same exe, two alternating rounds: 61-66 fps handed over, 66-71 freed (+10 %).
+
+A new guest test program (`semaphore_nro`) releases a semaphore 12000 times for three workers, with and without timeouts, interpreted and compiled. It fails at once if the re-lock is left out on purpose.
+
+- Tried without gain, not kept: spinning 20 or 50 µs on a mutex whose holder is running, before sleeping; freeing the mutex for ArbitrateLock waiters only.
+- Measuring: compare standing still at the start of the level, without the frame limit, and look at the picture of every run. Walking ended in different places, once in the "back to the lobby" dialog, which runs 25 % faster. Roaming runs differ too much for small changes.
+- The one 2.5 s stall seen in 7-C runs is the level loading again after a restart, not slow code.
