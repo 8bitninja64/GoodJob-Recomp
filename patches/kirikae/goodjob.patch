@@ -5006,7 +5006,7 @@ index 3464944..a444684 100644
          unsafe {
              match previous {
 diff --git a/crates/rt/src/gpu/mod.rs b/crates/rt/src/gpu/mod.rs
-index b4cf8ba..2b3c36d 100644
+index b4cf8ba..34ec4c5 100644
 --- a/crates/rt/src/gpu/mod.rs
 +++ b/crates/rt/src/gpu/mod.rs
 @@ -643,6 +643,10 @@ impl Gpu {
@@ -5034,6 +5034,36 @@ index b4cf8ba..2b3c36d 100644
                  let (start, size) = Self::block_rows(block_height_log2, width, y, lines);
                  gpu.cpu_access(base + start, size);
                  let surface = gpu.bytes(mem, base + start, size)?;
+@@ -922,6 +933,29 @@ mod tests {
+         assert_eq!(eng.regs[&CLASS_3D][threed::reg::RENDER_ENABLE + 2], 1);
+     }
+ 
++    /// A texture copied out of staging memory an earlier texture used: the
++    /// second copy must bring the second texture. Needs a Vulkan device.
++    #[test]
++    fn a_blit_reads_reused_staging_memory_again() {
++        let mem = GuestMemory::new().unwrap();
++        mem.map(0x1000_0000, 0x3_0000).unwrap();
++        let gpu = Gpu::default();
++        gpu.map(0x5_0000_0000, 0x1000_0000, 0x3_0000);
++        let surface = |va: u64| vulkan::Surface { va, format: 0xd5, width: 32, height: 32, block_height_log2: 0, pitch: Some(128) };
++        let staging = surface(0x5_0000_0000);
++        for (n, texture) in [0x5_0001_0000u64, 0x5_0002_0000].into_iter().enumerate() {
++            let pixel = [0x10 + n as u8, 0x20, 0x30, 0xff];
++            assert!(gpu.write(&mem, staging.va, &pixel.repeat(32 * 32)));
++            let target = surface(texture);
++            let copied = gpu.with_renderer(|r| r.blit(&gpu, &mem, &staging, &target, [0.0, 0.0, 32.0, 32.0], [0, 0, 32, 32], false).then(|| r.surface_bytes(&gpu, &mem, &target)));
++            let Some(copied) = copied else {
++                eprintln!("no Vulkan device: not checked");
++                return;
++            };
++            assert_eq!(copied.flatten(), Some(pixel.repeat(32 * 32)), "texture {n}");
++        }
++    }
++
+     #[test]
+     fn remap_inside_a_mapping() {
+         let gpu = Gpu::default();
 diff --git a/crates/rt/src/gpu/vulkan/descriptors.rs b/crates/rt/src/gpu/vulkan/descriptors.rs
 index 7031bb9..8b3cc43 100644
 --- a/crates/rt/src/gpu/vulkan/descriptors.rs
@@ -5099,7 +5129,7 @@ index a65150b..bc9e689 100644
              } else {
                  vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: extent.0, height: extent.1 } }
 diff --git a/crates/rt/src/gpu/vulkan/images.rs b/crates/rt/src/gpu/vulkan/images.rs
-index aa608c4..1f05cc8 100644
+index aa608c4..27632f5 100644
 --- a/crates/rt/src/gpu/vulkan/images.rs
 +++ b/crates/rt/src/gpu/vulkan/images.rs
 @@ -31,6 +31,8 @@ pub struct Image {
@@ -5176,7 +5206,40 @@ index aa608c4..1f05cc8 100644
          if created && upload && key.width == s.width && key.height == s.height
              && let Some(data) = read_surface(gpu, mem, s, fmt.bytes) {
                  self.upload(key, &[(s.width, s.height, data)]);
-@@ -301,6 +316,11 @@ impl Renderer {
+@@ -273,6 +288,32 @@ impl Renderer {
+         Some((key, fmt))
+     }
+ 
++    /// The image of a surface holding what guest memory holds now. An image
++    /// already there may be left from an earlier use of the address: games
++    /// copy textures out of staging memory they reuse, and a blit has no
++    /// second chance to notice.
++    pub(super) fn current_surface(&mut self, gpu: &Gpu, mem: &GuestMemory, s: &Surface) -> Option<ImageKey> {
++        let fmt = formats::color_target(s.format)?;
++        let cpu = gpu.translate(s.va)?;
++        let known: Vec<ImageKey> = self.at(cpu).to_vec();
++        let (key, _) = self.surface_image(gpu, mem, s, true)?;
++        if known.contains(&key) && !self.images[&key].gpu_dirty {
++            if !self.pending.is_empty() {
++                self.resolve_submitted(cpu, s.width as u64 * s.height as u64 * fmt.bytes as u64);
++            }
++            if let Some(data) = read_surface(gpu, mem, s, fmt.bytes) {
++                self.upload(key, &[(s.width, s.height, data)]);
++            }
++        }
++        Some(key)
++    }
++
++    #[cfg(test)]
++    pub fn surface_bytes(&mut self, gpu: &Gpu, mem: &GuestMemory, s: &Surface) -> Option<Vec<u8>> {
++        let (key, _) = self.surface_image(gpu, mem, s, false)?;
++        self.read_raw(key, 1)
++    }
++
+     pub(super) fn destroy_image(&mut self, key: ImageKey) {
+         self.crops.remove(&key);
+         if self.feedbacks.remove(&key).is_some() {
+@@ -301,6 +342,11 @@ impl Renderer {
              }
          }
          if let Some(img) = self.images.remove(&key) {
@@ -5188,7 +5251,7 @@ index aa608c4..1f05cc8 100644
              self.garbage.push(Garbage::Image { image: img.image, memory: img.memory, views: img.views.into_values().collect() });
          }
      }
-@@ -328,7 +348,12 @@ impl Renderer {
+@@ -328,7 +374,12 @@ impl Renderer {
          if w == 0 || h == 0 {
              return None;
          }
@@ -5202,7 +5265,7 @@ index aa608c4..1f05cc8 100644
      }
  
      pub fn clear_depth(&mut self, gpu: &Gpu, regs: &[u32], depth: bool, stencil: bool) {
-@@ -345,6 +370,7 @@ impl Renderer {
+@@ -345,6 +396,7 @@ impl Renderer {
              return;
          }
          let Some(area) = clear_area(regs, key) else { return };
@@ -5210,7 +5273,7 @@ index aa608c4..1f05cc8 100644
          self.begin();
          self.end_rendering();
          let depth = f32::from_bits(regs[0x364]).clamp(0.0, 1.0);
-@@ -388,6 +414,7 @@ impl Renderer {
+@@ -388,6 +440,7 @@ impl Renderer {
      pub fn clear(&mut self, gpu: &Gpu, mem: &GuestMemory, regs: &[u32], s: &Surface, color: [u32; 4]) {
          let Some((key, fmt)) = self.surface_image(gpu, mem, s, false) else { return };
          let Some(area) = clear_area(regs, key) else { return };
@@ -5218,7 +5281,18 @@ index aa608c4..1f05cc8 100644
          self.begin();
          self.end_rendering();
          let value = match fmt.kind {
-@@ -444,7 +471,8 @@ impl Renderer {
+@@ -435,8 +488,8 @@ impl Renderer {
+                 (sk, dk, aspect_of(sk.format))
+             }
+             _ => {
+-                let Some((sk, _)) = self.surface_image(gpu, mem, src, true) else { return false };
+-                let Some((dk, _)) = self.surface_image(gpu, mem, dst, true) else { return false };
++                let Some(sk) = self.current_surface(gpu, mem, src) else { return false };
++                let Some(dk) = self.current_surface(gpu, mem, dst) else { return false };
+                 (sk, dk, vk::ImageAspectFlags::COLOR)
+             }
+         };
+@@ -444,7 +497,8 @@ impl Renderer {
          self.begin();
          self.end_rendering();
          let sub = vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 };
@@ -5228,7 +5302,7 @@ index aa608c4..1f05cc8 100644
          let region = [vk::ImageBlit::default()
              .src_subresource(sub)
              .src_offsets([
-@@ -453,8 +481,8 @@ impl Renderer {
+@@ -453,8 +507,8 @@ impl Renderer {
              ])
              .dst_subresource(sub)
              .dst_offsets([
@@ -5239,7 +5313,7 @@ index aa608c4..1f05cc8 100644
              ])];
          let (si, di) = (self.images[&sk].image, self.images[&dk].image);
          let filter = if linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
-@@ -557,6 +585,10 @@ pub(super) fn same_class(a: vk::Format, b: vk::Format) -> bool {
+@@ -557,6 +611,10 @@ pub(super) fn same_class(a: vk::Format, b: vk::Format) -> bool {
  const CLEAR_FLAGS: usize = 0x43e;
  const CLEAR_SCISSOR: u32 = 0x100;
  
