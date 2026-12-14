@@ -296,3 +296,19 @@ First play test: the user's controller (8BitDo Ultimate 2 over Bluetooth, 2DC8:6
 - `GOODJOB_NO_GAME_OPTIONS=1` leaves the game's screen alone.
 - Checked with scripted input: all pages, scrolling, reassigning a button, closing and reopening, 21:9, French and Italian, the pause menu in 9-1 with the frame rate (60 to 90) and resolution (1x to 2x) changed there and saved, play going on afterwards. Not checked: a real pad, the sounds by ear, Linux gameplay.
 - Linux: 224 runtime tests pass, the game builds and starts (software Vulkan).
+
+### Experiment: the hottest functions through Clang (2026-12-14)
+- Question: would "translating the project to native C++" make it faster? The game code is native already; what a C++ build would add is Clang's optimiser. So the 4719 functions of `profiles/goodjob.hot` (of 243 665) go through Clang, the rest stays with Cranelift. `crates/recomp/src/clif/llvm.rs` writes the same Cranelift IR out as LLVM IR, so only the optimiser differs.
+- Off by default. `KIRIKAE_LLVM=<zig.exe>` turns it on, `KIRIKAE_LLVM_HOT=<n>` limits the number of functions, `KIRIKAE_LLVM_FLAGS` adds Clang flags. Best so far: `-O3 -mllvm -inline-threshold=1500`. Uses `-mcpu=native`: such a build is for the PC that made it.
+- Speed, standing at the level start, no frame limit, copies taking turns, pictures checked (same scene):
+
+| Level | Cranelift | Clang | Difference |
+|---|---|---|---|
+| 9-1, `-O2` (14 rounds) | 102.8 fps | 106.4 fps | +5.7 % (mean +5.2 ± 2.2) |
+| 9-1, more inlining (18 rounds) | 106.6 fps | 113.3 fps | +7.3 % (mean +7.9 ± 1.5) |
+| 7-C, more inlining (10 rounds) | 151.4 fps | 168.6 fps | +12.0 % (mean +13.5 ± 2.6) |
+
+- Cost: code generation 59 s -> 148 s, and Clang is needed to build. The CPU ran at 93-97 C in these runs.
+- Correctness: the random-instruction tests run on Clang's code too (`KIRIKAE_LLVM` set, Windows). `clif_ops`, `fast_regs` and `flag_conds` pass. `vector_regs` FAILS: 1 of 9000 single instructions and 45 runs of 10-instruction sequences keep a subnormal (below 1.2e-38) that flush-to-zero should make 0. Must be fixed before this could become the default. Only level starts of 9-1 and 7-C were looked at, no play-through.
+- Memory order: LLVM may reorder plain accesses, Cranelift does not. LDAR/STLR and exclusives become acquire/release accesses, the weaker DMBs compiler fences. No test covers this yet.
+- `KIRIKAE_NO_FRAME_LIMIT=<path>` now lifts the limit when that file appears, so menus stay cool. A measurement only counts with a picture: twice a copy was still in a menu (a cooling pause ate its input), giving false results such as "+52 %".

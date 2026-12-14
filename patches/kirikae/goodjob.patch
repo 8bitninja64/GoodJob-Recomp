@@ -916,7 +916,7 @@ index e9e60b7..b928d42 100644
 +    validate(&shader.spirv);
 +}
 diff --git a/crates/recomp/src/clif.rs b/crates/recomp/src/clif.rs
-index 75d28d6..6bea500 100644
+index 75d28d6..0849999 100644
 --- a/crates/recomp/src/clif.rs
 +++ b/crates/recomp/src/clif.rs
 @@ -1,4 +1,4 @@
@@ -925,16 +925,17 @@ index 75d28d6..6bea500 100644
  use std::path::{Path, PathBuf};
  use std::sync::atomic::{AtomicUsize, Ordering};
  use std::sync::Mutex;
-@@ -29,6 +29,8 @@ fn fp_inputs(op: Op) -> usize {
+@@ -29,6 +29,9 @@ fn fp_inputs(op: Op) -> usize {
  
  use crate::discover::{build_function, CodeSpace, Function};
  
++mod llvm;
 +mod vector;
 +
  const I64: ir::Type = types::I64;
  const I32: ir::Type = types::I32;
  
-@@ -54,24 +56,46 @@ pub fn symbol(addr: u64) -> String {
+@@ -54,24 +57,46 @@ pub fn symbol(addr: u64) -> String {
      format!("kirikae_g_{addr:x}")
  }
  
@@ -981,7 +982,7 @@ index 75d28d6..6bea500 100644
  }
  
  #[derive(Clone, Copy)]
-@@ -79,12 +103,66 @@ struct HelperRefs {
+@@ -79,12 +104,66 @@ struct HelperRefs {
      svc: ir::FuncRef,
      undefined: ir::FuncRef,
      call_indirect: ir::FuncRef,
@@ -1048,17 +1049,19 @@ index 75d28d6..6bea500 100644
  }
  
  pub struct Compiler<M: Module> {
-@@ -95,6 +173,9 @@ pub struct Compiler<M: Module> {
+@@ -95,6 +174,11 @@ pub struct Compiler<M: Module> {
      ctx: Context,
      fctx: FunctionBuilderContext,
      fast_regs: bool,
 +    mem_mode: MemMode,
 +    fp: FpMode,
 +    near_calls: bool,
++    /// Functions go here as LLVM IR instead of into `module`.
++    llvm: Option<llvm::Text>,
  }
  
  impl<M: Module> Compiler<M> {
-@@ -115,22 +196,44 @@ impl<M: Module> Compiler<M> {
+@@ -115,22 +199,54 @@ impl<M: Module> Compiler<M> {
              svc: declare(m, "kirikae_svc", &[ptr, I32], None)?,
              undefined: declare(m, "kirikae_undefined", &[ptr, I64, I32], None)?,
              call_indirect: declare(m, "kirikae_call_indirect", &[ptr, I64], None)?,
@@ -1080,7 +1083,7 @@ index 75d28d6..6bea500 100644
 +        }
          let ctx = module.make_context();
 -        Ok(Compiler { module, helpers, guest_sig, funcs: HashMap::new(), ctx, fctx: FunctionBuilderContext::new(), fast_regs: false })
-+        Ok(Compiler { module, helpers, guest_sig, funcs: HashMap::new(), ctx, fctx: FunctionBuilderContext::new(), fast_regs: false, mem_mode: MemMode::default(), fp: FpMode::default(), near_calls: false })
++        Ok(Compiler { module, helpers, guest_sig, funcs: HashMap::new(), ctx, fctx: FunctionBuilderContext::new(), fast_regs: false, mem_mode: MemMode::default(), fp: FpMode::default(), near_calls: false, llvm: None })
      }
  
      pub fn set_fast_regs(&mut self, on: bool) {
@@ -1098,6 +1101,16 @@ index 75d28d6..6bea500 100644
 +        self.near_calls = on;
 +    }
 +
++    /// From now on write functions as LLVM IR (`take_llvm`) instead of compiling them.
++    pub fn set_llvm(&mut self) {
++        self.llvm = Some(llvm::Text::default());
++    }
++
++    /// The LLVM IR of the functions since `set_llvm`.
++    pub fn take_llvm(&mut self) -> String {
++        self.llvm.take().map(|t| t.finish()).unwrap_or_default()
++    }
++
 +    pub fn set_mem_mode(&mut self, mode: MemMode) {
 +        self.mem_mode = mode;
 +    }
@@ -1105,7 +1118,7 @@ index 75d28d6..6bea500 100644
      pub fn guest(&mut self, addr: u64, linkage: Linkage) -> Result<FuncId, String> {
          if let Some(id) = self.funcs.get(&addr)
              && linkage != Linkage::Export
-@@ -148,7 +251,7 @@ impl<M: Module> Compiler<M> {
+@@ -148,7 +264,7 @@ impl<M: Module> Compiler<M> {
          for b in &f.blocks {
              for insn in &b.insns {
                  for s in &insn.stmts {
@@ -1114,7 +1127,7 @@ index 75d28d6..6bea500 100644
                          callees.insert(*t);
                      }
                  }
-@@ -169,15 +272,32 @@ impl<M: Module> Compiler<M> {
+@@ -169,18 +285,49 @@ impl<M: Module> Compiler<M> {
                  svc: m.declare_func_in_func(h.svc, b.func),
                  undefined: m.declare_func_in_func(h.undefined, b.func),
                  call_indirect: m.declare_func_in_func(h.call_indirect, b.func),
@@ -1144,11 +1157,28 @@ index 75d28d6..6bea500 100644
 +                    }
 +                }
 +            }
-+            Lower::function(&mut b, f, entries, helpers, callees, self.fast_regs, self.mem_mode, self.fp);
++            Lower::function(&mut b, f, entries, helpers, callees, self.fast_regs, self.mem_mode, self.fp, self.llvm.is_some());
              b.seal_all_blocks();
              b.finalize(self.module.target_config());
          }
-@@ -189,8 +309,11 @@ impl<M: Module> Compiler<M> {
++        if let Some(text) = &mut self.llvm {
++            let declarations = self.module.declarations();
++            let names = |id: u32, data: bool| {
++                let name = if data {
++                    &declarations.get_data_decl(cranelift_module::DataId::from_u32(id)).name
++                } else {
++                    &declarations.get_function_decl(FuncId::from_u32(id)).name
++                };
++                name.clone().expect("every symbol has a name")
++            };
++            let result = llvm::emit(&self.ctx.func, &symbol(f.entry), &names, text);
++            self.module.clear_context(&mut self.ctx);
++            return result.map(|_| id);
++        }
+         let result = self.module.define_function(id, &mut self.ctx).map_err(|e| format!("function {:#x}: {e:?}", f.entry));
+         self.module.clear_context(&mut self.ctx);
+         result.map(|_| id)
+@@ -189,8 +336,11 @@ impl<M: Module> Compiler<M> {
  
  struct Lower<'a, 'b> {
      b: &'a mut FunctionBuilder<'b>,
@@ -1160,7 +1190,7 @@ index 75d28d6..6bea500 100644
      h: HelperRefs,
      blocks: HashMap<u64, ir::Block>,
      callees: HashMap<u64, ir::FuncRef>,
-@@ -198,9 +321,98 @@ struct Lower<'a, 'b> {
+@@ -198,9 +348,100 @@ struct Lower<'a, 'b> {
      dispatch: Option<ir::Block>,
      block_start: u64,
      cache: Option<Cache>,
@@ -1172,6 +1202,8 @@ index 75d28d6..6bea500 100644
 +    nz_live_in: HashMap<u64, bool>,
 +    nz_after: Vec<bool>,
 +    insn_index: usize,
++    /// The result goes to LLVM, which needs to know what orders memory.
++    llvm: bool,
 +}
 +
 +#[derive(Clone, Copy)]
@@ -1259,7 +1291,7 @@ index 75d28d6..6bea500 100644
  
  type Regs = u128;
  const SLOTS: u32 = 97;
-@@ -216,6 +428,11 @@ fn v_slot(reg: u8, hi: bool) -> u32 {
+@@ -216,6 +457,11 @@ fn v_slot(reg: u8, hi: bool) -> u32 {
      32 + 2 * reg as u32 + hi as u32
  }
  
@@ -1271,7 +1303,7 @@ index 75d28d6..6bea500 100644
  fn slot_offset(s: u32) -> usize {
      if s == NZCV_SLOT { abi::OFF_NZCV } else { abi::OFF_X + 8 * s as usize }
  }
-@@ -398,6 +615,33 @@ fn successors(f: &Function, g: &crate::discover::Block) -> Vec<u64> {
+@@ -398,6 +644,33 @@ fn successors(f: &Function, g: &crate::discover::Block) -> Vec<u64> {
      out
  }
  
@@ -1305,7 +1337,7 @@ index 75d28d6..6bea500 100644
  fn plan_registers(f: &Function) -> HashMap<u64, RegState> {
      let n = f.blocks.len();
      let index: HashMap<u64, usize> = f.blocks.iter().enumerate().map(|(i, g)| (g.start, i)).collect();
-@@ -444,20 +688,125 @@ fn plan_registers(f: &Function) -> HashMap<u64, RegState> {
+@@ -444,20 +717,125 @@ fn plan_registers(f: &Function) -> HashMap<u64, RegState> {
      }
  
      const ALL: Regs = (1 << SLOTS) - 1;
@@ -1440,7 +1472,7 @@ index 75d28d6..6bea500 100644
                  changed = true;
              }
          }
-@@ -465,22 +814,39 @@ fn plan_registers(f: &Function) -> HashMap<u64, RegState> {
+@@ -465,22 +843,39 @@ fn plan_registers(f: &Function) -> HashMap<u64, RegState> {
              break;
          }
      }
@@ -1473,7 +1505,7 @@ index 75d28d6..6bea500 100644
  
  impl Lower<'_, '_> {
 -    fn function(b: &mut FunctionBuilder, f: &Function, entries: &BTreeSet<u64>, h: HelperRefs, callees: HashMap<u64, ir::FuncRef>, fast_regs: bool) {
-+    fn function(b: &mut FunctionBuilder, f: &Function, entries: &BTreeSet<u64>, h: HelperRefs, callees: HashMap<u64, ir::FuncRef>, fast_regs: bool, mem_mode: MemMode, fp: FpMode) {
++    fn function(b: &mut FunctionBuilder, f: &Function, entries: &BTreeSet<u64>, h: HelperRefs, callees: HashMap<u64, ir::FuncRef>, fast_regs: bool, mem_mode: MemMode, fp: FpMode, llvm: bool) {
          let entry = b.create_block();
          b.append_block_params_for_function_params(entry);
          b.switch_to_block(entry);
@@ -1483,7 +1515,7 @@ index 75d28d6..6bea500 100644
          let blocks: HashMap<u64, ir::Block> = f.blocks.iter().map(|g| (g.start, b.create_block())).collect();
          let ret = b.create_block();
          let has_indirect = f.blocks.iter().any(|g| matches!(g.last().stmts.last(), Some(Stmt::JumpIndirect(_))));
-@@ -491,27 +857,50 @@ impl Lower<'_, '_> {
+@@ -491,27 +886,50 @@ impl Lower<'_, '_> {
          });
          let cache = fast_regs.then(|| Cache {
              vars: (0..SLOTS).map(|_| b.declare_var(I64)).collect(),
@@ -1493,7 +1525,7 @@ index 75d28d6..6bea500 100644
          });
 -        let mut l = Lower { b, cpu, mem, h, blocks, callees, ret, dispatch, block_start: f.entry, cache };
 +        let (nz_live_in, nz_after_all) = plan_flags(f);
-+        let mut l = Lower { b, cpu, mem, mem_mode, fp, h, blocks, callees, ret, dispatch, block_start: f.entry, cache, flags: None, nz_live_in, nz_after: Vec::new(), insn_index: 0 };
++        let mut l = Lower { b, cpu, mem, mem_mode, fp, h, blocks, callees, ret, dispatch, block_start: f.entry, cache, flags: None, nz_live_in, nz_after: Vec::new(), insn_index: 0, llvm };
          l.edge(f.entry);
          l.b.ins().jump(l.blocks[&f.entry], &[]);
          let _ = entries;
@@ -1536,7 +1568,7 @@ index 75d28d6..6bea500 100644
          }
  
          l.b.switch_to_block(ret);
-@@ -539,7 +928,7 @@ impl Lower<'_, '_> {
+@@ -539,7 +957,7 @@ impl Lower<'_, '_> {
              }
              sw.emit(l.b, target, fallback);
              l.b.switch_to_block(fallback);
@@ -1545,7 +1577,7 @@ index 75d28d6..6bea500 100644
          }
      }
  
-@@ -548,15 +937,34 @@ impl Lower<'_, '_> {
+@@ -548,15 +966,34 @@ impl Lower<'_, '_> {
      }
  
      fn load_cpu(&mut self, off: usize) -> Value {
@@ -1582,7 +1614,7 @@ index 75d28d6..6bea500 100644
          let var = c.vars[s as usize];
          if c.state.valid & (1 << s) != 0 {
              return self.b.use_var(var);
-@@ -568,19 +976,82 @@ impl Lower<'_, '_> {
+@@ -568,19 +1005,82 @@ impl Lower<'_, '_> {
      }
  
      fn write(&mut self, s: u32, v: Value) {
@@ -1665,7 +1697,7 @@ index 75d28d6..6bea500 100644
              let v = self.b.use_var(self.var(s));
              self.store_cpu(slot_offset(s), v);
          }
-@@ -588,6 +1059,22 @@ impl Lower<'_, '_> {
+@@ -588,6 +1088,22 @@ impl Lower<'_, '_> {
  
      fn load_vars(&mut self, set: Regs) {
          for s in slots(set) {
@@ -1688,7 +1720,7 @@ index 75d28d6..6bea500 100644
              let v = self.load_cpu(slot_offset(s));
              self.b.def_var(self.var(s), v);
          }
-@@ -600,6 +1087,7 @@ impl Lower<'_, '_> {
+@@ -600,6 +1116,7 @@ impl Lower<'_, '_> {
      }
  
      fn sync(&mut self) {
@@ -1696,7 +1728,7 @@ index 75d28d6..6bea500 100644
          self.flush();
          if let Some(c) = &mut self.cache {
              c.state = RegState::default();
-@@ -610,10 +1098,26 @@ impl Lower<'_, '_> {
+@@ -610,10 +1127,26 @@ impl Lower<'_, '_> {
          let Some(c) = &mut self.cache else { return };
          let (cur, to) = (c.state, c.entry[&target]);
          c.state = RegState { valid: cur.valid | to.valid, dirty: cur.dirty & to.dirty };
@@ -1724,7 +1756,7 @@ index 75d28d6..6bea500 100644
      fn leave(&mut self) {
          self.flush();
          self.b.ins().jump(self.ret, &[]);
-@@ -629,8 +1133,49 @@ impl Lower<'_, '_> {
+@@ -629,8 +1162,49 @@ impl Lower<'_, '_> {
      }
  
      fn host(&mut self, addr: Value) -> Value {
@@ -1776,7 +1808,7 @@ index 75d28d6..6bea500 100644
      }
  
      fn call_op(&mut self, op: Op, args: &[Value]) -> Value {
-@@ -653,18 +1198,21 @@ impl Lower<'_, '_> {
+@@ -653,18 +1227,21 @@ impl Lower<'_, '_> {
              Expr::V { reg, hi } => self.read(v_slot(*reg, *hi)),
              Expr::Load { size, addr } => {
                  let a = self.expr(addr, t);
@@ -1804,7 +1836,7 @@ index 75d28d6..6bea500 100644
                  self.b.inst_results(call)[0]
              }
              Expr::Op(op, args) => self.op(*op, args, t),
-@@ -688,6 +1236,13 @@ impl Lower<'_, '_> {
+@@ -688,6 +1265,13 @@ impl Lower<'_, '_> {
              Some(Expr::Const(v)) => Some(*v),
              _ => None,
          };
@@ -1818,7 +1850,7 @@ index 75d28d6..6bea500 100644
          match op {
              Op::Ubfm64 | Op::Ubfm32 | Op::Sbfm64 | Op::Sbfm32 | Op::Bfm64 | Op::Bfm32 | Op::Extr64 | Op::Extr32 | Op::Cond => {
                  if let Some(v) = self.op_with_immediates(op, args, t, &k) {
-@@ -793,6 +1348,19 @@ impl Lower<'_, '_> {
+@@ -793,6 +1377,19 @@ impl Lower<'_, '_> {
              | Op::FCmp64 => {
                  let fpcr = *v.last().unwrap();
                  let (r, ok) = self.fp_scalar(op, &v);
@@ -1838,7 +1870,7 @@ index 75d28d6..6bea500 100644
                  let double = fp_double(op);
                  let n = fp_inputs(op);
                  let no_fz = self.no_flush(fpcr);
-@@ -805,6 +1373,20 @@ impl Lower<'_, '_> {
+@@ -805,6 +1402,20 @@ impl Lower<'_, '_> {
                  };
                  self.fp_or_call(op, &v, r, ok)
              }
@@ -1859,7 +1891,7 @@ index 75d28d6..6bea500 100644
              Op::FAdd32x2 | Op::FSub32x2 | Op::FMul32x2 | Op::FMulAdd32x2 => {
                  let fpcr = *v.last().unwrap();
                  let lanes: Vec<(Value, Value)> = v[..v.len() - 1].iter().map(|&x| self.lanes32(x)).collect();
-@@ -818,6 +1400,20 @@ impl Lower<'_, '_> {
+@@ -818,6 +1429,20 @@ impl Lower<'_, '_> {
                  let hi: Vec<Value> = lanes.iter().map(|l| l.1).collect();
                  let (r_lo, ok_lo) = self.fp_scalar(one, &lo);
                  let (r_hi, ok_hi) = self.fp_scalar(one, &hi);
@@ -1880,7 +1912,7 @@ index 75d28d6..6bea500 100644
                  let fz_lo = self.flush_free(&lo, Some(r_lo), false);
                  let fz_hi = self.flush_free(&hi, Some(r_hi), false);
                  let r_hi = self.b.ins().ishl_imm_u(r_hi, 32);
-@@ -835,6 +1431,18 @@ impl Lower<'_, '_> {
+@@ -835,6 +1460,18 @@ impl Lower<'_, '_> {
                  let r = if widen { self.b.ins().fpromote(types::F64, f) } else { self.b.ins().fdemote(types::F32, f) };
                  let ordered = self.b.ins().fcmp(FloatCC::Ordered, r, r);
                  let bits = self.float_as_bits(r, widen);
@@ -1899,7 +1931,7 @@ index 75d28d6..6bea500 100644
                  let input_ok = self.flush_free(&[v[0]], None, !widen);
                  let fz_ok = if widen {
                      input_ok
-@@ -847,6 +1455,43 @@ impl Lower<'_, '_> {
+@@ -847,6 +1484,43 @@ impl Lower<'_, '_> {
                  let ok = self.b.ins().band(ordered, fz_ok);
                  self.fp_or_call(op, &v, bits, ok)
              }
@@ -1943,7 +1975,7 @@ index 75d28d6..6bea500 100644
              Op::FToInt32 | Op::FToInt64 | Op::FFromInt32 | Op::FFromInt64 => match k(1) {
                  Some(mode) => match self.fp_convert(op, v[0], mode) {
                      Some(r) => r,
-@@ -858,6 +1503,409 @@ impl Lower<'_, '_> {
+@@ -858,6 +1532,409 @@ impl Lower<'_, '_> {
          }
      }
  
@@ -2353,7 +2385,7 @@ index 75d28d6..6bea500 100644
      fn bits_as_float(&mut self, v: Value, double: bool) -> Value {
          if double {
              self.b.ins().bitcast(types::F64, MemFlagsData::new(), v)
-@@ -876,12 +1924,54 @@ impl Lower<'_, '_> {
+@@ -876,12 +1953,54 @@ impl Lower<'_, '_> {
          }
      }
  
@@ -2408,7 +2440,7 @@ index 75d28d6..6bea500 100644
      fn no_flush(&mut self, fpcr: Value) -> Value {
          let fz = self.b.ins().band_imm_u(fpcr, 1 << 24);
          self.b.ins().icmp_imm_u(IntCC::Equal, fz, 0)
-@@ -927,24 +2017,62 @@ impl Lower<'_, '_> {
+@@ -927,24 +2046,62 @@ impl Lower<'_, '_> {
              Op::FSqrt32 | Op::FSqrt64 => self.b.ins().sqrt(f[0]),
              Op::FMulAdd32 | Op::FMulAdd64 => self.b.ins().fma(f[1], f[2], f[0]),
              _ => {
@@ -2478,7 +2510,7 @@ index 75d28d6..6bea500 100644
          self.b.switch_to_block(slow);
          let r = self.call_op(op, v);
          self.b.ins().jump(done, &[BlockArg::Value(r)]);
-@@ -1113,7 +2241,8 @@ impl Lower<'_, '_> {
+@@ -1113,7 +2270,8 @@ impl Lower<'_, '_> {
      fn store_exclusive(&mut self, size: u8, addr: Value, lo: Value, hi: Value) -> Value {
          if size == 16 {
              let size = self.b.ins().iconst(I32, 16);
@@ -2488,7 +2520,7 @@ index 75d28d6..6bea500 100644
              return self.b.inst_results(call)[0];
          }
          let armed = self.load_cpu(abi::OFF_EXCL_ADDR);
-@@ -1143,17 +2272,19 @@ impl Lower<'_, '_> {
+@@ -1143,17 +2301,19 @@ impl Lower<'_, '_> {
      }
  
      fn poll_then(&mut self, dest: ir::Block, args: &[BlockArg], reload: Regs) {
@@ -2511,7 +2543,7 @@ index 75d28d6..6bea500 100644
          let stop = self.b.inst_results(call)[0];
          if dirty.is_some() {
              self.load_vars(reload);
-@@ -1165,30 +2296,103 @@ impl Lower<'_, '_> {
+@@ -1165,30 +2325,103 @@ impl Lower<'_, '_> {
          let saved = self.cache.as_ref().map(|c| c.state);
          if let Some(&blk) = self.blocks.get(&target) {
              self.edge(target);
@@ -2619,10 +2651,19 @@ index 75d28d6..6bea500 100644
          let pc = self.load_cpu(abi::OFF_PC);
          let still_wrong = self.b.ins().icmp_imm_u(IntCC::NotEqual, pc, ret_addr as i64);
          self.b.ins().brif(still_wrong, self.ret, &[], cont, &[]);
-@@ -1197,8 +2401,25 @@ impl Lower<'_, '_> {
+@@ -1197,8 +2430,34 @@ impl Lower<'_, '_> {
      }
  
      fn insn(&mut self, insn: &Insn) -> bool {
++        if self.llvm {
++            let weak = llvm::weak_barrier(insn.word);
++            let order = if weak { llvm::Order::CompilerOnly } else { llvm::order(insn.word) };
++            self.b.set_srcloc(ir::SourceLoc::new(order as u32));
++            if weak {
++                self.b.ins().fence();
++                return false;
++            }
++        }
 +        if self.native_fp(insn) || self.vector_insn(insn) {
 +            return false;
 +        }
@@ -2646,7 +2687,7 @@ index 75d28d6..6bea500 100644
              match s {
                  Stmt::Let(n, e) => t[*n as usize] = Some(self.expr(e, &t)),
                  Stmt::SetReg(n, e) => {
-@@ -1209,10 +2430,32 @@ impl Lower<'_, '_> {
+@@ -1209,10 +2468,32 @@ impl Lower<'_, '_> {
                      let v = self.expr(e, &t);
                      self.write(SP_SLOT, v);
                  }
@@ -2683,7 +2724,7 @@ index 75d28d6..6bea500 100644
                  Stmt::SetV { reg, hi, value } => {
                      let v = self.expr(value, &t);
                      self.write(v_slot(*reg, *hi), v);
-@@ -1220,17 +2463,24 @@ impl Lower<'_, '_> {
+@@ -1220,17 +2501,24 @@ impl Lower<'_, '_> {
                  Stmt::SetSysReg(r, e) => {
                      let v = self.expr(e, &t);
                      let id = self.b.ins().iconst(I32, *r as i64);
@@ -2714,7 +2755,7 @@ index 75d28d6..6bea500 100644
                      };
                  }
                  Stmt::Monitor { addr, lo, hi } => {
-@@ -1255,15 +2505,18 @@ impl Lower<'_, '_> {
+@@ -1255,15 +2543,18 @@ impl Lower<'_, '_> {
                          c.state.valid &= !simd_writes(*word);
                      }
                      let word = self.b.ins().iconst(I32, *word as i64);
@@ -2736,7 +2777,7 @@ index 75d28d6..6bea500 100644
                      let pc = self.load_cpu(abi::OFF_PC);
                      let moved = self.b.ins().icmp_imm_u(IntCC::NotEqual, pc, next as i64);
                      let moved = self.bool64(moved);
-@@ -1277,13 +2530,15 @@ impl Lower<'_, '_> {
+@@ -1277,13 +2568,15 @@ impl Lower<'_, '_> {
                      self.sync();
                      let addr = self.iconst(insn.addr);
                      let word = self.b.ins().iconst(I32, *word as i64);
@@ -2753,7 +2794,7 @@ index 75d28d6..6bea500 100644
                      self.leave();
                      return true;
                  }
-@@ -1309,7 +2564,10 @@ impl Lower<'_, '_> {
+@@ -1309,7 +2602,10 @@ impl Lower<'_, '_> {
                      return true;
                  }
                  Stmt::Call(target) => {
@@ -2765,7 +2806,7 @@ index 75d28d6..6bea500 100644
                      self.sync();
                      match self.callees.get(target) {
                          Some(&f) => {
-@@ -1317,7 +2575,8 @@ impl Lower<'_, '_> {
+@@ -1317,7 +2613,8 @@ impl Lower<'_, '_> {
                          }
                          None => {
                              let ret = self.iconst(insn.next());
@@ -2775,7 +2816,7 @@ index 75d28d6..6bea500 100644
                          }
                      }
                      self.after_call(insn.next());
-@@ -1327,8 +2586,7 @@ impl Lower<'_, '_> {
+@@ -1327,8 +2624,7 @@ impl Lower<'_, '_> {
                      let v = self.expr(e, &t);
                      self.set_pc(v);
                      self.sync();
@@ -2785,7 +2826,7 @@ index 75d28d6..6bea500 100644
                      self.after_call(insn.next());
                      return true;
                  }
-@@ -1340,7 +2598,9 @@ impl Lower<'_, '_> {
+@@ -1340,7 +2636,9 @@ impl Lower<'_, '_> {
  
  fn object_compiler(isa: OwnedTargetIsa, name: &str) -> Result<Compiler<ObjectModule>, String> {
      let builder = ObjectBuilder::new(isa, name, cranelift_module::default_libcall_names()).map_err(|e| e.to_string())?;
@@ -2796,7 +2837,35 @@ index 75d28d6..6bea500 100644
  }
  
  fn entries_object(isa: OwnedTargetIsa, entries: &BTreeSet<u64>) -> Result<Vec<u8>, String> {
-@@ -1377,20 +2637,28 @@ pub struct CompileReport {
+@@ -1368,6 +2666,27 @@ fn entries_object(isa: OwnedTargetIsa, entries: &BTreeSet<u64>) -> Result<Vec<u8
+     c.module.finish().emit().map_err(|e| e.to_string())
+ }
+ 
++/// Compiles LLVM IR to the object file `obj` with `zig cc`.
++fn run_clang(zig: &std::ffi::OsStr, text: &str, obj: &Path) -> Result<(), String> {
++    let source = obj.with_extension("ll");
++    std::fs::write(&source, text).map_err(|e| format!("{}: {e}", source.display()))?;
++    let target = if cfg!(windows) { "x86_64-windows-msvc" } else { "x86_64-linux-gnu" };
++    let extra = std::env::var("KIRIKAE_LLVM_FLAGS").unwrap_or_default();
++    let out = std::process::Command::new(zig)
++        .args(["cc", "-c", "-O2", "-target", target, "-mcpu=native", "-Wno-override-module", "-fno-function-sections"])
++        .args(extra.split_whitespace())
++        .arg(&source)
++        .arg("-o")
++        .arg(obj)
++        .output()
++        .map_err(|e| format!("{}: {e}", zig.display()))?;
++    if !out.status.success() {
++        let text = String::from_utf8_lossy(&out.stderr);
++        return Err(format!("Clang on {}: {}", source.display(), text.lines().take(12).collect::<Vec<_>>().join("\n")));
++    }
++    Ok(())
++}
++
+ pub struct CompileReport {
+     pub objects: Vec<PathBuf>,
+     pub functions: usize,
+@@ -1377,20 +2696,31 @@ pub struct CompileReport {
  pub fn compile_program(
      space: &CodeSpace,
      entries: &BTreeSet<u64>,
@@ -2823,15 +2892,22 @@ index 75d28d6..6bea500 100644
      let instructions = AtomicUsize::new(0);
      let failure: Mutex<Option<String>> = Mutex::new(None);
 +    let leaves: Mutex<HashMap<u64, Option<std::sync::Arc<crate::Function>>>> = Mutex::new(HashMap::new());
++    // Experiment: compile this many of the hottest functions with Clang.
++    let clang = std::env::var_os("KIRIKAE_LLVM");
++    let llvm_functions: usize = std::env::var("KIRIKAE_LLVM_HOT").ok().and_then(|n| n.parse().ok()).unwrap_or(usize::MAX);
      let obj_path = |i: usize| dir.join(format!("chunk{i:05}.obj"));
  
      std::thread::scope(|scope| {
-@@ -1404,8 +2672,19 @@ pub fn compile_program(
+@@ -1404,11 +2734,29 @@ pub fn compile_program(
                      let result = (|| -> Result<(), String> {
                          let mut c = object_compiler(isa.clone(), &format!("chunk{i}"))?;
                          c.set_fast_regs(fast_regs);
 +                        c.set_mem_mode(mem_mode);
 +                        c.set_fp_mode(fp);
++                        let clang = clang.as_ref().filter(|_| i * per_object < llvm_functions.min(hot.len()));
++                        if clang.is_some() {
++                            c.set_llvm();
++                        }
                          for &entry in chunks[i] {
                              let f = build_function(space, entry, entries);
 +                            let f = crate::discover::inline_small_leaves(f, |t| {
@@ -2846,6 +2922,741 @@ index 75d28d6..6bea500 100644
                              instructions.fetch_add(f.insn_count(), Ordering::Relaxed);
                              c.compile(&f, entries)?;
                          }
++                        if let Some(clang) = clang {
++                            return run_clang(clang, &c.take_llvm(), &obj_path(i));
++                        }
+                         let bytes = c.module.finish().emit().map_err(|e| e.to_string())?;
+                         std::fs::write(obj_path(i), bytes).map_err(|e| e.to_string())
+                     })();
+diff --git a/crates/recomp/src/clif/llvm.rs b/crates/recomp/src/clif/llvm.rs
+new file mode 100644
+index 0000000..d01a1f0
+--- /dev/null
++++ b/crates/recomp/src/clif/llvm.rs
+@@ -0,0 +1,723 @@
++//! A second back end for the hottest functions: the same Cranelift IR the other
++//! functions are compiled from, written out as LLVM IR for Clang to optimise.
++//!
++//! What LLVM may assume is kept to what Cranelift's IR promises. Two things
++//! need more than a one-to-one translation:
++//! - Cranelift never reorders memory accesses, and x86 keeps them in order, so
++//!   the lifter drops the guest's weaker barriers. LLVM does reorder them; the
++//!   instructions that order memory are marked with a source location (`Order`).
++//! - The guest's address 0 is host address 0 in `MemMode::Direct`.
++
++use std::collections::BTreeMap;
++use std::fmt::Write;
++
++use cranelift_codegen::ir::{Block, Inst, InstructionData, Opcode, ValueDef};
++
++use super::*;
++
++/// Marks on instructions (as Cranelift source locations) for guest
++/// instructions that order memory.
++#[derive(Clone, Copy, PartialEq, Eq)]
++#[repr(u32)]
++pub(super) enum Order {
++    None = 1,
++    /// LDAR, STLR and their exclusive forms.
++    AcquireRelease = 2,
++    /// A DMB that x86 needs no instruction for.
++    CompilerOnly = 3,
++}
++
++pub(super) fn order(word: u32) -> Order {
++    if word & 0x3f00_0000 == 0x0800_0000 && word >> 15 & 1 == 1 {
++        Order::AcquireRelease
++    } else {
++        Order::None
++    }
++}
++
++/// DMB and DSB other than the full ones, which the lifter keeps as `Fence`.
++pub(super) fn weak_barrier(word: u32) -> bool {
++    word & 0xffff_f01f == 0xd503_301f && matches!(word >> 5 & 7, 4 | 5) && word >> 8 & 3 != 3
++}
++
++#[derive(Default)]
++pub(super) struct Text {
++    declarations: BTreeMap<String, String>,
++    defined: HashSet<String>,
++    body: String,
++}
++
++impl Text {
++    pub(super) fn finish(&self) -> String {
++        let mut out = String::from("target triple = \"x86_64-");
++        out.push_str(if cfg!(windows) { "unknown-windows-msvc" } else { "unknown-linux-gnu" });
++        out.push_str("\"\n\n");
++        for (name, text) in &self.declarations {
++            if !self.defined.contains(name) {
++                out.push_str(text);
++                out.push('\n');
++            }
++        }
++        out.push_str(&self.body);
++        out.push_str(
++            "\nattributes #0 = { nounwind uwtable null_pointer_is_valid \"denormal-fp-math\"=\"dynamic,dynamic\" \"frame-pointer\"=\"none\" }\n\
++             attributes #1 = { nounwind }\n\
++             !0 = distinct !{!0, !\"memory\"}\n\
++             !1 = distinct !{!1, !0, !\"state\"}\n\
++             !2 = distinct !{!2, !0, !\"guest\"}\n\
++             !3 = !{!1}\n\
++             !4 = !{!2}\n\
++             !5 = !{}\n\
++             !6 = !{!\"rsp\"}\n",
++        );
++        out
++    }
++
++    fn declare(&mut self, name: &str, text: String) {
++        self.declarations.entry(name.to_string()).or_insert(text);
++    }
++}
++
++fn scalar(t: ir::Type) -> &'static str {
++    match t {
++        types::I8 => "i8",
++        types::I16 => "i16",
++        types::I32 => "i32",
++        types::I64 => "i64",
++        types::F32 => "float",
++        types::F64 => "double",
++        _ => panic!("type {t}"),
++    }
++}
++
++fn ty(t: ir::Type) -> String {
++    if t.is_vector() { format!("<{} x {}>", t.lane_count(), scalar(t.lane_type())) } else { scalar(t).into() }
++}
++
++/// The type of the same shape with integer lanes.
++fn int(t: ir::Type) -> String {
++    let lane = format!("i{}", t.lane_type().bits());
++    if t.is_vector() { format!("<{} x {lane}>", t.lane_count()) } else { lane }
++}
++
++/// One i1 per lane.
++fn bools(t: ir::Type) -> String {
++    if t.is_vector() { format!("<{} x i1>", t.lane_count()) } else { "i1".into() }
++}
++
++/// How an intrinsic's name spells the type.
++fn suffix(t: ir::Type) -> String {
++    let lane = format!("{}{}", if t.lane_type().is_float() { 'f' } else { 'i' }, t.lane_type().bits());
++    if t.is_vector() { format!("v{}{lane}", t.lane_count()) } else { lane }
++}
++
++fn bytes(b: &[u8]) -> String {
++    let lanes: Vec<String> = b.iter().map(|x| format!("i8 {x}")).collect();
++    format!("<{} x i8> <{}>", b.len(), lanes.join(", "))
++}
++
++const GUEST_CC: &str = "x86_64_sysvcc";
++
++struct Writer<'a> {
++    f: &'a ir::Function,
++    /// The symbol behind a Cranelift module's function or data id.
++    names: &'a dyn Fn(u32, bool) -> String,
++    text: &'a mut Text,
++    out: String,
++    temps: usize,
++    cpu: Value,
++    /// Where control comes from, and with what, for each block.
++    incoming: HashMap<Block, Vec<(String, Vec<Value>)>>,
++}
++
++/// Adds `f` to `text` as the function `name`.
++pub(super) fn emit(f: &ir::Function, name: &str, names: &dyn Fn(u32, bool) -> String, text: &mut Text) -> Result<(), String> {
++    let entry = f.layout.entry_block().ok_or("no entry block")?;
++    let cpu = f.dfg.block_params(entry)[0];
++    let mut w = Writer { f, names, text, out: String::new(), temps: 0, cpu, incoming: HashMap::new() };
++    let mut bodies: Vec<(Block, String)> = Vec::new();
++    for block in f.layout.blocks() {
++        for inst in f.layout.block_insts(block) {
++            w.inst(inst).map_err(|e| format!("{name}: {}: {e}", f.dfg.display_inst(inst)))?;
++        }
++        bodies.push((block, std::mem::take(&mut w.out)));
++    }
++    let mut out = format!("\ndefine dso_local {GUEST_CC} void @{name}(ptr %cpu) #0 {{\n");
++    for (block, body) in &bodies {
++        writeln!(out, "{block}:").unwrap();
++        if *block == entry {
++            writeln!(out, "  %{cpu} = ptrtoint ptr %cpu to i64").unwrap();
++        } else {
++            for (i, &p) in f.dfg.block_params(*block).iter().enumerate() {
++                let t = ty(f.dfg.value_type(p));
++                match w.incoming.get(block) {
++                    Some(from) => {
++                        let from: Vec<String> = from.iter().map(|(b, args)| format!("[ {}, %{b} ]", w.val(args[i]))).collect();
++                        writeln!(out, "  %{p} = phi {t} {}", from.join(", ")).unwrap();
++                    }
++                    None => writeln!(out, "  %{p} = freeze {t} poison").unwrap(),
++                }
++            }
++        }
++        out.push_str(body);
++    }
++    out.push_str("}\n");
++    w.text.defined.insert(name.to_string());
++    w.text.body.push_str(&out);
++    Ok(())
++}
++
++impl Writer<'_> {
++    fn ty(&self, v: Value) -> ir::Type {
++        self.f.dfg.value_type(v)
++    }
++
++    /// `v` as an operand: a name, or the constant it is.
++    fn val(&self, v: Value) -> String {
++        let v = self.f.dfg.resolve_aliases(v);
++        if let ValueDef::Result(inst, 0) = self.f.dfg.value_def(v) {
++            match self.f.dfg.insts[inst] {
++                InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => return imm.bits().to_string(),
++                InstructionData::UnaryIeee32 { imm, .. } => return format!("bitcast (i32 {} to float)", imm.bits()),
++                InstructionData::UnaryIeee64 { imm, .. } => return format!("bitcast (i64 {} to double)", imm.bits()),
++                InstructionData::UnaryConst { constant_handle, .. } => {
++                    let b = bytes(self.f.dfg.constants.get(constant_handle).as_slice());
++                    let t = ty(self.ty(v));
++                    return if t == "<16 x i8>" { b.trim_start_matches("<16 x i8> ").into() } else { format!("bitcast ({b} to {t})") };
++                }
++                _ => {}
++            }
++        }
++        format!("%{v}")
++    }
++
++    /// `v` with its type.
++    fn arg(&self, v: Value) -> String {
++        format!("{} {}", ty(self.ty(v)), self.val(v))
++    }
++
++    fn line(&mut self, text: &str) {
++        self.out.push_str("  ");
++        self.out.push_str(text);
++        self.out.push('\n');
++    }
++
++    /// A new value, defined as `text`.
++    fn tmp(&mut self, text: &str) -> String {
++        self.temps += 1;
++        let t = format!("%t{}", self.temps);
++        self.line(&format!("{t} = {text}"));
++        t
++    }
++
++    /// Calls an intrinsic; `args` with their types.
++    fn intrinsic(&mut self, name: &str, ret: &str, args: &[String]) -> String {
++        let types: Vec<&str> = args.iter().map(|a| type_of(a)).collect();
++        self.text.declare(name, format!("declare {ret} @{name}({})", types.join(", ")));
++        format!("call {ret} @{name}({})", args.join(", "))
++    }
++
++    /// `v` bit for bit as a value of type `to`.
++    fn cast(&mut self, v: Value, to: &str) -> String {
++        if ty(self.ty(v)) == to {
++            return self.val(v);
++        }
++        let a = self.arg(v);
++        self.tmp(&format!("bitcast {a} to {to}"))
++    }
++
++    /// A shift count, reduced to the width of `t`'s lanes as Cranelift does.
++    fn count(&mut self, n: Value, t: ir::Type) -> String {
++        let lane = t.lane_type();
++        let a = self.arg(n);
++        let from = self.ty(n).bits();
++        let n = match lane.bits().cmp(&from) {
++            std::cmp::Ordering::Less => self.tmp(&format!("trunc {a} to {}", scalar(lane))),
++            std::cmp::Ordering::Equal => self.val(n),
++            std::cmp::Ordering::Greater => self.tmp(&format!("zext {a} to {}", scalar(lane))),
++        };
++        let n = self.tmp(&format!("and {} {n}, {}", scalar(lane), lane.bits() - 1));
++        if t.is_vector() { self.splat(t, &n) } else { n }
++    }
++
++    fn splat(&mut self, t: ir::Type, x: &str) -> String {
++        let (v, lanes) = (ty(t), t.lane_count());
++        let one = self.tmp(&format!("insertelement {v} poison, {} {x}, i64 0", scalar(t.lane_type())));
++        self.tmp(&format!("shufflevector {v} {one}, {v} poison, <{lanes} x i32> zeroinitializer"))
++    }
++
++    /// `v != 0`, for a scalar integer.
++    fn truth(&mut self, v: Value) -> String {
++        // Mostly a comparison widened to i8: use it as it was.
++        let v = self.f.dfg.resolve_aliases(v);
++        if let ValueDef::Result(i, 0) = self.f.dfg.value_def(v)
++            && matches!(self.f.dfg.insts[i].opcode(), Opcode::Icmp | Opcode::Fcmp)
++        {
++            return format!("%b{}", v.as_u32());
++        }
++        let a = self.arg(v);
++        self.tmp(&format!("icmp ne {a}, 0"))
++    }
++
++    /// The address `base + offset` and the metadata of an access there.
++    fn place(&mut self, base: Value, offset: i32, flags: ir::MemFlags) -> (String, String) {
++        let flags = self.f.dfg.mem_flags[flags];
++        let p = if self.f.dfg.resolve_aliases(base) == self.cpu {
++            "%cpu".to_string()
++        } else {
++            let a = self.arg(base);
++            self.tmp(&format!("inttoptr {a} to ptr"))
++        };
++        let p = if offset == 0 { p } else { self.tmp(&format!("getelementptr i8, ptr {p}, i64 {offset}")) };
++        // Guest accesses are the ones that may trap. The CPU state and the
++        // runtime's tables are not in guest memory.
++        let mut meta = String::from(if flags.notrap() { ", !alias.scope !3, !noalias !4" } else { ", !alias.scope !4, !noalias !3" });
++        if flags.readonly() {
++            meta.push_str(", !invariant.load !5");
++        }
++        (p, meta)
++    }
++
++    fn order(&self, inst: Inst) -> Order {
++        match self.f.srcloc(inst).bits() {
++            x if x == Order::AcquireRelease as u32 => Order::AcquireRelease,
++            x if x == Order::CompilerOnly as u32 => Order::CompilerOnly,
++            _ => Order::None,
++        }
++    }
++
++    fn is_guest(&self, flags: ir::MemFlags) -> bool {
++        !self.f.dfg.mem_flags[flags].notrap()
++    }
++
++    /// A load of an integer or whole value of type `t`.
++    fn load(&mut self, inst: Inst, t: &str, size: u32) -> Result<String, String> {
++        let InstructionData::Load { arg, flags, offset, .. } = self.f.dfg.insts[inst] else { return Err("not a load".into()) };
++        let (p, meta) = self.place(arg, offset.into(), flags);
++        Ok(if self.order(inst) == Order::AcquireRelease && self.is_guest(flags) {
++            format!("load atomic {t}, ptr {p} acquire, align {size}{meta}")
++        } else {
++            format!("load {t}, ptr {p}, align 1{meta}")
++        })
++    }
++
++    fn store(&mut self, inst: Inst, value: &str, size: u32) -> Result<(), String> {
++        let InstructionData::Store { args, flags, offset, .. } = self.f.dfg.insts[inst] else { return Err("not a store".into()) };
++        let (p, meta) = self.place(args[1], offset.into(), flags);
++        if self.order(inst) == Order::AcquireRelease && self.is_guest(flags) {
++            self.line(&format!("store atomic {value}, ptr {p} release, align {size}{meta}"));
++        } else {
++            self.line(&format!("store {value}, ptr {p}, align 1{meta}"));
++        }
++        Ok(())
++    }
++
++    /// The label to branch to for `call`, leaving from `from`. An edge that
++    /// carries values gets a block of its own in `edges`, so that each of a
++    /// block's predecessors is named once.
++    fn edge(&mut self, call: &ir::BlockCall, from: &str, edges: &mut String, n: usize) -> Result<String, String> {
++        let pool = &self.f.dfg.value_lists;
++        let block = call.block(pool);
++        let mut args = Vec::new();
++        for a in call.args(pool) {
++            match a {
++                BlockArg::Value(v) => args.push(v),
++                a => return Err(format!("block argument {a:?}")),
++            }
++        }
++        if args.is_empty() {
++            return Ok(format!("%{block}"));
++        }
++        let label = format!("{from}.{n}");
++        writeln!(edges, "{label}:\n  br label %{block}").unwrap();
++        self.incoming.entry(block).or_default().push((label.clone(), args));
++        Ok(format!("%{label}"))
++    }
++
++    fn call(&mut self, inst: Inst, sig: ir::SigRef, target: &str, name: Option<&str>) -> Result<(), String> {
++        let sig = &self.f.dfg.signatures[sig];
++        let guest = name.is_none_or(|n| n.starts_with("kirikae_g_"));
++        let args = self.f.dfg.inst_args(inst);
++        let args = &args[args.len() - sig.params.len()..];
++        let ret = sig.returns.first().map_or("void".to_string(), |r| ty(r.value_type));
++        let types: Vec<String> = sig.params.iter().map(|p| if guest { "ptr".into() } else { ty(p.value_type) }).collect();
++        let cc = if guest { format!("{GUEST_CC} ") } else { String::new() };
++        if let Some(name) = name {
++            self.text.declare(name, format!("declare dso_local {cc}{ret} @{name}({}) #1", types.join(", ")));
++        }
++        let mut list = Vec::new();
++        for &a in args {
++            if guest {
++                if self.f.dfg.resolve_aliases(a) != self.cpu {
++                    return Err("guest code called with something else than the state".into());
++                }
++                list.push("ptr %cpu".to_string());
++            } else {
++                list.push(self.arg(a));
++            }
++        }
++        let text = format!("call {cc}{ret} {target}({}) #1", list.join(", "));
++        match self.f.dfg.inst_results(inst) {
++            [] => self.line(&text),
++            [r] => self.line(&format!("%{r} = {text}")),
++            _ => return Err("several results".into()),
++        }
++        Ok(())
++    }
++
++    /// `name` applied to two operands of the same type.
++    fn binary(&self, name: &str, args: &[Value]) -> String {
++        format!("{name} {}, {}", self.arg(args[0]), self.val(args[1]))
++    }
++
++    /// `name` converting its operand to type `t`.
++    fn convert(&self, name: &str, args: &[Value], t: ir::Type) -> String {
++        format!("{name} {} to {}", self.arg(args[0]), ty(t))
++    }
++
++    fn inst(&mut self, inst: Inst) -> Result<(), String> {
++        let args: Vec<Value> = self.f.dfg.inst_args(inst).to_vec();
++        let Some(&r) = self.f.dfg.inst_results(inst).first() else { return self.effect(inst, &args) };
++        match self.f.dfg.insts[inst].opcode() {
++            // Written where they are used (`val`).
++            Opcode::Iconst | Opcode::F32const | Opcode::F64const | Opcode::Vconst => return Ok(()),
++            Opcode::Call | Opcode::CallIndirect => return self.effect(inst, &args),
++            _ => {}
++        }
++        let text = match self.arithmetic(inst, &args, r) {
++            Some(text) => text,
++            None => self.value(inst, &args, r)?,
++        };
++        self.line(&format!("%{r} = {text}"));
++        Ok(())
++    }
++
++    /// Operations LLVM has under another name.
++    fn arithmetic(&mut self, inst: Inst, args: &[Value], r: Value) -> Option<String> {
++        use Opcode as O;
++        let t = self.ty(r);
++        let name = match self.f.dfg.insts[inst].opcode() {
++            O::Iadd => "add",
++            O::Isub => "sub",
++            O::Imul => "mul",
++            O::Udiv => "udiv",
++            O::Sdiv => "sdiv",
++            O::Fadd => "fadd",
++            O::Fsub => "fsub",
++            O::Fmul => "fmul",
++            O::Fdiv => "fdiv",
++            O::Ireduce => return Some(self.convert("trunc", args, t)),
++            O::Uextend => return Some(self.convert("zext", args, t)),
++            O::Sextend => return Some(self.convert("sext", args, t)),
++            O::Fpromote => return Some(self.convert("fpext", args, t)),
++            O::Fdemote => return Some(self.convert("fptrunc", args, t)),
++            O::FcvtFromUint => return Some(self.convert("uitofp", args, t)),
++            O::FcvtFromSint => return Some(self.convert("sitofp", args, t)),
++            O::Bitcast => return Some(self.convert("bitcast", args, t)),
++            op => {
++                let name = match op {
++                    O::Umin => "umin",
++                    O::Umax => "umax",
++                    O::Smin => "smin",
++                    O::Smax => "smax",
++                    O::Fmin => "minimum",
++                    O::Fmax => "maximum",
++                    O::Sqrt => "sqrt",
++                    O::Ceil => "ceil",
++                    O::Floor => "floor",
++                    O::Trunc => "trunc",
++                    O::Nearest => "roundeven",
++                    O::Fabs => "fabs",
++                    O::Fma => "fma",
++                    O::Bswap => "bswap",
++                    O::Bitrev => "bitreverse",
++                    O::Popcnt => "ctpop",
++                    _ => return None,
++                };
++                let list: Vec<String> = args.iter().map(|&a| self.arg(a)).collect();
++                return Some(self.intrinsic(&format!("llvm.{name}.{}", suffix(t)), &ty(t), &list));
++            }
++        };
++        Some(self.binary(name, args))
++    }
++
++    /// The other instructions that make a value.
++    fn value(&mut self, inst: Inst, args: &[Value], r: Value) -> Result<String, String> {
++        use Opcode as O;
++        let data = self.f.dfg.insts[inst];
++        let op = data.opcode();
++        let t = self.ty(r);
++        Ok(match (op, data) {
++            (O::Band | O::Bor | O::Bxor, _) => {
++                let i = int(t);
++                let (a, b) = (self.cast(args[0], &i), self.cast(args[1], &i));
++                let name = match op {
++                    O::Bor => "or",
++                    O::Bxor => "xor",
++                    _ => "and",
++                };
++                self.uncast(t, format!("{name} {i} {a}, {b}"))
++            }
++            (O::Bnot, _) => {
++                let i = int(t);
++                let a = self.cast(args[0], &i);
++                self.uncast(t, format!("xor {i} {a}, {}", ones(t)))
++            }
++            (O::Bitselect, _) => {
++                let i = int(t);
++                let (c, x, y) = (self.cast(args[0], &i), self.cast(args[1], &i), self.cast(args[2], &i));
++                let n = self.not(t, &c);
++                let x = self.tmp(&format!("and {i} {c}, {x}"));
++                let y = self.tmp(&format!("and {i} {n}, {y}"));
++                self.uncast(t, format!("or {i} {x}, {y}"))
++            }
++            (O::Ineg, _) => format!("sub {} {}, {}", ty(t), if t.is_vector() { "zeroinitializer" } else { "0" }, self.val(args[0])),
++            (O::Iabs | O::Clz, _) => {
++                let a = self.arg(args[0]);
++                let name = if op == O::Iabs { "abs" } else { "ctlz" };
++                self.intrinsic(&format!("llvm.{name}.{}", suffix(t)), &ty(t), &[a, "i1 false".into()])
++            }
++            (O::Fneg, _) => format!("fneg {}", self.arg(args[0])),
++            (O::Ishl | O::Ushr | O::Sshr, _) => {
++                let n = self.count(args[1], t);
++                let name = match op {
++                    O::Ishl => "shl",
++                    O::Ushr => "lshr",
++                    _ => "ashr",
++                };
++                format!("{name} {}, {n}", self.arg(args[0]))
++            }
++            (O::Rotr | O::Rotl, _) => {
++                let n = self.count(args[1], t);
++                let a = self.arg(args[0]);
++                let n = format!("{} {n}", ty(t));
++                self.intrinsic(&format!("llvm.{}.{}", if op == O::Rotr { "fshr" } else { "fshl" }, suffix(t)), &ty(t), &[a.clone(), a, n])
++            }
++            (O::Umulhi | O::Smulhi, _) if t == I64 => {
++                let ext = if op == O::Umulhi { "zext" } else { "sext" };
++                let (a, b) = (self.arg(args[0]), self.arg(args[1]));
++                let a = self.tmp(&format!("{ext} {a} to i128"));
++                let b = self.tmp(&format!("{ext} {b} to i128"));
++                let p = self.tmp(&format!("mul i128 {a}, {b}"));
++                let p = self.tmp(&format!("lshr i128 {p}, 64"));
++                format!("trunc i128 {p} to i64")
++            }
++            (O::Icmp, InstructionData::IntCompare { cond, .. }) => {
++                let name = match cond {
++                    IntCC::Equal => "eq",
++                    IntCC::NotEqual => "ne",
++                    IntCC::SignedLessThan => "slt",
++                    IntCC::SignedGreaterThanOrEqual => "sge",
++                    IntCC::SignedGreaterThan => "sgt",
++                    IntCC::SignedLessThanOrEqual => "sle",
++                    IntCC::UnsignedLessThan => "ult",
++                    IntCC::UnsignedGreaterThanOrEqual => "uge",
++                    IntCC::UnsignedGreaterThan => "ugt",
++                    IntCC::UnsignedLessThanOrEqual => "ule",
++                };
++                self.comparison(&format!("icmp {name}"), args, r)
++            }
++            (O::Fcmp, InstructionData::FloatCompare { cond, .. }) => {
++                let name = match cond {
++                    FloatCC::Ordered => "ord",
++                    FloatCC::Unordered => "uno",
++                    FloatCC::Equal => "oeq",
++                    FloatCC::NotEqual => "une",
++                    FloatCC::OrderedNotEqual => "one",
++                    FloatCC::UnorderedOrEqual => "ueq",
++                    FloatCC::LessThan => "olt",
++                    FloatCC::LessThanOrEqual => "ole",
++                    FloatCC::GreaterThan => "ogt",
++                    FloatCC::GreaterThanOrEqual => "oge",
++                    FloatCC::UnorderedOrLessThan => "ult",
++                    FloatCC::UnorderedOrLessThanOrEqual => "ule",
++                    FloatCC::UnorderedOrGreaterThan => "ugt",
++                    FloatCC::UnorderedOrGreaterThanOrEqual => "uge",
++                };
++                self.comparison(&format!("fcmp {name}"), args, r)
++            }
++            (O::Select, _) => {
++                let c = self.truth(args[0]);
++                format!("select i1 {c}, {}, {}", self.arg(args[1]), self.arg(args[2]))
++            }
++            (O::FcvtToUintSat | O::FcvtToSintSat, _) => {
++                let a = self.arg(args[0]);
++                let name = if op == O::FcvtToUintSat { "fptoui" } else { "fptosi" };
++                self.intrinsic(&format!("llvm.{name}.sat.{}.{}", suffix(t), suffix(self.ty(args[0]))), &ty(t), &[a])
++            }
++            (O::ScalarToVector, _) => format!("insertelement {} zeroinitializer, {}, i64 0", ty(t), self.arg(args[0])),
++            (O::Splat, _) => {
++                let x = self.val(args[0]);
++                let s = self.splat(t, &x);
++                format!("bitcast {0} {s} to {0}", ty(t))
++            }
++            (O::Extractlane, InstructionData::BinaryImm8 { imm, .. }) => format!("extractelement {}, i64 {imm}", self.arg(args[0])),
++            (O::Insertlane, InstructionData::TernaryImm8 { imm, .. }) => format!("insertelement {}, {}, i64 {imm}", self.arg(args[0]), self.arg(args[1])),
++            (O::UwidenLow | O::UwidenHigh | O::SwidenLow | O::SwidenHigh, _) => {
++                let from = self.ty(args[0]);
++                let n = t.lane_count();
++                let first = if matches!(op, O::UwidenHigh | O::SwidenHigh) { n } else { 0 };
++                let mask: Vec<String> = (first..first + n).map(|i| format!("i32 {i}")).collect();
++                let a = self.arg(args[0]);
++                let half = self.tmp(&format!("shufflevector {a}, {} poison, <{n} x i32> <{}>", ty(from), mask.join(", ")));
++                let ext = if matches!(op, O::UwidenLow | O::UwidenHigh) { "zext" } else { "sext" };
++                format!("{ext} <{n} x {}> {half} to {}", scalar(from.lane_type()), ty(t))
++            }
++            (O::Shuffle, InstructionData::Shuffle { imm, .. }) => {
++                let mask: Vec<String> = self.f.dfg.immediates.get(imm).ok_or("no mask")?.iter().map(|i| format!("i32 {i}")).collect();
++                format!("shufflevector {}, {}, <16 x i32> <{}>", self.arg(args[0]), self.arg(args[1]), mask.join(", "))
++            }
++            (O::X86Pshufb, _) => {
++                let (a, b) = (self.arg(args[0]), self.arg(args[1]));
++                self.intrinsic("llvm.x86.ssse3.pshuf.b.128", "<16 x i8>", &[a, b])
++            }
++            (O::Swizzle, _) => {
++                // Indices of 16 and up give zero: make them have the top bit.
++                let (a, b) = (self.arg(args[0]), self.arg(args[1]));
++                let i = self.intrinsic("llvm.uadd.sat.v16i8", "<16 x i8>", &[b, bytes(&[0x70; 16])]);
++                let i = self.tmp(&i);
++                self.intrinsic("llvm.x86.ssse3.pshuf.b.128", "<16 x i8>", &[a, format!("<16 x i8> {i}")])
++            }
++            (O::VanyTrue, _) => {
++                let a = self.cast(args[0], "i128");
++                let c = self.tmp(&format!("icmp ne i128 {a}, 0"));
++                format!("zext i1 {c} to i8")
++            }
++            (O::Load, _) => self.load(inst, &ty(t), t.bytes())?,
++            (O::Uload8 | O::Uload16 | O::Uload32 | O::Sload8 | O::Sload16 | O::Sload32, _) => {
++                let (from, size) = match op {
++                    O::Uload8 | O::Sload8 => ("i8", 1),
++                    O::Uload16 | O::Sload16 => ("i16", 2),
++                    _ => ("i32", 4),
++                };
++                let l = self.load(inst, from, size)?;
++                let x = self.tmp(&l);
++                let ext = if matches!(op, O::Uload8 | O::Uload16 | O::Uload32) { "zext" } else { "sext" };
++                format!("{ext} {from} {x} to {}", ty(t))
++            }
++            (O::AtomicCas, InstructionData::AtomicCas { flags, .. }) => {
++                let (p, meta) = self.place(args[0], 0, flags);
++                let (e, x) = (self.arg(args[1]), self.arg(args[2]));
++                let r = self.tmp(&format!("cmpxchg ptr {p}, {e}, {x} seq_cst seq_cst, align {}{meta}", t.bytes()));
++                format!("extractvalue {{ {}, i1 }} {r}, 0", ty(t))
++            }
++            (O::GetStackPointer, _) => {
++                self.text.declare("llvm.read_register.i64", "declare i64 @llvm.read_register.i64(metadata)".into());
++                "call i64 @llvm.read_register.i64(metadata !6)".into()
++            }
++            (O::SymbolValue, InstructionData::UnaryGlobalValue { global_value, .. }) => {
++                let ir::GlobalValueData::Symbol { name: ir::ExternalName::User(user), .. } = &self.f.global_values[global_value] else {
++                    return Err("not a symbol".into());
++                };
++                let name = (self.names)(self.f.params.user_named_funcs()[*user].index, true);
++                self.text.declare(&name, format!("@{name} = external dso_local constant i8"));
++                format!("ptrtoint ptr @{name} to i64")
++            }
++            _ => return Err(format!("no translation for {op}")),
++        })
++    }
++
++    /// Instructions with an effect: stores, calls and the ends of blocks.
++    fn effect(&mut self, inst: Inst, args: &[Value]) -> Result<(), String> {
++        use Opcode as O;
++        let data = self.f.dfg.insts[inst];
++        let op = data.opcode();
++        let from = self.f.layout.inst_block(inst).ok_or("no block")?.to_string();
++        let mut edges = String::new();
++        match (op, data) {
++            (O::Nop, _) => {}
++            (O::Store, _) => {
++                let a = self.arg(args[0]);
++                let size = self.ty(args[0]).bytes();
++                self.store(inst, &a, size)?;
++            }
++            (O::Istore8 | O::Istore16 | O::Istore32, _) => {
++                let (to, size) = match op {
++                    O::Istore8 => ("i8", 1),
++                    O::Istore16 => ("i16", 2),
++                    _ => ("i32", 4),
++                };
++                let a = self.arg(args[0]);
++                let x = self.tmp(&format!("trunc {a} to {to}"));
++                self.store(inst, &format!("{to} {x}"), size)?;
++            }
++            (O::Fence, _) => {
++                let scope = if self.order(inst) == Order::CompilerOnly { "syncscope(\"singlethread\") " } else { "" };
++                self.line(&format!("fence {scope}seq_cst"));
++            }
++            (O::Call, InstructionData::Call { func_ref, .. }) => {
++                let e = &self.f.dfg.ext_funcs[func_ref];
++                let ir::ExternalName::User(user) = &e.name else { return Err("a library call".into()) };
++                let name = (self.names)(self.f.params.user_named_funcs()[*user].index, false);
++                self.call(inst, e.signature, &format!("@{name}"), Some(&name))?;
++            }
++            (O::CallIndirect, InstructionData::CallIndirect { sig_ref, .. }) => {
++                let a = self.arg(args[0]);
++                let p = self.tmp(&format!("inttoptr {a} to ptr"));
++                self.call(inst, sig_ref, &p, None)?;
++            }
++            (O::Return, _) => self.line("ret void"),
++            (O::Jump, InstructionData::Jump { destination, .. }) => {
++                let to = self.edge(&destination, &from, &mut edges, 0)?;
++                self.line(&format!("br label {to}"));
++            }
++            (O::Brif, InstructionData::Brif { blocks, .. }) => {
++                let c = self.truth(args[0]);
++                let a = self.edge(&blocks[0], &from, &mut edges, 0)?;
++                let b = self.edge(&blocks[1], &from, &mut edges, 1)?;
++                self.line(&format!("br i1 {c}, label {a}, label {b}"));
++            }
++            (O::BrTable, InstructionData::BranchTable { table, .. }) => {
++                let f = self.f;
++                let table = &f.dfg.jump_tables[table];
++                let other = self.edge(&table.default_block(), &from, &mut edges, 0)?;
++                let t = ty(self.ty(args[0]));
++                let mut cases = String::new();
++                for (i, call) in table.as_slice().iter().enumerate() {
++                    let to = self.edge(call, &from, &mut edges, i + 1)?;
++                    write!(cases, " {t} {i}, label {to}").unwrap();
++                }
++                let a = self.arg(args[0]);
++                self.line(&format!("switch {a}, label {other} [{cases} ]"));
++            }
++            _ => return Err(format!("no translation for {op}")),
++        }
++        self.out.push_str(&edges);
++        Ok(())
++    }
++
++    /// Cranelift's result of a comparison: 0 or 1, or a mask per lane. The
++    /// plain i1 keeps a name of its own for `truth`.
++    fn comparison(&mut self, name: &str, args: &[Value], r: Value) -> String {
++        let t = self.ty(r);
++        let b = format!("%b{}", r.as_u32());
++        let text = self.binary(name, args);
++        self.line(&format!("{b} = {text}"));
++        format!("{} {} {b} to {}", if t.is_vector() { "sext" } else { "zext" }, bools(t), ty(t))
++    }
++
++    fn not(&mut self, t: ir::Type, x: &str) -> String {
++        self.tmp(&format!("xor {} {x}, {}", int(t), ones(t)))
++    }
++
++    /// `text`, which makes an integer of `t`'s shape, as a definition of type `t`.
++    fn uncast(&mut self, t: ir::Type, text: String) -> String {
++        if !t.lane_type().is_float() {
++            return text;
++        }
++        let x = self.tmp(&text);
++        format!("bitcast {} {x} to {}", int(t), ty(t))
++    }
++}
++
++fn ones(t: ir::Type) -> String {
++    if t.is_vector() { format!("splat (i{} -1)", t.lane_type().bits()) } else { "-1".into() }
++}
++
++/// The type in front of an operand written as `type value`.
++fn type_of(arg: &str) -> &str {
++    match arg.strip_prefix('<').and_then(|_| arg.find('>')) {
++        Some(end) => &arg[..=end],
++        None => arg.split(' ').next().unwrap_or(arg),
++    }
++}
 diff --git a/crates/recomp/src/clif/vector.rs b/crates/recomp/src/clif/vector.rs
 new file mode 100644
 index 0000000..0bc69ad
@@ -4069,10 +4880,10 @@ index d427717..4ca11d9 100644
      out.push_str("];\n\n");
      out.push_str("fn main() {\n    kirikae_rt::program_main(IMAGE, &ENTRIES)\n}\n\n");
 diff --git a/crates/recomp/tests/clif_ops.rs b/crates/recomp/tests/clif_ops.rs
-index 2be98cc..a9e19f9 100644
+index 2be98cc..e3000cf 100644
 --- a/crates/recomp/tests/clif_ops.rs
 +++ b/crates/recomp/tests/clif_ops.rs
-@@ -8,6 +8,13 @@ use kirikae_recomp::clif::{host_isa, Compiler};
+@@ -8,6 +8,15 @@ use kirikae_recomp::clif::{host_isa, Compiler};
  use kirikae_recomp::{Block, Function};
  use kirikae_rt::abi;
  
@@ -4083,15 +4894,33 @@ index 2be98cc..a9e19f9 100644
 +type Jitted = extern "C" fn(*mut u64);
 +
 +
++mod llvm;
++
  struct Rng(u64);
  
  impl Rng {
-@@ -68,11 +75,20 @@ fn run_cases(cases: &[Case]) {
-     c.module.finalize_definitions().unwrap();
+@@ -50,7 +59,9 @@ fn jit() -> Compiler<JITModule> {
+     for (name, ptr) in abi::helpers() {
+         b.symbol(name, ptr);
+     }
+-    Compiler::new(JITModule::new(b)).unwrap()
++    let mut c = Compiler::new(JITModule::new(b)).unwrap();
++    llvm::start(&mut c);
++    c
+ }
+ 
+ fn function(addr: u64, case: &Case) -> Function {
+@@ -65,14 +76,23 @@ fn run_cases(cases: &[Case]) {
+     for (i, case) in cases.iter().enumerate() {
+         ids.push(c.compile(&function(0x1000 + 4 * i as u64, case), &entries).unwrap());
+     }
+-    c.module.finalize_definitions().unwrap();
++    let ptrs = llvm::finish(&mut c, &ids, &entries.iter().copied().collect::<Vec<_>>());
      let mut cpu = vec![0u64; 512];
-     for (case, id) in cases.iter().zip(ids) {
+-    for (case, id) in cases.iter().zip(ids) {
 -        let f: extern "C" fn(*mut u64) = unsafe { std::mem::transmute(c.module.get_finalized_function(id)) };
-+        let f: Jitted = unsafe { std::mem::transmute(c.module.get_finalized_function(id)) };
++    for (case, id) in cases.iter().zip(ptrs) {
++        let f: Jitted = unsafe { std::mem::transmute(id) };
          for (k, v) in case.inputs.iter().enumerate() {
              cpu[abi::OFF_X / 8 + k] = *v;
          }
@@ -4109,7 +4938,7 @@ index 2be98cc..a9e19f9 100644
          let got = cpu[abi::OFF_X / 8 + 5];
          assert_eq!(got, case.expected(), "{:?}({:x?}) inputs {:x?}", case.op, case.args, case.inputs);
      }
-@@ -150,8 +166,8 @@ fn fp_operands_match_shared_semantics() {
+@@ -150,8 +170,8 @@ fn fp_operands_match_shared_semantics() {
      for i in 0..3000 {
          let fpcr = fpcrs[i % fpcrs.len()];
          for (ops, double) in [
@@ -4120,7 +4949,7 @@ index 2be98cc..a9e19f9 100644
          ] {
              for &op in ops {
                  let n = op.arity() - 1;
-@@ -208,7 +224,7 @@ fn flush_to_zero_edges_match_shared_semantics() {
+@@ -208,7 +228,7 @@ fn flush_to_zero_edges_match_shared_semantics() {
          let narrow = tiny64(f1, 895 + r % 5);
          cases.push(Case { op: Op::FCvtDS, args: regs(2), inputs: [narrow, fpcr, 0, 0, 0] });
          cases.push(Case { op: Op::FCvtSD, args: regs(2), inputs: [tiny32(f2, r % 3), fpcr, 0, 0, 0] });
@@ -4129,7 +4958,7 @@ index 2be98cc..a9e19f9 100644
              let inputs = [tiny32(f1, r % 3), tiny32(f2, (r >> 3) % 3), fpcr, 0, 0];
              let inputs = if op == Op::FSqrt32 { [inputs[0] & 0x7fff_ffff, fpcr, 0, 0, 0] } else { inputs };
              cases.push(Case { op, args: regs(op.arity()), inputs });
-@@ -231,3 +247,56 @@ fn flush_to_zero_edges_match_shared_semantics() {
+@@ -231,3 +251,56 @@ fn flush_to_zero_edges_match_shared_semantics() {
      }
      run_cases(&cases);
  }
@@ -4187,10 +5016,10 @@ index 2be98cc..a9e19f9 100644
 +    run_cases(&cases);
 +}
 diff --git a/crates/recomp/tests/fast_regs.rs b/crates/recomp/tests/fast_regs.rs
-index 221ef11..0d0ff60 100644
+index 221ef11..24b3312 100644
 --- a/crates/recomp/tests/fast_regs.rs
 +++ b/crates/recomp/tests/fast_regs.rs
-@@ -3,10 +3,17 @@ use std::collections::BTreeSet;
+@@ -3,10 +3,19 @@ use std::collections::BTreeSet;
  use cranelift_jit::{JITBuilder, JITModule};
  use cranelift_module::FuncId;
  use kirikae_a64::{Expr, Insn, Op, Stmt, SysReg};
@@ -4206,10 +5035,12 @@ index 221ef11..0d0ff60 100644
 +type Jitted = extern "C" fn(*mut u64);
 +
 +
++mod llvm;
++
  struct Rng(u64);
  
  impl Rng {
-@@ -161,7 +168,8 @@ fn callee() -> Function {
+@@ -161,7 +170,8 @@ fn callee() -> Function {
          Stmt::SetReg(0, op(Op::Add, vec![op(Op::Mul, vec![Expr::Reg(0), c(3)]), Expr::Reg(1)])),
          Stmt::SetReg(2, op(Op::Xor, vec![Expr::Reg(2), Expr::Sp])),
          Stmt::SetV { reg: 1, hi: true, value: op(Op::Add, vec![Expr::V { reg: 1, hi: false }, c(5)]) },
@@ -4219,7 +5050,15 @@ index 221ef11..0d0ff60 100644
          Stmt::SetSp(op(Op::Sub, vec![Expr::Sp, c(16)])),
          Stmt::Return(Expr::Reg(30)),
      ];
-@@ -196,15 +204,22 @@ impl State {
+@@ -174,6 +184,7 @@ fn jit(fast_regs: bool) -> Compiler<JITModule> {
+         b.symbol(name, ptr);
+     }
+     let mut c = Compiler::new(JITModule::new(b)).unwrap();
++    llvm::start(&mut c);
+     c.set_fast_regs(fast_regs);
+     c
+ }
+@@ -196,15 +207,22 @@ impl State {
          State { cpu, mem }
      }
  
@@ -4244,7 +5083,7 @@ index 221ef11..0d0ff60 100644
      }
  
      fn observed(&self) -> (Vec<u64>, Vec<u8>) {
-@@ -220,25 +235,100 @@ fn fast_registers_match_memory_registers() {
+@@ -220,25 +238,102 @@ fn fast_registers_match_memory_registers() {
      let mut entries: BTreeSet<u64> = funcs.iter().map(|f| f.entry).collect();
      entries.insert(CALLEE);
  
@@ -4254,10 +5093,13 @@ index 221ef11..0d0ff60 100644
 +        c.set_mem_mode(mode);
          c.compile(&callee(), &entries).unwrap();
          let ids: Vec<FuncId> = funcs.iter().map(|f| c.compile(f, &entries).unwrap()).collect();
-         c.module.finalize_definitions().unwrap();
+-        c.module.finalize_definitions().unwrap();
 -        let ptrs: Vec<extern "C" fn(*mut u64)> =
+-            ids.iter().map(|id| unsafe { std::mem::transmute(c.module.get_finalized_function(*id)) }).collect();
++        let addrs: Vec<u64> = funcs.iter().map(|f| f.entry).collect();
++        let code = llvm::finish(&mut c, &ids, &addrs);
 +        let ptrs: Vec<Jitted> =
-             ids.iter().map(|id| unsafe { std::mem::transmute(c.module.get_finalized_function(*id)) }).collect();
++            code.into_iter().map(|p| unsafe { std::mem::transmute(p) }).collect();
          (c, ptrs)
      };
 -    let (_slow_module, slow) = compile(false);
@@ -4320,8 +5162,9 @@ index 221ef11..0d0ff60 100644
 +            let mut c = jit(fast);
 +            c.compile(&callee(), &entries).unwrap();
 +            let ids: Vec<FuncId> = list.iter().map(|f| c.compile(f, &entries).unwrap()).collect();
-+            c.module.finalize_definitions().unwrap();
-+            let ptrs: Vec<Jitted> = ids.iter().map(|id| unsafe { std::mem::transmute(c.module.get_finalized_function(*id)) }).collect();
++            let addrs: Vec<u64> = list.iter().map(|f| f.entry).collect();
++            let code = llvm::finish(&mut c, &ids, &addrs);
++            let ptrs: Vec<Jitted> = code.into_iter().map(|p| unsafe { std::mem::transmute(p) }).collect();
 +            (c, ptrs)
 +        };
 +        let (_a, plain) = compile(&funcs);
@@ -4352,10 +5195,10 @@ index 221ef11..0d0ff60 100644
  }
 diff --git a/crates/recomp/tests/flag_conds.rs b/crates/recomp/tests/flag_conds.rs
 new file mode 100644
-index 0000000..ba9299e
+index 0000000..68bfe08
 --- /dev/null
 +++ b/crates/recomp/tests/flag_conds.rs
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,187 @@
 +//! Conditions read straight after a flag-setting instruction are computed
 +//! from its operands (`cond_direct`); check every condition code against the
 +//! packed-flags interpreter, in both register modes.
@@ -4375,12 +5218,15 @@ index 0000000..ba9299e
 +type Jitted = extern "C" fn(*mut u64);
 +
 +
++mod llvm;
++
 +fn jit(fast_regs: bool) -> Compiler<JITModule> {
 +    let mut b = JITBuilder::with_isa(host_isa().unwrap(), cranelift_module::default_libcall_names());
 +    for (name, ptr) in abi::helpers() {
 +        b.symbol(name, ptr);
 +    }
 +    let mut c = Compiler::new(JITModule::new(b)).unwrap();
++    llvm::start(&mut c);
 +    c.set_fast_regs(fast_regs);
 +    c
 +}
@@ -4430,9 +5276,10 @@ index 0000000..ba9299e
 +    for fast in [false, true] {
 +        let mut c = jit(fast);
 +        let ids: Vec<_> = funcs.iter().map(|f| c.compile(&f.2, &entries).unwrap()).collect();
-+        c.module.finalize_definitions().unwrap();
-+        for ((setter, cc, _), id) in funcs.iter().zip(ids) {
-+            let f: Jitted = unsafe { std::mem::transmute(c.module.get_finalized_function(id)) };
++        let addrs: Vec<u64> = funcs.iter().map(|f| f.2.entry).collect();
++        let code = llvm::finish(&mut c, &ids, &addrs);
++        for ((setter, cc, _), id) in funcs.iter().zip(code) {
++            let f: Jitted = unsafe { std::mem::transmute(id) };
 +            for &a in &values {
 +                for &b in &values {
 +                    let mut mem = vec![0u8; 64];
@@ -4499,9 +5346,10 @@ index 0000000..ba9299e
 +    for fast in [false, true] {
 +        let mut c = jit(fast);
 +        let ids: Vec<_> = funcs.iter().map(|f| c.compile(&f.3, &entries).unwrap()).collect();
-+        c.module.finalize_definitions().unwrap();
-+        for ((double, zero, cc, f), id) in funcs.iter().zip(ids) {
-+            let run: Jitted = unsafe { std::mem::transmute(c.module.get_finalized_function(id)) };
++        let addrs: Vec<u64> = funcs.iter().map(|f| f.3.entry).collect();
++        let code = llvm::finish(&mut c, &ids, &addrs);
++        for ((double, zero, cc, f), id) in funcs.iter().zip(code) {
++            let run: Jitted = unsafe { std::mem::transmute(id) };
 +            for a in f32s {
 +                for b in f32s {
 +                    let enc = |x: f32| if *double { (x as f64).to_bits() } else { x.to_bits() as u64 };
@@ -4538,12 +5386,112 @@ index 0000000..ba9299e
 +        }
 +    }
 +}
+diff --git a/crates/recomp/tests/llvm/mod.rs b/crates/recomp/tests/llvm/mod.rs
+new file mode 100644
+index 0000000..1bd11ec
+--- /dev/null
++++ b/crates/recomp/tests/llvm/mod.rs
+@@ -0,0 +1,94 @@
++//! With `KIRIKAE_LLVM=<path of zig>` set, the tests run the functions Clang
++//! makes of the Cranelift IR instead of the JIT's. Windows only.
++
++use std::path::PathBuf;
++use std::process::Command;
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++use cranelift_jit::JITModule;
++use cranelift_module::FuncId;
++use kirikae_recomp::clif::{symbol, Compiler};
++use kirikae_rt::abi;
++
++pub fn zig() -> Option<String> {
++    std::env::var("KIRIKAE_LLVM").ok().filter(|_| cfg!(windows))
++}
++
++/// Call on a new compiler.
++pub fn start(c: &mut Compiler<JITModule>) {
++    if zig().is_some() {
++        c.set_llvm();
++    }
++}
++
++/// The finished code of `ids`, compiled for the functions at `entries`.
++pub fn finish(c: &mut Compiler<JITModule>, ids: &[FuncId], entries: &[u64]) -> Vec<*const u8> {
++    let Some(zig) = zig() else {
++        c.module.finalize_definitions().unwrap();
++        return ids.iter().map(|id| c.module.get_finalized_function(*id)).collect();
++    };
++    static COUNT: AtomicUsize = AtomicUsize::new(0);
++    let n = COUNT.fetch_add(1, Ordering::Relaxed);
++    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("llvm-{}-{n}", std::process::id()));
++    std::fs::create_dir_all(&dir).unwrap();
++    let (ll, stubs, dll) = (dir.join("code.ll"), dir.join("stubs.c"), dir.join("code.dll"));
++    std::fs::write(&ll, c.take_llvm()).unwrap();
++    // Jumps to the helpers of this process, and the addresses of the functions.
++    let helpers = abi::helpers();
++    let mut text = format!("__declspec(dllexport) const void *helpers[{}];\n", helpers.len());
++    for (i, (name, _)) in helpers.iter().enumerate() {
++        if *name == "kirikae_rsqrt_table" {
++            text += &format!("__declspec(dllexport) unsigned char {name}[768];\n");
++        } else {
++            text += &format!("__attribute__((naked)) void {name}(void) {{ __asm__(\"jmpq *helpers+{}(%rip)\"); }}\n", 8 * i);
++        }
++    }
++    for e in entries {
++        text += &format!("void {}(void);\n", symbol(*e));
++    }
++    text += "__declspec(dllexport) void *functions[] = {";
++    for e in entries {
++        text += &format!("{}, ", symbol(*e));
++    }
++    text += "};\n";
++    std::fs::write(&stubs, text).unwrap();
++    let out = Command::new(zig)
++        .args(["cc", "-shared", "-O2", "-target", "x86_64-windows-gnu", "-mcpu=native", "-Wno-override-module"])
++        .args(std::env::var("KIRIKAE_LLVM_FLAGS").unwrap_or_default().split_whitespace())
++        .args([&ll, &stubs])
++        .arg("-o")
++        .arg(&dll)
++        .output()
++        .unwrap();
++    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
++
++    load(&dll, &helpers, entries.len())
++}
++
++#[cfg(not(windows))]
++fn load(_: &std::path::Path, _: &[(&str, *const u8)], _: usize) -> Vec<*const u8> {
++    unreachable!()
++}
++
++#[cfg(windows)]
++fn load(dll: &std::path::Path, helpers: &[(&str, *const u8)], count: usize) -> Vec<*const u8> {
++    #[link(name = "kernel32")]
++    unsafe extern "system" {
++        fn LoadLibraryA(name: *const u8) -> *mut u8;
++        fn GetProcAddress(module: *mut u8, name: *const u8) -> *mut u8;
++    }
++    unsafe {
++        let module = LoadLibraryA(format!("{}\0", dll.display()).as_ptr());
++        assert!(!module.is_null(), "cannot load {}", dll.display());
++        let table = GetProcAddress(module, c"helpers".as_ptr().cast()) as *mut *const u8;
++        for (i, (name, f)) in helpers.iter().enumerate() {
++            if *name == "kirikae_rsqrt_table" {
++                std::ptr::copy_nonoverlapping(*f, GetProcAddress(module, c"kirikae_rsqrt_table".as_ptr().cast()), 768);
++            } else {
++                table.add(i).write(*f);
++            }
++        }
++        let functions = GetProcAddress(module, c"functions".as_ptr().cast()) as *const *const u8;
++        (0..count).map(|i| functions.add(i).read()).collect()
++    }
++}
 diff --git a/crates/recomp/tests/vector_regs.rs b/crates/recomp/tests/vector_regs.rs
 new file mode 100644
-index 0000000..ae5c4be
+index 0000000..c66ccdb
 --- /dev/null
 +++ b/crates/recomp/tests/vector_regs.rs
-@@ -0,0 +1,317 @@
+@@ -0,0 +1,321 @@
 +//! Whole V registers are kept as 128-bit values and instructions that write
 +//! both halves the same way are lowered as vector operations (`vpair` in
 +//! clif.rs). Random AdvSIMD/FP words, lifted and compiled in both register
@@ -4567,6 +5515,8 @@ index 0000000..ae5c4be
 +
 +const MEM: usize = 1 << 20;
 +
++mod llvm;
++
 +struct Rng(u64);
 +impl Rng {
 +    fn next(&mut self) -> u64 {
@@ -4583,6 +5533,7 @@ index 0000000..ae5c4be
 +        b.symbol(name, ptr);
 +    }
 +    let mut c = Compiler::new(JITModule::new(b)).unwrap();
++    llvm::start(&mut c);
 +    c.set_fast_regs(fast_regs);
 +    c
 +}
@@ -4773,9 +5724,10 @@ index 0000000..ae5c4be
 +        let mut c = jit(fast);
 +        c.set_fp_mode(fp);
 +        let ids: Vec<_> = funcs.iter().map(|f| c.compile(f, &entries).unwrap()).collect();
-+        c.module.finalize_definitions().unwrap();
++        let addrs: Vec<u64> = funcs.iter().map(|f| f.entry).collect();
++        let code = llvm::finish(&mut c, &ids, &addrs);
 +        let ptrs: Vec<Jitted> =
-+            ids.iter().map(|id| unsafe { std::mem::transmute(c.module.get_finalized_function(*id)) }).collect();
++            code.into_iter().map(|p| unsafe { std::mem::transmute(p) }).collect();
 +        compiled.push((c, ptrs));
 +    }
 +
@@ -6304,10 +7256,10 @@ index 98d04f4..ef25d69 100644
  }
 diff --git a/crates/rt/src/gpu/vulkan/pacer.rs b/crates/rt/src/gpu/vulkan/pacer.rs
 new file mode 100644
-index 0000000..fcbd2b7
+index 0000000..24f2a66
 --- /dev/null
 +++ b/crates/rt/src/gpu/vulkan/pacer.rs
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,226 @@
 +//! Showing finished frames on a steady beat.
 +//!
 +//! A frame is rendered into its swapchain image and submitted as soon as the
@@ -6399,8 +7351,8 @@ index 0000000..fcbd2b7
 +/// before it; returns when the game may go on.
 +pub fn frame(interval: u32) {
 +    let item = Item { interval: interval as u64, job: PREPARED.lock().unwrap().take() };
-+    static UNLIMITED: OnceLock<bool> = OnceLock::new();
-+    if *UNLIMITED.get_or_init(|| std::env::var_os("KIRIKAE_NO_FRAME_LIMIT").is_some()) {
++    if unlimited() {
++        drain();
 +        return show(item.job);
 +    }
 +    let start = Instant::now();
@@ -6518,6 +7470,21 @@ index 0000000..fcbd2b7
 +        assert_eq!(next_slot(Some(10), 15, 2), (12, false));
 +        assert_eq!(next_slot(Some(10), 16, 2), (16, false));
 +    }
++}
++
++/// `KIRIKAE_NO_FRAME_LIMIT` for measurements: any value lifts the limit; the
++/// path of a file that does not exist yet lifts it once the file appears.
++fn unlimited() -> bool {
++    use std::sync::atomic::{AtomicU32, Ordering};
++    static FRAME: AtomicU32 = AtomicU32::new(0);
++    static NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++    static PATH: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
++    let Some(path) = PATH.get_or_init(|| std::env::var_os("KIRIKAE_NO_FRAME_LIMIT")) else { return false };
++    if !NOW.load(Ordering::Relaxed) && FRAME.fetch_add(1, Ordering::Relaxed) % 16 == 0 {
++        let path = std::path::Path::new(path);
++        NOW.store(path.components().count() < 2 || path.exists(), Ordering::Relaxed);
++    }
++    NOW.load(Ordering::Relaxed)
 +}
 diff --git a/crates/rt/src/gpu/vulkan/present.rs b/crates/rt/src/gpu/vulkan/present.rs
 index d6621bb..8731b4e 100644
