@@ -263,3 +263,13 @@ Build 3b974cc, the same roaming test, after the user switched the laptop to disc
 12 minutes of roaming in 9-1 in a window at 2x: 59.6-59.8 fps, 0.6-0.9 % late frames (pictures every 600 frames included), clock 168 % falling to 160 %, thermal zone at 97 C, GPU 95 W and 86 C.
 
 The GPU ran at the same clock (1620 MHz) both days, so the gain is CPU clock, not graphics speed. Not separated: the restart and less background load (the WMI polling of 2026-12-13 was gone) came together with the mode change.
+
+### Controllers of every kind through SDL3 (2026-12-14)
+First play test: the user's controller (8BitDo Ultimate 2 over Bluetooth, 2DC8:6012) did nothing. It is a plain HID game controller, and the Windows code only read XInput.
+
+- `input.rs` `mod sdl`: SDL3 loaded at run time (next to the program; also the system's copy on Linux), on its own 250 Hz thread, with rumble and hot-plug. XInput (Windows) and gilrs (Linux) remain the fallback.
+- Pads join with their first input, so idle or phantom devices take no player's place. Before, every connected pad counted as a player at once.
+- Pads SDL has no layout for get a generic one (`generic_mapping`); `gamecontrollerdb.txt` next to the program adds or corrects layouts.
+- `KIRIKAE_GAMEPADS=0` turns controllers off; `drive.py`, `run.py` and `smoke.sh` set it, so a pad in use does not disturb test runs.
+- `setup.ps1` fetches the pinned SDL 3.4.22 and layout list. `setup.sh` does not: Linux uses the distribution's SDL3 or gilrs.
+- Checked: runtime tests pass on Windows (218) and Linux (219); SDL names the 8BitDo, has its layout and accepts rumble; the game logs it as connected. Not checked: other controller models, two pads at once, the SDL path on Linux with a real pad.

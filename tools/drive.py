@@ -77,7 +77,7 @@ def main() -> int:
         env = dict(os.environ, KIRIKAE_STATS="1", KIRIKAE_SAVES=str(saves), KIRIKAE_FRAME_DUMP=str(run / "frames"),
                    KIRIKAE_FRAME_DUMP_EVERY=str(a.every), KIRIKAE_INPUT_FILE=str(run / "input.txt"),
                    KIRIKAE_PROFILE=str(run / "game.profile"), KIRIKAE_COVERAGE=str(run / "game.coverage.json"),
-                   KIRIKAE_MUTE="1")
+                   KIRIKAE_MUTE="1", KIRIKAE_GAMEPADS="0")
         env.update(kv.split("=", 1) for kv in a.env)
         if a.p2:
             (run / "input2.txt").write_text("")

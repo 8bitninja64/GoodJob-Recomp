@@ -27,7 +27,13 @@ use and must not be shared.
 ## Controls (Kirikae defaults)
 
 Keyboard (US positions): move WASD/arrows, camera IJKL, A = Z/Space, B = X, X = C, Y = V,
-L/R = E/U, ZL/ZR = Q/O, + = Enter, − = Backspace. The first XInput controller also works.
+L/R = E/U, ZL/ZR = Q/O, + = Enter, − = Backspace. 
+
+Controllers: Xbox, PlayStation, Nintendo, 8BitDo and generic USB/Bluetooth pads work through SDL3
+(the setup script puts `SDL3.dll` next to `game.exe`; without it only Xbox-type pads work on Windows; on Linux
+your distribution's SDL3 is used when installed). Press any button to join:
+the first pad is player 1, the next one player 2. Buttons go by position as on the Switch, so the right-hand
+button of the four is A. If an unusual pad has the wrong layout, put a `gamecontrollerdb.txt` next to `game.exe`.
 
 ## Developer tools
 

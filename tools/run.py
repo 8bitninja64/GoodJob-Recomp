@@ -58,6 +58,7 @@ def main() -> int:
         env["KIRIKAE_HEADLESS"] = "1"
     if not a.sound:
         env["KIRIKAE_MUTE"] = "1"
+    env["KIRIKAE_GAMEPADS"] = "0"
     if a.input:
         env["KIRIKAE_INPUT"] = a.input
     for kv in a.env:

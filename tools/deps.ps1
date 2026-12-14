@@ -141,6 +141,18 @@ function Initialize-Toolchain {
     }
 }
 
+# SDL3 (official build, zlib licence) and the community's controller layouts, next to game.exe.
+function Add-ControllerSupport([string]$Out) {
+    $sdl = Get-ToolchainArchive 'sdl3' 'https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22-win32-x64.zip' '274A51D063F1E66DC4A529AF80E52E5F9DE382BE3F045B84F0560D76B277F417' 'SDL3.dll'
+    Copy-Item -Force -LiteralPath (Join-Path $sdl 'SDL3.dll') -Destination (Join-Path $Out 'SDL3.dll')
+    Copy-Item -Force -LiteralPath (Join-Path $sdl 'LICENSE.txt') -Destination (Join-Path $Out 'SDL3-LICENSE.txt')
+    $layouts = Join-Path $Out 'gamecontrollerdb.txt'
+    if (!(Test-Path -LiteralPath $layouts)) {   # one already there may have the player's own changes
+        $db = Get-Pinned 'https://raw.githubusercontent.com/mdqinc/SDL_GameControllerDB/7593c5fe37f730b9a0dba7f60e1cb2d22ee6e4de/gamecontrollerdb.txt' (Join-Path $script:ToolchainDir 'gamecontrollerdb.txt') '5156E1B381397AE7D06644D28967668FA9EFA17FA3764A0D78D9761A6006C61D'
+        Copy-Item -LiteralPath $db -Destination $layouts
+    }
+}
+
 # Deletes the portable tools again.
 function Remove-Toolchain {
     if (!$script:ToolchainUsed -or !(Test-Path -LiteralPath $script:ToolchainDir)) { return }

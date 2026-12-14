@@ -6742,7 +6742,7 @@ index 0000000..d68157d
 +    }
 +}
 diff --git a/crates/rt/src/input.rs b/crates/rt/src/input.rs
-index 267cfae..8dc09a1 100644
+index 267cfae..3b8a51e 100644
 --- a/crates/rt/src/input.rs
 +++ b/crates/rt/src/input.rs
 @@ -186,13 +186,16 @@ fn parse_script(s: &str) -> Result<Vec<Step>, String> {
@@ -6767,7 +6767,7 @@ index 267cfae..8dc09a1 100644
                  Vec::new()
              }
              Err(_) => Vec::new(),
-@@ -200,25 +203,131 @@ fn scripted() -> Option<PadState> {
+@@ -200,25 +203,534 @@ fn scripted() -> Option<PadState> {
          (std::time::Instant::now(), steps)
      });
      let t = start.elapsed().as_secs_f64();
@@ -6815,14 +6815,14 @@ index 267cfae..8dc09a1 100644
 +            live.offset += n as u64;
 +            live.pending.push_str(&text);
 +        }
-+    }
+     }
 +    while let Some(end) = live.pending.find('\n') {
 +        let line: String = live.pending.drain(..=end).collect();
 +        match parse_script(line.trim()) {
 +            Ok(steps) => live.steps.extend(steps.into_iter().map(|s| Step { from: s.from + now, to: s.to + now, pad: s.pad })),
 +            Err(e) => eprintln!("kirikae: KIRIKAE_INPUT_FILE line ignored: {e}"),
 +        }
-     }
++    }
 +    live.steps.retain(|s| s.to > now);
 +    live.steps.iter().map(|s| Step { from: s.from, to: s.to, pad: s.pad }).collect()
 +}
@@ -6862,7 +6862,7 @@ index 267cfae..8dc09a1 100644
 +    }
 +    let pad_index = if keyboard_alone() { player.checked_sub(1) } else { Some(player) };
 +    if let Some(i) = pad_index {
-+        gamepad::set_rumble(i, l, h);
++        rumble_pad(i, l, h);
 +    }
 +}
 +
@@ -6877,7 +6877,7 @@ index 267cfae..8dc09a1 100644
 +    if let Some(n) = std::env::var("KIRIKAE_PLAYERS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
 +        return n.clamp(1, 4);
 +    }
-+    let pads = gamepad::poll_all().iter().filter(|p| p.is_some()).count();
++    let pads = poll_pads().iter().filter(|p| p.is_some()).count();
 +    let mut n = if keyboard_alone() { pads + 1 } else { pads.max(1) };
 +    if std::env::var_os("KIRIKAE_INPUT_P2").is_some() || std::env::var_os("KIRIKAE_INPUT_FILE_P2").is_some() {
 +        n = n.max(2);
@@ -6888,7 +6888,7 @@ index 267cfae..8dc09a1 100644
 +/// Player 1 (index 0) is the keyboard, the test scripts and the first gamepad; player N+1 is the next
 +/// gamepad (with `KIRIKAE_KEYBOARD_ALONE=1` the keyboard is player 1 alone and gamepads start at player 2).
 +pub fn state_for(player: usize) -> PadState {
-+    let pads: Vec<PadState> = gamepad::poll_all().into_iter().flatten().collect();
++    let pads: Vec<PadState> = poll_pads().into_iter().flatten().collect();
 +    let pad_index = if keyboard_alone() { player.checked_sub(1) } else { Some(player) };
 +    let mut s = if player == 0 { keyboard() } else { PadState::default() };
 +    if let Some(g) = pad_index.and_then(|i| pads.get(i)) {
@@ -6904,10 +6904,413 @@ index 267cfae..8dc09a1 100644
 +    state_for(0)
 +}
 +
++/// Every kind of controller (Xbox, PlayStation, Nintendo, 8BitDo, generic USB/Bluetooth pads...) through SDL3,
++/// loaded at run time: `SDL3.dll` / `libSDL3.so.0` next to the program, or the system's copy on Linux. Without
++/// it the platform code below is used (XInput pads only on Windows, gilrs elsewhere).
++///
++/// A `gamecontrollerdb.txt` next to the program adds or corrects button layouts.
++mod sdl {
++    use std::collections::HashSet;
++    use std::ffi::{c_char, c_int, c_void, CStr, CString};
++    use std::path::PathBuf;
++    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
++    use std::sync::{Mutex, Once};
++    use std::time::{Duration, Instant};
++
++    use super::{button, PadState, STICK_MAX};
++
++    const INIT_GAMEPAD: u32 = 0x2000;
++    const BUTTONS: usize = 15;
++    const AXES: usize = 6;
++
++    #[repr(C)]
++    #[derive(Clone, Copy)]
++    struct Guid([u8; 16]);
++
++    macro_rules! api {
++        ($($field:ident: $symbol:literal fn($($arg:ty),*) $(-> $ret:ty)?;)*) => {
++            struct Api { $($field: unsafe extern "C" fn($($arg),*) $(-> $ret)?,)* }
++            impl Api {
++                fn load() -> Option<Api> {
++                    let lib = open()?;
++                    // SAFETY: each symbol has the signature SDL 3 documents for it (its ABI is stable).
++                    unsafe {
++                        Some(Api { $($field: {
++                            let f = symbol(lib, $symbol);
++                            if f.is_null() {
++                                eprintln!("kirikae: SDL3 has no {}", $symbol.to_string_lossy());
++                                return None;
++                            }
++                            std::mem::transmute::<*mut c_void, unsafe extern "C" fn($($arg),*) $(-> $ret)?>(f)
++                        },)* })
++                    }
++                }
++            }
++        };
++    }
++
++    api! {
++        set_hint: c"SDL_SetHint" fn(*const c_char, *const c_char) -> bool;
++        init: c"SDL_Init" fn(u32) -> bool;
++        get_version: c"SDL_GetVersion" fn() -> c_int;
++        get_error: c"SDL_GetError" fn() -> *const c_char;
++        free: c"SDL_free" fn(*mut c_void);
++        flush_events: c"SDL_FlushEvents" fn(u32, u32);
++        update: c"SDL_UpdateGamepads" fn();
++        get_joysticks: c"SDL_GetJoysticks" fn(*mut c_int) -> *mut u32;
++        is_gamepad: c"SDL_IsGamepad" fn(u32) -> bool;
++        joystick_name: c"SDL_GetJoystickNameForID" fn(u32) -> *const c_char;
++        joystick_type: c"SDL_GetJoystickTypeForID" fn(u32) -> c_int;
++        joystick_guid: c"SDL_GetJoystickGUIDForID" fn(u32) -> Guid;
++        guid_to_string: c"SDL_GUIDToString" fn(Guid, *mut c_char, c_int);
++        open_joystick: c"SDL_OpenJoystick" fn(u32) -> *mut c_void;
++        close_joystick: c"SDL_CloseJoystick" fn(*mut c_void);
++        num_buttons: c"SDL_GetNumJoystickButtons" fn(*mut c_void) -> c_int;
++        num_axes: c"SDL_GetNumJoystickAxes" fn(*mut c_void) -> c_int;
++        num_hats: c"SDL_GetNumJoystickHats" fn(*mut c_void) -> c_int;
++        add_mapping: c"SDL_AddGamepadMapping" fn(*const c_char) -> c_int;
++        add_mappings_file: c"SDL_AddGamepadMappingsFromFile" fn(*const c_char) -> c_int;
++        open_gamepad: c"SDL_OpenGamepad" fn(u32) -> *mut c_void;
++        close_gamepad: c"SDL_CloseGamepad" fn(*mut c_void);
++        connected: c"SDL_GamepadConnected" fn(*mut c_void) -> bool;
++        get_button: c"SDL_GetGamepadButton" fn(*mut c_void, c_int) -> bool;
++        get_axis: c"SDL_GetGamepadAxis" fn(*mut c_void, c_int) -> i16;
++        rumble: c"SDL_RumbleGamepad" fn(*mut c_void, u16, u16, u32) -> bool;
++    }
++
++    fn beside_program(name: &str) -> Option<PathBuf> {
++        std::env::current_exe().ok().map(|p| p.with_file_name(name))
++    }
++
++    #[cfg(windows)]
++    fn open() -> Option<*mut c_void> {
++        use std::os::windows::ffi::OsStrExt;
++        unsafe extern "system" {
++            fn LoadLibraryW(name: *const u16) -> *mut c_void;
++        }
++        // Only the copy next to the program, by its full path: never one that happens to be on PATH.
++        let path = beside_program("SDL3.dll").filter(|p| p.exists())?;
++        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
++        // SAFETY: a NUL-terminated path.
++        let lib = unsafe { LoadLibraryW(wide.as_ptr()) };
++        (!lib.is_null()).then_some(lib)
++    }
++
++    #[cfg(windows)]
++    unsafe fn symbol(lib: *mut c_void, name: &CStr) -> *mut c_void {
++        unsafe extern "system" {
++            fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
++        }
++        unsafe { GetProcAddress(lib, name.as_ptr()) }
++    }
++
++    #[cfg(unix)]
++    fn open() -> Option<*mut c_void> {
++        let names = [beside_program("libSDL3.so.0"), Some(PathBuf::from("libSDL3.so.0"))];
++        names.into_iter().flatten().find_map(|p| {
++            let name = CString::new(p.to_str()?).ok()?;
++            // SAFETY: a NUL-terminated name.
++            let lib = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
++            (!lib.is_null()).then_some(lib)
++        })
++    }
++
++    #[cfg(unix)]
++    unsafe fn symbol(lib: *mut c_void, name: &CStr) -> *mut c_void {
++        unsafe { libc::dlsym(lib, name.as_ptr()) }
++    }
++
++    fn text(s: *const c_char) -> String {
++        if s.is_null() {
++            return String::new();
++        }
++        // SAFETY: SDL returns NUL-terminated strings, read at once on the thread that asked.
++        unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned()
++    }
++
++    /// SDL button and axis values as a Pro Controller. Buttons go by position, as on the Switch: the right
++    /// button of the diamond is A whatever is printed on it.
++    pub(super) fn convert(pressed: &[bool; BUTTONS], axes: &[i16; AXES]) -> PadState {
++        // SDL_GamepadButton order: south, east, west, north, back, guide, start, sticks, shoulders, D-pad.
++        const MAP: [u64; BUTTONS] = [
++            button::B,
++            button::A,
++            button::Y,
++            button::X,
++            button::MINUS,
++            0,
++            button::PLUS,
++            button::STICK_L,
++            button::STICK_R,
++            button::L,
++            button::R,
++            button::UP,
++            button::DOWN,
++            button::LEFT,
++            button::RIGHT,
++        ];
++        const TRIGGER: i16 = 3855;
++        let mut buttons = MAP.iter().zip(pressed).filter(|(_, p)| **p).fold(0, |b, (m, _)| b | m);
++        if axes[4] > TRIGGER {
++            buttons |= button::ZL;
++        }
++        if axes[5] > TRIGGER {
++            buttons |= button::ZR;
++        }
++        let axis = |v: i16, dead: i32| {
++            let v = (v as i32).clamp(-STICK_MAX, STICK_MAX);
++            if v.abs() < dead { 0 } else { v }
++        };
++        // SDL's vertical axes point down, the Switch's up.
++        PadState { buttons, left: (axis(axes[0], 7849), -axis(axes[1], 7849)), right: (axis(axes[2], 8689), -axis(axes[3], 8689)) }
++    }
++
++    /// A layout for a controller SDL does not know: the button order most generic USB pads share.
++    pub(super) fn generic_mapping(guid: &str, name: &str, buttons: i32, axes: i32, hats: i32) -> Option<String> {
++        if buttons < 8 || (axes < 2 && hats < 1) {
++            return None;
++        }
++        let name: String = name.chars().map(|c| if c == ',' { ' ' } else { c }).collect();
++        let mut m = format!("{guid},{name},x:b0,a:b1,b:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,");
++        for (k, key) in ["back", "start", "leftstick", "rightstick"].iter().enumerate() {
++            if buttons > 8 + k as i32 {
++                m += &format!("{key}:b{},", 8 + k);
++            }
++        }
++        for (k, key) in ["leftx", "lefty", "rightx", "righty"].iter().enumerate() {
++            if axes > k as i32 {
++                m += &format!("{key}:a{k},");
++            }
++        }
++        if hats > 0 {
++            m += "dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8,";
++        }
++        Some(m)
++    }
++
++    struct Pad {
++        id: u32,
++        handle: *mut c_void,
++        name: String,
++        /// A pad becomes a player with its first input, so idle or phantom devices take nobody's place.
++        joined: bool,
++        rumble: (f32, f32),
++        rumble_at: Instant,
++    }
++
++    const UNSTARTED: u8 = 0;
++    const STARTING: u8 = 1;
++    const READY: u8 = 2;
++    const UNAVAILABLE: u8 = 3;
++    static STATUS: AtomicU8 = AtomicU8::new(UNSTARTED);
++    static STATE: Mutex<[Option<PadState>; 4]> = Mutex::new([None; 4]);
++    static RUMBLE: Mutex<[(f32, f32); 4]> = Mutex::new([(0.0, 0.0); 4]);
++
++    /// Pads that joined, in joining order; None when SDL cannot be used.
++    pub fn poll_all() -> Option<[Option<PadState>; 4]> {
++        static START: Once = Once::new();
++        START.call_once(|| {
++            STATUS.store(STARTING, Relaxed);
++            if std::thread::Builder::new().name("kirikae-gamepad".into()).spawn(run).is_err() {
++                STATUS.store(UNAVAILABLE, Relaxed);
++            }
++        });
++        (STATUS.load(Relaxed) != UNAVAILABLE).then(|| *STATE.lock().unwrap())
++    }
++
++    /// False when SDL is not in use.
++    pub fn set_rumble(index: usize, low: f32, high: f32) -> bool {
++        if STATUS.load(Relaxed) != READY {
++            return false;
++        }
++        if let Some(r) = RUMBLE.lock().unwrap().get_mut(index) {
++            *r = (low, high);
++        }
++        true
++    }
++
++    fn run() {
++        let Some(api) = Api::load() else {
++            if cfg!(windows) {
++                eprintln!("kirikae: gamepads: no SDL3.dll next to the program, only XInput (Xbox) controllers work");
++            }
++            STATUS.store(UNAVAILABLE, Relaxed);
++            return;
++        };
++        // SAFETY: SDL is only used from this thread; every pointer passed is valid for its call.
++        unsafe {
++            for (k, v) in [
++                (c"SDL_NO_SIGNAL_HANDLERS", c"1"),
++                // This program has its own window, so SDL never sees it focused.
++                (c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", c"1"),
++                // Windows: notice new controllers without a message loop on this thread.
++                (c"SDL_JOYSTICK_THREAD", c"1"),
++            ] {
++                (api.set_hint)(k.as_ptr(), v.as_ptr());
++            }
++            if !(api.init)(INIT_GAMEPAD) {
++                eprintln!("kirikae: gamepads: SDL3 did not start ({})", text((api.get_error)()));
++                STATUS.store(UNAVAILABLE, Relaxed);
++                return;
++            }
++            let v = (api.get_version)();
++            eprintln!("kirikae: gamepads: SDL {}.{}.{}", v / 1_000_000, v / 1000 % 1000, v % 1000);
++            if let Some(db) = beside_program("gamecontrollerdb.txt").filter(|p| p.exists())
++                && let Some(path) = db.to_str().and_then(|p| CString::new(p).ok())
++            {
++                eprintln!("kirikae: gamepads: {} layouts from gamecontrollerdb.txt", (api.add_mappings_file)(path.as_ptr()));
++            }
++            STATUS.store(READY, Relaxed);
++            let mut pads: Vec<Pad> = Vec::new();
++            let mut ignored: HashSet<u32> = HashSet::new();
++            let mut last_scan: Option<Instant> = None;
++            loop {
++                (api.update)();
++                (api.flush_events)(0, 0xFFFF);
++                if last_scan.is_none_or(|t| t.elapsed() > Duration::from_millis(500)) {
++                    last_scan = Some(Instant::now());
++                    scan(&api, &mut pads, &mut ignored);
++                }
++                read(&api, &mut pads);
++                apply_rumble(&api, &mut pads);
++                std::thread::sleep(Duration::from_millis(4));
++            }
++        }
++    }
++
++    unsafe fn scan(api: &Api, pads: &mut Vec<Pad>, ignored: &mut HashSet<u32>) {
++        unsafe {
++            let mut n = 0;
++            let list = (api.get_joysticks)(&mut n);
++            if list.is_null() {
++                return;
++            }
++            let ids = std::slice::from_raw_parts(list, n.max(0) as usize).to_vec();
++            (api.free)(list.cast());
++            ignored.retain(|id| ids.contains(id));
++            for id in ids {
++                if ignored.contains(&id) || pads.iter().any(|p| p.id == id) {
++                    continue;
++                }
++                let name = text((api.joystick_name)(id));
++                let known = (api.is_gamepad)(id);
++                if !known && !add_generic(api, id, &name) {
++                    eprintln!("kirikae: gamepads: {name:?} is not a gamepad, ignored");
++                    ignored.insert(id);
++                    continue;
++                }
++                let handle = (api.open_gamepad)(id);
++                if handle.is_null() {
++                    eprintln!("kirikae: gamepads: cannot open {name:?} ({})", text((api.get_error)()));
++                    ignored.insert(id);
++                    continue;
++                }
++                let how = if known { "" } else { " with a generic button layout (a gamecontrollerdb.txt can correct it)" };
++                eprintln!("kirikae: gamepads: {name:?} connected{how}; it joins when a button is pressed");
++                pads.push(Pad { id, handle, name, joined: false, rumble: (0.0, 0.0), rumble_at: Instant::now() });
++            }
++        }
++    }
++
++    unsafe fn add_generic(api: &Api, id: u32, name: &str) -> bool {
++        unsafe {
++            // SDL_JoystickType: 0 unknown, 1 gamepad; wheels, flight sticks, guitars... stay out.
++            if (api.joystick_type)(id) > 1 {
++                return false;
++            }
++            let js = (api.open_joystick)(id);
++            if js.is_null() {
++                return false;
++            }
++            let (b, a, h) = ((api.num_buttons)(js), (api.num_axes)(js), (api.num_hats)(js));
++            (api.close_joystick)(js);
++            let mut guid = [0 as c_char; 33];
++            (api.guid_to_string)((api.joystick_guid)(id), guid.as_mut_ptr(), 33);
++            let Some(m) = generic_mapping(&text(guid.as_ptr()), name, b, a, h).and_then(|m| CString::new(m).ok()) else { return false };
++            (api.add_mapping)(m.as_ptr()) >= 0 && (api.is_gamepad)(id)
++        }
++    }
++
++    unsafe fn read(api: &Api, pads: &mut Vec<Pad>) {
++        unsafe {
++            pads.retain(|p| {
++                let here = (api.connected)(p.handle);
++                if !here {
++                    eprintln!("kirikae: gamepads: {:?} disconnected", p.name);
++                    (api.close_gamepad)(p.handle);
++                }
++                here
++            });
++            let mut states = Vec::with_capacity(pads.len());
++            for p in pads.iter() {
++                let pressed = std::array::from_fn(|b| (api.get_button)(p.handle, b as c_int));
++                let axes = std::array::from_fn(|a| (api.get_axis)(p.handle, a as c_int));
++                states.push(convert(&pressed, &axes));
++            }
++            let waiting = pads.iter().zip(&states).position(|(p, s)| !p.joined && in_use(s));
++            if let Some(i) = waiting {
++                let mut p = pads.remove(i);
++                let s = states.remove(i);
++                let at = pads.iter().take_while(|p| p.joined).count();
++                p.joined = true;
++                eprintln!("kirikae: gamepads: {:?} is controller {}", p.name, at + 1);
++                pads.insert(at, p);
++                states.insert(at, s);
++            }
++            let mut out = [None; 4];
++            for (o, (_, s)) in out.iter_mut().zip(pads.iter().zip(&states).filter(|(p, _)| p.joined)) {
++                *o = Some(*s);
++            }
++            *STATE.lock().unwrap() = out;
++        }
++    }
++
++    /// Whether someone is using a pad: any button, or a stick pushed more than halfway (worn sticks drift).
++    pub(super) fn in_use(s: &PadState) -> bool {
++        let far = |(x, y): (i32, i32)| x.abs().max(y.abs()) > STICK_MAX / 2;
++        s.buttons != 0 || far(s.left) || far(s.right)
++    }
++
++    unsafe fn apply_rumble(api: &Api, pads: &mut [Pad]) {
++        let wanted = *RUMBLE.lock().unwrap();
++        for (p, w) in pads.iter_mut().filter(|p| p.joined).zip(wanted) {
++            let age = p.rumble_at.elapsed();
++            let changed = (w.0 - p.rumble.0).abs() > 0.02 || (w.1 - p.rumble.1).abs() > 0.02;
++            let stop = w == (0.0, 0.0) && p.rumble != (0.0, 0.0);
++            // Wireless pads cannot take a command every frame; each one runs for a second unless renewed.
++            let renew = w != (0.0, 0.0) && age > Duration::from_millis(700);
++            if stop || renew || (changed && age > Duration::from_millis(30)) {
++                unsafe { (api.rumble)(p.handle, (w.0 * 65535.0) as u16, (w.1 * 65535.0) as u16, 1000) };
++                p.rumble = w;
++                p.rumble_at = Instant::now();
++            }
++        }
++    }
++}
++
++/// `KIRIKAE_GAMEPADS=0` leaves controllers alone (test runs, so that a pad in use elsewhere changes nothing).
++fn gamepads_off() -> bool {
++    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *OFF.get_or_init(|| std::env::var("KIRIKAE_GAMEPADS").is_ok_and(|v| v == "0"))
++}
++
++fn poll_pads() -> [Option<PadState>; 4] {
++    if gamepads_off() {
++        return [None; 4];
++    }
++    sdl::poll_all().unwrap_or_else(gamepad::poll_all)
++}
++
++fn rumble_pad(index: usize, low: f32, high: f32) {
++    if !gamepads_off() && !sdl::set_rumble(index, low, high) {
++        gamepad::set_rumble(index, low, high);
++    }
++}
++
  #[cfg(windows)]
  mod gamepad {
      use std::ffi::{c_char, c_void};
-@@ -241,6 +350,7 @@ mod gamepad {
+@@ -241,6 +753,7 @@ mod gamepad {
      }
  
      type GetState = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
@@ -6915,7 +7318,7 @@ index 267cfae..8dc09a1 100644
  
      unsafe extern "system" {
          fn LoadLibraryA(name: *const c_char) -> *mut c_void;
-@@ -249,6 +359,9 @@ mod gamepad {
+@@ -249,6 +762,9 @@ mod gamepad {
  
      struct Pads {
          get_state: Option<GetState>,
@@ -6925,7 +7328,7 @@ index 267cfae..8dc09a1 100644
          connected: [bool; 4],
          last_scan: Option<Instant>,
      }
-@@ -273,6 +386,36 @@ mod gamepad {
+@@ -273,6 +789,36 @@ mod gamepad {
          None
      }
  
@@ -6962,7 +7365,7 @@ index 267cfae..8dc09a1 100644
      fn axis(v: i16, dead: i32) -> i32 {
          let v = (v as i32).clamp(-STICK_MAX, STICK_MAX);
          if v.abs() < dead { 0 } else { v }
-@@ -305,9 +448,40 @@ mod gamepad {
+@@ -305,9 +851,40 @@ mod gamepad {
          PadState { buttons, left: (axis(s.lx, 7849), axis(s.ly, 7849)), right: (axis(s.rx, 8689), axis(s.ry, 8689)) }
      }
  
@@ -7004,7 +7407,7 @@ index 267cfae..8dc09a1 100644
          let get_state = pads.get_state?;
          let scan = pads.last_scan.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
          if scan {
-@@ -338,13 +512,21 @@ mod gamepad {
+@@ -338,13 +915,21 @@ mod gamepad {
  
      use super::{button, PadState, STICK_MAX};
  
@@ -7028,7 +7431,7 @@ index 267cfae..8dc09a1 100644
          const MAP: [(Button, u64); 16] = [
              (Button::DPadUp, button::UP),
              (Button::DPadDown, button::DOWN),
-@@ -363,12 +545,59 @@ mod gamepad {
+@@ -363,12 +948,59 @@ mod gamepad {
              (Button::West, button::Y),
              (Button::North, button::X),
          ];
@@ -7089,7 +7492,7 @@ index 267cfae..8dc09a1 100644
      fn run() {
          let mut gilrs = match Gilrs::new() {
              Ok(g) => g,
-@@ -377,14 +606,23 @@ mod gamepad {
+@@ -377,14 +1009,23 @@ mod gamepad {
                  return;
              }
          };
@@ -7115,6 +7518,31 @@ index 267cfae..8dc09a1 100644
          static STARTED: OnceLock<()> = OnceLock::new();
          STARTED.get_or_init(|| {
              let _ = std::thread::Builder::new().name("kirikae-gamepad".into()).spawn(run);
+@@ -425,4 +1066,24 @@ mod tests {
+         assert!(parse_script("4:JUMP").is_err());
+         assert!(parse_script("A").is_err());
+     }
++
++    #[test]
++    fn sdl_pads_map_by_position() {
++        let mut pressed = [false; 15];
++        pressed[1] = true;
++        pressed[6] = true;
++        let s = sdl::convert(&pressed, &[i16::MIN, i16::MIN, 5000, 20000, 0, i16::MAX]);
++        assert_eq!(s.buttons, button::A | button::PLUS | button::ZR);
++        assert_eq!((s.left, s.right), ((-STICK_MAX, STICK_MAX), (0, -20000)));
++        assert!(sdl::in_use(&s));
++        assert!(!sdl::in_use(&sdl::convert(&[false; 15], &[9000, 0, 0, 0, 0, 0])), "a drifting stick must not join");
++    }
++
++    #[test]
++    fn unknown_pads_get_a_generic_layout() {
++        let m = sdl::generic_mapping("0300", "Pad, cheap", 10, 4, 1).unwrap();
++        assert!(m.starts_with("0300,Pad  cheap,x:b0,a:b1,"), "{m}");
++        assert!(m.contains("start:b9,") && !m.contains("leftstick") && m.contains("righty:a3,") && m.contains("dpup:h0.1,"), "{m}");
++        assert_eq!(sdl::generic_mapping("0300", "Pedals", 2, 3, 0), None);
++    }
+ }
 diff --git a/crates/rt/src/lib.rs b/crates/rt/src/lib.rs
 index 8c35a9f..1c1e7b1 100644
 --- a/crates/rt/src/lib.rs
