@@ -68,35 +68,36 @@ On Linux / Steam Deck (needs git, python3, make and gcc or clang from your distr
 tools/setup.sh --nsp "path/to/Good Job.nsp" --keys path/to/prod.keys
 ```
 
-## 60 fps mode
+## Settings
 
-The Switch game runs at 30 fps. Its logic uses measured time, so it can present every frame instead:
-create `goodjob.cfg` next to `game.exe` containing `fps = 60` (or set `GOODJOB_FPS=60`). On a CPU that
-cannot hold 60 the game still runs at normal speed, just below 60 fps.
+Press **F1**, **Home/Guide**, or **both sticks in** while playing. The menu works with a controller or the
+keyboard, changes the running game and saves to `goodjob.cfg` next to `game.exe`. **F11** or **Alt+Enter**
+switches full screen.
 
-On the test laptop (Core i7-10750H, 6 cores) all 32 levels average 58.6 to 60 fps in normal play. Most
-hold 60; "Gather the executives" (floor 9) dips to about 55 in busy
-moments. Heat or other programs that slow the CPU lower this further. On a CPU with more threads than cores, `one_thread_per_core = 1` may help slightly (it
-keeps the game's main thread off a shared core).
-
-## Graphics settings
-
-Also in `goodjob.cfg` (one `key = value` per line, `#` starts a comment):
+`goodjob.cfg` holds one `key = value` per line; `#` starts a comment:
 
 | Setting | Values | Effect |
 |---|---|---|
-| `resolution_scale` | 1 (default) to 8 | Renders the game's screen-sized images at N× 1920x1080 (2 = 3840x2160, 3 = 5760x3240). Sharper on high-resolution screens; on a 1080p screen it acts as supersampling and smooths edges. Same as `KIRIKAE_RES_SCALE`. |
-| `anisotropy` | 1 to 16 | Raises texture filtering on surfaces seen at an angle. Same as `KIRIKAE_ANISOTROPY`. |
-| `keep_aspect` | 1 (default) or 0 | 1 keeps the 16:9 picture with black bars when the window has another shape; 0 stretches it. Same as `KIRIKAE_KEEP_ASPECT`. |
-| `frame_queue` | 1 (default) or 0 | In 60 fps mode the game works up to one frame ahead of the screen, which hides frames that take a little longer. 0 gives one frame less input delay but a less even picture. Same as `KIRIKAE_FRAME_QUEUE`. |
-| `one_thread_per_core` | 0 (default) or 1 | 1 runs the game on one logical processor per physical CPU core. Same as `KIRIKAE_ONE_THREAD_PER_CORE`. |
+| `fps` | 30 (default), 60, 90, 120 | Frame rate. The Switch runs at 30; the game's logic uses measured time, so higher rates do not speed it up. |
+| `fullscreen` | 0 (default) or 1 | Borderless full screen. |
+| `picture` | `16:9` (default), `21:9`, `32:9` | Shows more of the level at the sides on wide screens; the title picture is stretched. Read at the next start. |
+| `keep_aspect` | 1 (default) or 0 | Windows of another shape get black bars (1) or a stretched picture (0). |
+| `resolution_scale` | 1 (default) to 8 | Renders at N× 1920x1080 (2 = 3840x2160). On a 1080p screen it smooths edges. |
+| `anisotropy` | 0 (default) to 16 | Clearer textures on surfaces seen at an angle. |
+| `shadows` | 1 (default), 2, 4 | Shadow maps at that many times the size: smoother shadow edges. |
+| `contact_shading` | 0 (default) to 100 | Percent of soft darkening in corners and under objects. Not in the original. |
+| `frame_queue` | 1 (default) or 0 | The game works up to one frame ahead of the screen, which hides frames that take a little longer. 0 gives less input delay but a less even picture. |
+| `show_fps` | 0 (default) or 1 | Frame rate in the corner. |
+| `volume` | 0 to 100 (default) | Percent. |
+| `rumble` | 0 to 200 | Percent, 100 is the default. |
+| `swap_ab` | 0 (default) or 1 | Swaps A with B and X with Y, for controllers with Xbox-style labels. |
+| `dead_zone` | 0 to 60 | Percent of stick travel that is ignored, 20 is the default. |
+| `buttons` | `a:l l:a` | Game button : controller button, as set in the menu. |
+| `one_thread_per_core` | 0 (default) or 1 | Runs the game on one logical processor per physical CPU core. |
 
-Example:
-
-```
-fps = 60
-resolution_scale = 2
-anisotropy = 16
-```
+On the test laptop (Core i7-10750H, RTX 3070) all levels hold or nearly hold 60 fps. At the full CPU clock the
+heaviest level ("Gather the executives", floor 9) also runs at about 89 in 90 fps mode but does not reach 120;
+the first level does. Heat or other programs that slow the CPU lower this. When the CPU cannot keep up the game still
+runs at normal speed.
 
 On the test PC (RTX 3070 Laptop) 2× costs no measurable frame rate: the game is limited by the CPU, not the GPU.

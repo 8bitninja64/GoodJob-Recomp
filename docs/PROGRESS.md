@@ -273,3 +273,17 @@ First play test: the user's controller (8BitDo Ultimate 2 over Bluetooth, 2DC8:6
 - `KIRIKAE_GAMEPADS=0` turns controllers off; `drive.py`, `run.py` and `smoke.sh` set it, so a pad in use does not disturb test runs.
 - `setup.ps1` fetches the pinned SDL 3.4.22 and layout list. `setup.sh` does not: Linux uses the distribution's SDL3 or gilrs.
 - Checked: runtime tests pass on Windows (218) and Linux (219); SDL names the 8BitDo, has its layout and accepts rumble; the game logs it as connected. Not checked: other controller models, two pads at once, the SDL path on Linux with a real pad.
+
+### Settings menu, ultrawide, 120 fps, shadows and contact shading (2026-12-14)
+- Runtime `settings.rs`: options that change while the game runs; each still starts from its `KIRIKAE_*` variable. Resolution, anisotropy and shadow scale re-create the affected images with their contents.
+- Plugin: `menu.rs` (F1, Home, both sticks; pages Settings, Graphics, Controller, Buttons), `config.rs` (keeps comments), `text.rs` + `font.bin` (DejaVu Sans Bold, `tools/make_font.py`). Drawn by the runtime into the swapchain image after the game's picture.
+- Controllers: round, rescaled dead zone; remapping; A/B swap.
+- Full screen: borderless, F11 or Alt+Enter. **Not seen running yet** (tests never cover the user's screen).
+- 120 fps: the same scripted walk and grab in 1-1 works at 30, 60 and 120. 1-1 holds 119 fps. 9-1 (headless, 1x): 88.6-89.5 in 90 mode; does not hold 120, and the CPU reaches 97 C there. Only walking, grabbing and menus were compared, not throwing or vehicles.
+- Ultrawide: the game has its 1920x1080 in the code (Unity's Switch screen manager, back buffer and window textures), not in what the system reports. `kirikae build --patch` replaces instructions before compiling; `patches/goodjob.words` turns the width constants into reads of a made-up system register (`ScreenWidth`), so one build serves every width. The interpreter fallback still sees the original words. Seen right: title, intro, 1-1 and the "level in progress" dialog in 21:9, 9-1 in 21:9 and 32:9; the HUD stays in the corners. The title screen's background is one picture and is stretched.
+- Shadows: the game picks a 2048 map at 1920 wide (4096 at 3840). At 2x the stair-steps at 1080p are gone; 4x looks the same as 2x there.
+- Contact shading (`contact.rs`, `shaders/`): the scene pass draws all solid objects first, then the see-through ones; the shading goes in between, from the depth buffer, so glass, HUD and menus stay clean. The projection is found in the constant buffers of the first draws. The first version took an object's matrix for the camera; see the test `refuses_other_matrices`. No measurable frame rate cost at 1x.
+- `tools/build.py` now updates a checkout patched by an older version: `git checkout` leaves files the old patch had added. Tested from the published patch to this one.
+- Heat: at 2x 21:9 in 9-1 the GPU reached 80 C (the test guard's limit) on this laptop.
+- Remapping was tried in the game with scripted input (scripts now count as a controller, remapping included); not with a real pad.
+- Tests: all recompiler, shader, runtime (223 Windows, 224 Linux) and plugin tests pass. Linux (WSL, software Vulkan): builds, title screen in 16:9 and 21:9 with contact shading and shadows set; no level was played there.

@@ -8,3 +8,4 @@
 6. **Hot list coverage**: `profiles/goodjob.hot` has samples from 9-1, 4-2 and 7-C; other levels and hubs can be added (`tools/hot_list.py --add`).
 7. **Levels that miss 60 now and then**: 9-1 (2.5-12 % late frames in roaming runs at a 100-130 % CPU clock, below 0.5 % at 170 %) is the only one that clearly does; 7-C is at 0.5-1.5 %. The time is flat main-thread game code. Next idea: leave out stores of registers nobody reads (1-2 %). Tables in PROGRESS.md.
 8. Before any public release: decide GitHub repo name/visibility (ask the user), consider upstreaming the generic Kirikae fixes (AllowAppend, copy-engine readback, multi-player HID, rumble) to Cor3Duo/kirikae (ask first).
+9. **Look at full screen** (F11) on a real screen, remap a button with a real controller, and play at 120 fps with throwing and vehicles.

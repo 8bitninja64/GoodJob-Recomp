@@ -1,3 +1,26 @@
+diff --git a/crates/a64/src/ir.rs b/crates/a64/src/ir.rs
+index 22e4c73..cd9c991 100644
+--- a/crates/a64/src/ir.rs
++++ b/crates/a64/src/ir.rs
+@@ -11,6 +11,9 @@ pub enum SysReg {
+     Fpsr,
+     DczidEl0,
+     CtrEl0,
++    /// Not real registers: the width and height of the screen the game runs at, for patched constants.
++    ScreenWidth,
++    ScreenHeight,
+ }
+ 
+ impl SysReg {
+@@ -24,6 +27,8 @@ impl SysReg {
+         SysReg::Fpsr,
+         SysReg::DczidEl0,
+         SysReg::CtrEl0,
++        SysReg::ScreenWidth,
++        SysReg::ScreenHeight,
+     ];
+ }
+ 
 diff --git a/crates/a64/src/lib.rs b/crates/a64/src/lib.rs
 index 5d3a937..bc873ad 100644
 --- a/crates/a64/src/lib.rs
@@ -11,7 +34,7 @@ index 5d3a937..bc873ad 100644
  pub mod ops;
  
 diff --git a/crates/a64/src/lift.rs b/crates/a64/src/lift.rs
-index ab83986..21489a6 100644
+index ab83986..689e3d8 100644
 --- a/crates/a64/src/lift.rs
 +++ b/crates/a64/src/lift.rs
 @@ -15,7 +15,7 @@ fn lift_stmts(pc: u64, w: u32) -> Option<Vec<Stmt>> {
@@ -23,6 +46,15 @@ index ab83986..21489a6 100644
  }
  
  fn field(w: u32, lo: u32, bits: u32) -> u32 {
+@@ -194,6 +194,8 @@ fn sysreg(w: u32) -> Option<SysReg> {
+         0xD53B_4420 => SysReg::Fpsr,
+         0xD53B_00E0 => SysReg::DczidEl0,
+         0xD53B_0020 => SysReg::CtrEl0,
++        0xD53B_F000 => SysReg::ScreenWidth,
++        0xD53B_F020 => SysReg::ScreenHeight,
+         _ => return None,
+     })
+ }
 diff --git a/crates/a64/src/lift_fp.rs b/crates/a64/src/lift_fp.rs
 index 9bee607..5dd2e2f 100644
 --- a/crates/a64/src/lift_fp.rs
@@ -729,10 +761,10 @@ index 0000000..cb83934
 +    }
 +}
 diff --git a/crates/kirikae/src/main.rs b/crates/kirikae/src/main.rs
-index 7af80c6..2970e2e 100644
+index 7af80c6..7d32be7 100644
 --- a/crates/kirikae/src/main.rs
 +++ b/crates/kirikae/src/main.rs
-@@ -15,12 +15,21 @@ usage:
+@@ -15,12 +15,23 @@ usage:
          [--backend cranelift|rust] [-j <jobs>]
          [--fast-regs]                                keep guest registers in variables
                                                       (experimental; or KIRIKAE_FAST_REGS=1)
@@ -751,14 +783,17 @@ index 7af80c6..2970e2e 100644
 +        [--hot <file>]                               guest function addresses (hex, one per
 +                                                     line) to place first and together in the
 +                                                     executable, hottest first
++        [--patch <file>]                             instructions to replace first, one
++                                                     `module offset old new` (hex) per line
    kirikae run <file>                                    run with the interpreter only
    kirikae info <file>                                   modules, segments and decoder coverage
                                                       (NRO, NSO, ExeFS folder, DNSP)
-@@ -118,11 +127,18 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
+@@ -118,11 +129,19 @@ fn cmd_build(args: &[String]) -> Result<ExitCode, String> {
          opts.jobs = j.parse().map_err(|_| format!("bad job count `{j}`"))?;
      }
      (opts.profile, opts.no_profile) = profile_options(&a)?;
 +    opts.hot = a.option(&["--hot"]).map(PathBuf::from);
++    opts.patch = a.option(&["--patch"]).map(PathBuf::from);
      opts.plugins = a.options.iter().filter(|(k, _)| k == "--plugin").map(|(_, v)| PathBuf::from(v)).collect();
      opts.fast_regs = a.option(&["--fast-regs"]).is_some() || std::env::var("KIRIKAE_FAST_REGS").is_ok_and(|v| v == "1");
      if opts.fast_regs && opts.backend != Backend::Cranelift {
@@ -3868,10 +3903,10 @@ index b5abfb6..7f392f8 100644
 +    f
 +}
 diff --git a/crates/recomp/src/project.rs b/crates/recomp/src/project.rs
-index 1a521d1..aea5516 100644
+index 1a521d1..afb6f9d 100644
 --- a/crates/recomp/src/project.rs
 +++ b/crates/recomp/src/project.rs
-@@ -23,9 +23,13 @@ pub struct BuildOptions {
+@@ -23,9 +23,15 @@ pub struct BuildOptions {
      pub backend: Backend,
      pub jobs: usize,
      pub fast_regs: bool,
@@ -3882,10 +3917,12 @@ index 1a521d1..aea5516 100644
      pub plugins: Vec<PathBuf>,
 +    /// Functions to compile first, so they sit together in the executable.
 +    pub hot: Option<PathBuf>,
++    /// Instruction words to replace before compiling.
++    pub patch: Option<PathBuf>,
  }
  
  impl BuildOptions {
-@@ -37,9 +41,12 @@ impl BuildOptions {
+@@ -37,9 +43,13 @@ impl BuildOptions {
              backend: Backend::Cranelift,
              jobs: std::thread::available_parallelism().map_or(4, |n| n.get()),
              fast_regs: false,
@@ -3895,10 +3932,35 @@ index 1a521d1..aea5516 100644
              no_profile: false,
              plugins: Vec::new(),
 +            hot: None,
++            patch: None,
          }
      }
  }
-@@ -330,13 +337,21 @@ pub fn build(source: &Source, opts: &BuildOptions) -> Result<BuildReport, String
+@@ -277,7 +287,14 @@ fn profile_input(opts: &BuildOptions, out_dir: &Path, name: &str) -> Option<Path
+ }
+ 
+ pub fn build(source: &Source, opts: &BuildOptions) -> Result<BuildReport, String> {
+-    let exe = from_source(source).map_err(|e| e.to_string())?;
++    let mut exe = from_source(source).map_err(|e| e.to_string())?;
++    // The profile belongs to the game as dumped, patched or not.
++    let identity = guest_identity(&exe.modules);
++    if let Some(path) = &opts.patch {
++        let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
++        let n = apply_patch(&text, &mut exe.modules).map_err(|e| format!("{}: {e}", path.display()))?;
++        eprintln!("kirikae: {n} instructions replaced from {}", path.display());
++    }
+     let name = package_name(&opts.name);
+     let mut plugins = Vec::new();
+     for dir in &opts.plugins {
+@@ -311,7 +328,6 @@ pub fn build(source: &Source, opts: &BuildOptions) -> Result<BuildReport, String
+             let space = CodeSpace::new(exe.modules.iter().map(|m| &m.image).collect());
+             let t0 = Instant::now();
+             let mut roots = seeds(&exe);
+-            let identity = guest_identity(&exe.modules);
+             if let Some(profile) = profile_input(opts, &out_dir, &name) {
+                 let extra = load_profile(&profile, &space, &identity)?;
+                 eprintln!("kirikae: {} interpreted addresses from {} become functions", extra.len(), profile.display());
+@@ -330,13 +346,21 @@ pub fn build(source: &Source, opts: &BuildOptions) -> Result<BuildReport, String
                      eprintln!("kirikae: code generation {done}/{total} objects");
                  }
              };
@@ -3921,7 +3983,7 @@ index 1a521d1..aea5516 100644
              write(src.join("main.rs"), CLIF_MAIN.replace("@PLUGINS@", &installs).as_bytes())?;
              (rep.functions, rep.instructions, reachable, space.words())
          }
-@@ -540,3 +555,18 @@ mod tests {
+@@ -540,3 +564,62 @@ mod tests {
          assert_ne!(guest_identity(std::slice::from_ref(&a)), guest_identity(std::slice::from_ref(&renamed)));
      }
  }
@@ -3939,6 +4001,50 @@ index 1a521d1..aea5516 100644
 +        out.push(u64::from_str_radix(hex, 16).map_err(|_| format!("{}:{}: bad address `{line}`", path.display(), n + 1))?);
 +    }
 +    Ok(out)
++}
++
++/// Applies a patch list to the code that is about to be compiled: one `module offset old new` per line, all in
++/// hex but the module name, `#` comments. A word that is not `old` means another version of the game: an error.
++fn apply_patch(text: &str, modules: &mut [kirikae_loader::Module]) -> Result<usize, String> {
++    let mut n = 0;
++    for (i, line) in text.lines().enumerate() {
++        let line = line.split('#').next().unwrap_or("").trim();
++        if line.is_empty() {
++            continue;
++        }
++        let bad = || format!("line {}: expected `module offset old new`", i + 1);
++        let f: Vec<&str> = line.split_whitespace().collect();
++        let [module, offset, old, new] = f[..] else { return Err(bad()) };
++        let hex = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).map_err(|_| bad());
++        let (offset, old, new) = (hex(offset)? as usize, hex(old)?, hex(new)?);
++        let m = modules.iter_mut().find(|m| m.name == module).ok_or_else(|| format!("line {}: no module `{module}`", i + 1))?;
++        let word = m.image.memory.get_mut(offset..offset + 4).ok_or_else(bad)?;
++        if word[..] != old.to_le_bytes() {
++            return Err(format!("line {}: {module}+{offset:#x} is not {old:08x}; this is another version of the game", i + 1));
++        }
++        word.copy_from_slice(&new.to_le_bytes());
++        n += 1;
++    }
++    Ok(n)
++}
++
++#[cfg(test)]
++mod patch_tests {
++    use super::*;
++
++    #[test]
++    fn patches_only_the_expected_words() {
++        let exe = from_source(&Source::Single(kirikae_testkit::hello_nro(), None));
++        let mut modules = exe.unwrap().modules;
++        let name = modules[0].name.clone();
++        let old = u32::from_le_bytes(modules[0].image.memory[0x80..0x84].try_into().unwrap());
++        let line = format!("# note\n{name} 80 {old:08x} d53bf002 # width\n");
++        assert_eq!(apply_patch(&line, &mut modules), Ok(1));
++        assert_eq!(modules[0].image.memory[0x80..0x84], 0xd53b_f002u32.to_le_bytes());
++        assert!(apply_patch(&line, &mut modules).unwrap_err().contains("another version"));
++        assert!(apply_patch("nothere 0 0 0", &mut modules).is_err());
++        assert!(apply_patch("a b", &mut modules).is_err());
++    }
 +}
 diff --git a/crates/recomp/src/rust_backend.rs b/crates/recomp/src/rust_backend.rs
 index d427717..4ca11d9 100644
@@ -5067,7 +5173,7 @@ index 8203893..4ded0e1 100644
              if let Some(entry) = st.waiters.iter_mut().find(|e| e.id == w.id) {
                  entry.kind = WaitKind::Mutex;
 diff --git a/crates/rt/src/cpu.rs b/crates/rt/src/cpu.rs
-index 163e36c..b2745e2 100644
+index 163e36c..9a12a61 100644
 --- a/crates/rt/src/cpu.rs
 +++ b/crates/rt/src/cpu.rs
 @@ -24,8 +24,15 @@ pub struct Cpu {
@@ -5111,7 +5217,15 @@ index 163e36c..b2745e2 100644
      }
  
      accessors! {
-@@ -174,7 +186,10 @@ impl Cpu {
+@@ -168,13 +180,18 @@ impl Cpu {
+             SysReg::Fpsr => self.fpsr,
+             SysReg::DczidEl0 => 4,
+             SysReg::CtrEl0 => 0x8444_c004,
++            SysReg::ScreenWidth => crate::display::guest_display_size((1920, 1080)).0 as u64,
++            SysReg::ScreenHeight => crate::display::guest_display_size((1920, 1080)).1 as u64,
+         }
+     }
+ 
      pub fn set_sysreg(&mut self, r: SysReg, value: u64) {
          match r {
              SysReg::TpidrEl0 => self.tpidr_el0 = value,
@@ -5123,7 +5237,7 @@ index 163e36c..b2745e2 100644
              SysReg::Fpsr => self.fpsr = value,
              _ => {}
          }
-@@ -182,6 +197,10 @@ impl Cpu {
+@@ -182,6 +199,10 @@ impl Cpu {
  
      pub(crate) const OFF_BUDGET: usize = std::mem::offset_of!(Cpu, budget);
      pub(crate) const OFF_MEM: usize = std::mem::offset_of!(Cpu, mem);
@@ -5134,7 +5248,7 @@ index 163e36c..b2745e2 100644
  
      pub(crate) fn refill_budget(&mut self) {
          self.budget = crate::sched::POLL_INTERVAL;
-@@ -202,6 +221,13 @@ impl Cpu {
+@@ -202,6 +223,13 @@ impl Cpu {
          self.pc = HALT_PC;
      }
  
@@ -5148,7 +5262,7 @@ index 163e36c..b2745e2 100644
      pub fn process(&self) -> &'static Process {
          self.process
      }
-@@ -243,3 +269,48 @@ unsafe fn cas128(p: *mut u8, old: [u64; 2], new: [u64; 2]) -> bool {
+@@ -243,3 +271,48 @@ unsafe fn cas128(p: *mut u8, old: [u64; 2], new: [u64; 2]) -> bool {
      }
      true
  }
@@ -5198,7 +5312,7 @@ index 163e36c..b2745e2 100644
 +    }
 +}
 diff --git a/crates/rt/src/display.rs b/crates/rt/src/display.rs
-index 8fdcb21..ad077f2 100644
+index 8fdcb21..b5f75b7 100644
 --- a/crates/rt/src/display.rs
 +++ b/crates/rt/src/display.rs
 @@ -28,11 +28,18 @@ pub fn uncapped_fps(frames: u64, secs: f64, paced: u64) -> f64 {
@@ -5222,7 +5336,16 @@ index 8fdcb21..ad077f2 100644
              let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
              eprintln!("kirikae: hitch: frame {} took {:.0} ms, ending at {:.3}", FRAMES.load(Ordering::Relaxed), (now - last).as_secs_f64() * 1e3, unix.as_secs_f64());
          }
-@@ -110,7 +117,6 @@ fn dumps(next: u64) -> bool {
+@@ -46,6 +53,8 @@ pub fn take_longest_frame() -> std::time::Duration {
+ pub enum Shown {
+     Frame(Frame),
+     Gpu,
++    /// `settings::FULLSCREEN` changed.
++    Fullscreen,
+ }
+ 
+ static PROXY: OnceLock<Option<Mutex<EventLoopProxy<Shown>>>> = OnceLock::new();
+@@ -110,7 +119,6 @@ fn dumps(next: u64) -> bool {
  
  pub fn presented(p: &Process, dump: Option<&Frame>) {
      let n = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -5230,7 +5353,28 @@ index 8fdcb21..ad077f2 100644
      if n == 1 {
          p.warn_once("display: first frame presented (Vulkan swapchain)".to_string());
      }
-@@ -172,7 +178,6 @@ pub fn start(p: &'static Process, title: String) {
+@@ -134,6 +142,20 @@ fn write_dump(p: &Process, n: u64, frame: &Frame) {
+     }
+ }
+ 
++/// Switches between the window and a borderless full screen.
++pub fn set_fullscreen(on: bool) {
++    crate::settings::FULLSCREEN.set(on as i32);
++    if let Some(Some(proxy)) = PROXY.get() {
++        let _ = proxy.lock().unwrap().send_event(Shown::Fullscreen);
++    }
++}
++
++fn apply_fullscreen(window: &Window) {
++    let on = crate::settings::FULLSCREEN.on();
++    window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
++    window.set_cursor_visible(!on);
++}
++
+ pub fn start(p: &'static Process, title: String) {
+     PROXY.get_or_init(|| {
+         if headless() {
+@@ -172,7 +194,6 @@ pub fn start(p: &'static Process, title: String) {
  
  pub fn present(p: &Process, frame: Frame) {
      let n = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -5238,7 +5382,7 @@ index 8fdcb21..ad077f2 100644
      if n == 1 {
          p.warn_once(format!("display: first frame presented ({}x{})", frame.width, frame.height));
      }
-@@ -210,7 +215,7 @@ impl ApplicationHandler<Shown> for App {
+@@ -210,7 +231,7 @@ impl ApplicationHandler<Shown> for App {
          if self.window.is_some() {
              return;
          }
@@ -5247,7 +5391,42 @@ index 8fdcb21..ad077f2 100644
          let window = match el.create_window(attrs) {
              Ok(w) => Rc::new(w),
              Err(e) => {
-@@ -332,3 +337,13 @@ impl App {
+@@ -225,6 +246,9 @@ impl ApplicationHandler<Shown> for App {
+             }
+             None => self.p.warn_once("display: unsupported window system; frames are read back instead".to_string()),
+         }
++        if crate::settings::FULLSCREEN.on() {
++            apply_fullscreen(&window);
++        }
+         set_window_size(window.inner_size());
+         self.window = Some(window);
+     }
+@@ -238,6 +262,11 @@ impl ApplicationHandler<Shown> for App {
+                 }
+             }
+             Shown::Frame(_) => {}
++            Shown::Fullscreen => {
++                if let Some(w) = &self.window {
++                    apply_fullscreen(w);
++                }
++            }
+             Shown::Gpu => {
+                 self.gpu = true;
+                 self.frame = None;
+@@ -257,7 +286,11 @@ impl ApplicationHandler<Shown> for App {
+             WindowEvent::RedrawRequested => self.draw(),
+             WindowEvent::KeyboardInput { event, .. } => {
+                 if let winit::keyboard::PhysicalKey::Code(code) = event.physical_key {
+-                    crate::input::key(code, event.state.is_pressed());
++                    let pressed = event.state.is_pressed();
++                    // A release always gets through, so no key stays down when a menu opens.
++                    if !crate::games::key(self.p, code, pressed, event.repeat) || !pressed {
++                        crate::input::key(code, pressed);
++                    }
+                 }
+             }
+             WindowEvent::Focused(false) => crate::input::release_all(),
+@@ -332,3 +365,13 @@ impl App {
          }
      }
  }
@@ -5342,6 +5521,60 @@ index 3464944..a444684 100644
          let previous = SIGNALS.iter().position(|&s| s == sig).and_then(|k| PREVIOUS.get().map(|p| p[k]));
          unsafe {
              match previous {
+diff --git a/crates/rt/src/games.rs b/crates/rt/src/games.rs
+index 2e5e879..2187642 100644
+--- a/crates/rt/src/games.rs
++++ b/crates/rt/src/games.rs
+@@ -1,10 +1,32 @@
+-use std::sync::OnceLock;
++use std::sync::{Arc, OnceLock};
+ 
++use crate::input::PadState;
+ use crate::process::Process;
+ 
++/// A picture drawn over the window's, in window pixels. `pixels` are 0x00RRGGBB, row by row, fully opaque.
++pub struct Overlay {
++    pub x: u32,
++    pub y: u32,
++    pub width: u32,
++    pub height: u32,
++    pub pixels: Vec<u32>,
++}
++
+ pub struct GameHooks {
+     pub pace_interval: fn(&Process, u32) -> u32,
+     pub presented: fn(&Process),
++    /// Every input tick, with everybody's controls merged: true keeps them from the game.
++    pub controls: fn(&Process, &PadState) -> bool,
++    /// A key of the window (code, pressed, repeated): true keeps it from the game.
++    pub key: fn(&Process, winit::keyboard::KeyCode, bool, bool) -> bool,
++    /// What to draw over a window of this size.
++    pub overlays: fn(u32, u32) -> Vec<Arc<Overlay>>,
++}
++
++impl Default for GameHooks {
++    fn default() -> Self {
++        GameHooks { pace_interval: |_, asked| asked, presented: |_| {}, controls: |_, _| false, key: |_, _, _, _| false, overlays: |_, _| Vec::new() }
++    }
+ }
+ 
+ static HOOKS: OnceLock<GameHooks> = OnceLock::new();
+@@ -22,3 +44,15 @@ pub fn presented(p: &Process) {
+         (h.presented)(p);
+     }
+ }
++
++pub fn controls(p: &Process, s: &PadState) -> bool {
++    HOOKS.get().is_some_and(|h| (h.controls)(p, s))
++}
++
++pub fn key(p: &Process, code: winit::keyboard::KeyCode, pressed: bool, repeat: bool) -> bool {
++    HOOKS.get().is_some_and(|h| (h.key)(p, code, pressed, repeat))
++}
++
++pub fn overlays(width: u32, height: u32) -> Vec<Arc<Overlay>> {
++    HOOKS.get().map_or_else(Vec::new, |h| (h.overlays)(width, height))
++}
 diff --git a/crates/rt/src/gpu/mod.rs b/crates/rt/src/gpu/mod.rs
 index b4cf8ba..34ec4c5 100644
 --- a/crates/rt/src/gpu/mod.rs
@@ -5401,6 +5634,253 @@ index b4cf8ba..34ec4c5 100644
      #[test]
      fn remap_inside_a_mapping() {
          let gpu = Gpu::default();
+diff --git a/crates/rt/src/gpu/vulkan/contact.rs b/crates/rt/src/gpu/vulkan/contact.rs
+new file mode 100644
+index 0000000..4e267e1
+--- /dev/null
++++ b/crates/rt/src/gpu/vulkan/contact.rs
+@@ -0,0 +1,241 @@
++//! Contact shading (`KIRIKAE_CONTACT_SHADING=percent`, 0 = off, the original look): darkens the corners and the
++//! places where objects touch, from the depth buffer, after a scene's solid objects are drawn and before the
++//! see-through ones. Only the picture changes. The camera's projection comes from the matrix the game gives
++//! its own shaders.
++
++use ash::vk;
++
++use super::descriptors::Descriptor;
++use super::draw::DrawScratch;
++use super::images::{IDENTITY, ImageKey};
++use super::pipeline::{PipelineKey, build_pipeline};
++use super::shaders;
++use super::textures::CONTACT;
++use super::{Bound, Renderer};
++use crate::gpu::Gpu;
++use crate::gpu::threed::CB_SLOTS;
++use crate::mem::GuestMemory;
++
++/// Solid draws that make a picture a scene, not a menu or an icon.
++const SCENE_DRAWS: u32 = 8;
++/// How far shading reaches, in the game's length unit.
++const RADIUS: f32 = 0.9;
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++struct Projection {
++    x: f32,
++    y: f32,
++    a: f32,
++    b: f32,
++}
++
++#[derive(Default)]
++pub(super) struct Contact {
++    scene: Option<(ImageKey, ImageKey)>,
++    solid: u32,
++    camera: Option<Projection>,
++    done: bool,
++    pipelines: Option<[vk::Pipeline; 2]>,
++    modules: Vec<vk::ShaderModule>,
++    failed: bool,
++}
++
++impl Contact {
++    pub(super) fn forget_scene(&mut self) {
++        (self.scene, self.solid, self.camera, self.done) = (None, 0, None, false);
++    }
++
++    pub(super) fn destroy(&mut self, device: &ash::Device) {
++        unsafe {
++            for p in self.pipelines.take().into_iter().flatten() {
++                device.destroy_pipeline(p, None);
++            }
++            for m in self.modules.drain(..) {
++                device.destroy_shader_module(m, None);
++            }
++        }
++    }
++}
++
++/// Reads a world-to-clip matrix (columns, reversed depth, perspective) if that is what these 16 numbers are.
++fn projection(m: &[f32]) -> Option<Projection> {
++    let row = |i: usize| [m[i], m[4 + i], m[8 + i]];
++    let dot = |p: [f32; 3], q: [f32; 3]| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
++    let (x, y, z, w) = (row(0), row(1), row(2), row(3));
++    if m.iter().any(|v| !v.is_finite()) || (dot(w, w) - 1.0).abs() > 1e-3 {
++        return None;
++    }
++    let (px, py) = (dot(x, x).sqrt(), dot(y, y).sqrt());
++    let a = dot(z, w);
++    let rest = [z[0] - a * w[0], z[1] - a * w[1], z[2] - a * w[2]];
++    let square = dot(x, y).abs() < 1e-3 * px * py && dot(x, w).abs() < 1e-3 * px && dot(y, w).abs() < 1e-3 * py;
++    let b = m[14] - a * m[15];
++    // A slope `a` of zero is an object's place in the world, not a camera.
++    (square && px > 0.3 && py > 0.3 && dot(rest, rest) < 1e-6 && (-0.5..-1e-5).contains(&a) && b > 1e-4).then_some(Projection { x: px, y: py, a, b })
++}
++
++impl Renderer {
++    /// Called before each draw with its targets. Shades the scene when the first see-through object comes, or
++    /// when the game goes on to another target.
++    pub(super) fn contact_shading(&mut self, gpu: &Gpu, mem: &GuestMemory, cbufs: &[Option<(u64, u32)>; CB_SLOTS], color: Option<ImageKey>, depth: Option<ImageKey>, blends: bool) {
++        let strength = crate::settings::CONTACT_SHADING.get();
++        if strength == 0 || self.contact.failed {
++            return;
++        }
++        let now = color.zip(depth).filter(|(c, d)| {
++            let (w, h) = crate::display::guest_display_size((1920, 1080));
++            c.format == vk::Format::B10G11R11_UFLOAT_PACK32 && (c.width, c.height) == (w, h) && (d.width, d.height) == (w, h)
++        });
++        let c = &mut self.contact;
++        if let Some(scene) = c.scene
++            && !c.done
++            && c.solid >= SCENE_DRAWS
++            && let Some(camera) = c.camera
++            && (blends || now != Some(scene))
++        {
++            c.done = true;
++            if let Err(why) = self.shade_contacts(scene, camera, strength) {
++                eprintln!("kirikae: contact shading is off: {why}");
++                self.contact.failed = true;
++            }
++            return;
++        }
++        let Some(now) = now else { return };
++        if c.scene != Some(now) {
++            c.forget_scene();
++            c.scene = Some(now);
++        }
++        if c.done || blends {
++            return;
++        }
++        c.solid += 1;
++        if c.camera.is_none() && c.solid <= 32 {
++            let found = cbufs.iter().flatten().filter(|(_, size)| *size <= 4096).find_map(|&(va, size)| {
++                let bytes = gpu.read(mem, va, size as u64)?;
++                let v: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
++                (0..v.len().saturating_sub(15)).step_by(4).find_map(|i| projection(&v[i..i + 16]))
++            });
++            self.contact.camera = found;
++        }
++    }
++
++    fn contact_pipelines(&mut self, layouts: [vk::PipelineLayout; 2]) -> Result<[vk::Pipeline; 2], String> {
++        if let Some(p) = self.contact.pipelines {
++            return Ok(p);
++        }
++        for code in [shaders::CONTACT_VERT, shaders::CONTACT_FRAG, shaders::CONTACT_APPLY_FRAG] {
++            let m = unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None) }.map_err(|e| format!("{e:?}"))?;
++            self.contact.modules.push(m);
++        }
++        let [vertex, first, second] = self.contact.modules[..] else { return Err("shaders".into()) };
++        let key = |fragment, layout, format, blend| PipelineKey { vertex, fragment, layout, topology: vk::PrimitiveTopology::TRIANGLE_LIST, colors: vec![format], blend: vec![blend], ..Default::default() };
++        // Source * destination: the scene is multiplied by the shader's result.
++        let keys = [
++            key(first, layouts[0], vk::Format::R8_UNORM, [0, 1, 2, 1, 1, 2, 1, 0x1111]),
++            key(second, layouts[1], vk::Format::B10G11R11_UFLOAT_PACK32, [1, 1, 9, 1, 1, 2, 1, 0x1111]),
++        ];
++        let build = |k: &PipelineKey| build_pipeline(&self.device, self.pipeline_cache, k).map_err(|e| format!("{e:?}"));
++        let made = [build(&keys[0])?, build(&keys[1])?];
++        self.contact.pipelines = Some(made);
++        Ok(made)
++    }
++
++    fn shade_contacts(&mut self, (color, depth): (ImageKey, ImageKey), camera: Projection, strength: i32) -> Result<(), String> {
++        if !self.images.contains_key(&color) || !self.images.contains_key(&depth) {
++            return Ok(());
++        }
++        let (w, h, scale) = (color.width, color.height, self.scale_of(color));
++        if self.scale_of(depth) != scale {
++            return Ok(());
++        }
++        let filled = ImageKey { cpu: color.cpu | CONTACT, format: vk::Format::R8_UNORM, width: w, height: h };
++        if !self.images.contains_key(&filled) {
++            self.create_image(filled, 1, 1).map_err(|e| format!("{e:?}"))?;
++        }
++        let stages = vk::ShaderStageFlags::ALL_GRAPHICS;
++        let (ubo, image) = (vk::DescriptorType::UNIFORM_BUFFER, vk::DescriptorType::SAMPLED_IMAGE);
++        let first = self.layout(&[(0, ubo), (1, image)], stages);
++        let second = self.layout(&[(0, ubo), (1, image), (2, image)], stages);
++        let pipelines = self.contact_pipelines([first.1, second.1])?;
++        let values: [f32; 12] = [
++            1.0 / camera.x, 1.0 / camera.y, camera.a, camera.b,
++            w as f32, h as f32, scale as f32, strength as f32 / 100.0,
++            RADIUS, RADIUS * camera.y * h as f32 / 2.0, 0.0, 0.0,
++        ];
++        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
++        let align = self.limits.min_uniform_buffer_offset_alignment.max(16);
++        self.begin();
++        self.end_rendering();
++        let offset = self.ring_copy(&bytes, align).ok_or("no buffer space")?;
++        let params = Descriptor::Buffer(0, ubo, self.ring.buffer, offset, bytes.len() as u64);
++        let depth_view = self.view(depth, depth.format, IDENTITY);
++        let filled_view = self.view(filled, filled.format, IDENTITY);
++        let color_view = self.view(color, color.format, IDENTITY);
++        self.contact_pass(pipelines[0], first, filled_view, (w, h), &[params, Descriptor::Image(1, depth_view)]);
++        let params = Descriptor::Buffer(0, ubo, self.ring.buffer, offset, bytes.len() as u64);
++        self.contact_pass(pipelines[1], second, color_view, (w * scale, h * scale), &[params, Descriptor::Image(1, depth_view), Descriptor::Image(2, filled_view)]);
++        // The game's next draw sets all its state again.
++        self.bound = Bound::default();
++        Ok(())
++    }
++
++    fn contact_pass(&mut self, pipeline: vk::Pipeline, (set, layout): (vk::DescriptorSetLayout, vk::PipelineLayout), target: vk::ImageView, (w, h): (u32, u32), descriptors: &[Descriptor]) {
++        self.bound = Bound::default();
++        let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: w, height: h } };
++        let attachment = [vk::RenderingAttachmentInfo::default().image_view(target).image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE)];
++        let info = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&attachment);
++        self.barrier();
++        unsafe {
++            let (d, cmd) = (&self.device, self.cmd);
++            d.cmd_begin_rendering(cmd, &info);
++            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
++            d.cmd_set_viewport(cmd, 0, &[vk::Viewport { x: 0.0, y: 0.0, width: w as f32, height: h as f32, min_depth: 0.0, max_depth: 1.0 }]);
++            d.cmd_set_scissor(cmd, 0, &[area]);
++            d.cmd_set_cull_mode(cmd, vk::CullModeFlags::NONE);
++            d.cmd_set_front_face(cmd, vk::FrontFace::CLOCKWISE);
++            d.cmd_set_blend_constants(cmd, &[0.0; 4]);
++            d.cmd_set_depth_test_enable(cmd, false);
++            d.cmd_set_depth_write_enable(cmd, false);
++            d.cmd_set_depth_compare_op(cmd, vk::CompareOp::ALWAYS);
++            d.cmd_set_stencil_test_enable(cmd, false);
++            d.cmd_set_depth_bias_enable(cmd, false);
++        }
++        let mut scratch = DrawScratch::default();
++        self.bind_descriptors(vk::PipelineBindPoint::GRAPHICS, set, layout, descriptors, &mut scratch);
++        unsafe {
++            self.device.cmd_draw(self.cmd, 3, 1, 0, 0);
++            self.device.cmd_end_rendering(self.cmd);
++        }
++        self.barrier();
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::projection;
++
++    /// The camera of level 9-1.
++    const SCENE: [f32; 16] = [3.021, -3.798, -0.007584, 0.5, 0.0, -5.371, 0.010724, -0.7071, -3.021, -3.798, -0.007584, 0.5, 6.057, 21.91, 0.3592, 43.25];
++
++    #[test]
++    fn finds_the_camera() {
++        let p = projection(&SCENE).unwrap();
++        assert!((p.x - 4.272).abs() < 0.01 && (p.y - 7.595).abs() < 0.01, "{p:?}");
++        // The near plane is one unit away.
++        assert!((p.b / (1.0 - p.a) - 1.0).abs() < 0.01, "{p:?}");
++    }
++
++    #[test]
++    fn refuses_other_matrices() {
++        let mut identity = [0.0; 16];
++        (identity[0], identity[5], identity[10], identity[15]) = (1.0, 1.0, 1.0, 1.0);
++        assert_eq!(projection(&identity), None);
++        // Numbers from the middle of one matrix and the start of the next.
++        let across = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0];
++        assert_eq!(projection(&across), None);
++        let mut broken = SCENE;
++        broken[0] = 1.0;
++        assert_eq!(projection(&broken), None);
++        assert_eq!(projection(&[f32::NAN; 16]), None);
++    }
++}
 diff --git a/crates/rt/src/gpu/vulkan/descriptors.rs b/crates/rt/src/gpu/vulkan/descriptors.rs
 index 7031bb9..8b3cc43 100644
 --- a/crates/rt/src/gpu/vulkan/descriptors.rs
@@ -5426,10 +5906,19 @@ index 7031bb9..8b3cc43 100644
          }
          self.lap(11, &mut lap);
 diff --git a/crates/rt/src/gpu/vulkan/draw.rs b/crates/rt/src/gpu/vulkan/draw.rs
-index a65150b..bc9e689 100644
+index a65150b..761251b 100644
 --- a/crates/rt/src/gpu/vulkan/draw.rs
 +++ b/crates/rt/src/gpu/vulkan/draw.rs
-@@ -239,6 +239,14 @@ impl Renderer {
+@@ -226,6 +226,8 @@ impl Renderer {
+             targets.pop();
+         }
+         let depth = self.depth_target(gpu, regs);
++        let color = if let [Some((k, _))] = targets[..] { Some(k) } else { None };
++        self.contact_shading(gpu, mem, &cbufs[0], color, depth, regs[0x4d8] & 1 == 1);
+         self.lap(1, &mut lap);
+         if targets.is_empty() && depth.is_none() {
+             return Err("no color or depth target".into());
+@@ -239,6 +241,14 @@ impl Renderer {
              .chain(targets.iter().flatten().map(|(k, _)| (k.width, k.height)))
              .chain(depth.iter().map(|k| (k.width, k.height)))
              .fold((u32::MAX, u32::MAX), |e, (w, h)| (e.0.min(w), e.1.min(h)));
@@ -5444,7 +5933,7 @@ index a65150b..bc9e689 100644
  
          let mut attribute_types = [Kind::Float; 32];
          let mut attr_formats = [None; 32];
-@@ -471,7 +479,8 @@ impl Renderer {
+@@ -471,7 +481,8 @@ impl Renderer {
              let sy = f32::from_bits(regs[reg::VIEWPORT_SCALE + 1]);
              let ox = f32::from_bits(regs[reg::VIEWPORT_SCALE + 3]);
              let oy = f32::from_bits(regs[reg::VIEWPORT_SCALE + 4]);
@@ -5454,7 +5943,7 @@ index a65150b..bc9e689 100644
              let viewport = if viewport.width == 0.0 {
                  vk::Viewport { x: 0.0, y: 0.0, width: extent.0 as f32, height: extent.1 as f32, min_depth: 0.0, max_depth: 1.0 }
              } else {
-@@ -482,8 +491,8 @@ impl Renderer {
+@@ -482,8 +493,8 @@ impl Renderer {
              }
              let scissor = if regs[reg::SCISSOR] & 1 == 1 {
                  let (h, v) = (regs[reg::SCISSOR + 1], regs[reg::SCISSOR + 2]);
@@ -5466,19 +5955,21 @@ index a65150b..bc9e689 100644
              } else {
                  vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: extent.0, height: extent.1 } }
 diff --git a/crates/rt/src/gpu/vulkan/images.rs b/crates/rt/src/gpu/vulkan/images.rs
-index aa608c4..27632f5 100644
+index aa608c4..1fd3054 100644
 --- a/crates/rt/src/gpu/vulkan/images.rs
 +++ b/crates/rt/src/gpu/vulkan/images.rs
-@@ -31,6 +31,8 @@ pub struct Image {
+@@ -31,6 +31,10 @@ pub struct Image {
      pub(super) drawn: Option<u64>,
      pub(super) cleared: Option<u64>,
      pub(super) clear_streak: u32,
 +    /// Host pixels per guest pixel on each axis (resolution scaling); 1 for most images.
 +    pub(super) scale: u32,
++    /// Used as a render target (these are the images resolution scaling applies to).
++    pub(super) target: bool,
  }
  
  impl Image {
-@@ -85,6 +87,7 @@ impl Renderer {
+@@ -85,6 +89,7 @@ impl Renderer {
          } else {
              usage
          };
@@ -5486,7 +5977,7 @@ index aa608c4..27632f5 100644
          let flags = if layers >= 6 && layers.is_multiple_of(6) && key.width == key.height {
              vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::CUBE_COMPATIBLE
          } else {
-@@ -94,7 +97,7 @@ impl Renderer {
+@@ -94,7 +99,7 @@ impl Renderer {
              .flags(flags)
              .image_type(vk::ImageType::TYPE_2D)
              .format(key.format)
@@ -5495,16 +5986,16 @@ index aa608c4..27632f5 100644
              .mip_levels(levels.max(1))
              .array_layers(layers.max(1))
              .samples(vk::SampleCountFlags::TYPE_1)
-@@ -121,7 +124,7 @@ impl Renderer {
+@@ -121,7 +126,7 @@ impl Renderer {
              self.device.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &barrier);
          }
          self.clock += 1;
 -        self.images.insert(key, Image { image, memory, views: HashMap::default(), levels: levels.max(1), layers: layers.max(1), gpu_dirty: false, stamp: self.clock, source: None, drawn: None, cleared: None, clear_streak: 0 });
-+        self.images.insert(key, Image { image, memory, views: HashMap::default(), levels: levels.max(1), layers: layers.max(1), gpu_dirty: false, stamp: self.clock, source: None, drawn: None, cleared: None, clear_streak: 0, scale });
++        self.images.insert(key, Image { image, memory, views: HashMap::default(), levels: levels.max(1), layers: layers.max(1), gpu_dirty: false, stamp: self.clock, source: None, drawn: None, cleared: None, clear_streak: 0, scale, target: false });
          if key.cpu & DERIVED == 0 {
              self.generation += 1;
              self.forget_textures(key.cpu, layers > 1);
-@@ -190,6 +193,9 @@ impl Renderer {
+@@ -190,6 +195,9 @@ impl Renderer {
              .subresource_range(vk::ImageSubresourceRange { aspect_mask: aspect_of(format) & !vk::ImageAspectFlags::STENCIL, base_mip_level: base, level_count: count, base_array_layer: layer, layer_count: layers });
          let v = unsafe { device.create_image_view(&info, None).unwrap() };
          img.views.insert((format, swizzle, view_type, base, count, layer), v);
@@ -5514,7 +6005,7 @@ index aa608c4..27632f5 100644
          v
      }
  
-@@ -252,10 +258,15 @@ impl Renderer {
+@@ -252,10 +260,15 @@ impl Renderer {
                      .image_extent(vk::Extent3D { width: *w, height: *h, depth: 1 }),
              );
          }
@@ -5531,19 +6022,24 @@ index aa608c4..27632f5 100644
          self.stats.uploads += 1;
          self.clock += 1;
          self.images.get_mut(&key).unwrap().stamp = self.clock;
-@@ -265,7 +276,11 @@ impl Renderer {
+@@ -265,7 +278,15 @@ impl Renderer {
      pub fn surface_image(&mut self, gpu: &Gpu, mem: &GuestMemory, s: &Surface, upload: bool) -> Option<(ImageKey, ColorFormat)> {
          let fmt = formats::color_target(s.format)?;
          let cpu = gpu.translate(s.va)?;
-+        if s.pitch.is_none() && self.scalable(s.width, s.height) {
-+            self.scale_hint = self.res_scale;
+-        let (key, created) = self.target_image(cpu, fmt.vk, s.width, s.height)?;
++        if s.pitch.is_none() {
++            self.scale_hint = self.wanted_scale(fmt.vk, s.width, s.height);
 +        }
-         let (key, created) = self.target_image(cpu, fmt.vk, s.width, s.height)?;
++        let found = self.target_image(cpu, fmt.vk, s.width, s.height);
 +        self.scale_hint = 1;
++        let (key, created) = found?;
++        if created && s.pitch.is_none() {
++            self.images.get_mut(&key).unwrap().target = true;
++        }
          if created && upload && key.width == s.width && key.height == s.height
              && let Some(data) = read_surface(gpu, mem, s, fmt.bytes) {
                  self.upload(key, &[(s.width, s.height, data)]);
-@@ -273,6 +288,32 @@ impl Renderer {
+@@ -273,6 +294,32 @@ impl Renderer {
          Some((key, fmt))
      }
  
@@ -5576,7 +6072,7 @@ index aa608c4..27632f5 100644
      pub(super) fn destroy_image(&mut self, key: ImageKey) {
          self.crops.remove(&key);
          if self.feedbacks.remove(&key).is_some() {
-@@ -301,6 +342,11 @@ impl Renderer {
+@@ -301,6 +348,11 @@ impl Renderer {
              }
          }
          if let Some(img) = self.images.remove(&key) {
@@ -5588,21 +6084,28 @@ index aa608c4..27632f5 100644
              self.garbage.push(Garbage::Image { image: img.image, memory: img.memory, views: img.views.into_values().collect() });
          }
      }
-@@ -328,7 +374,12 @@ impl Renderer {
+@@ -328,11 +380,19 @@ impl Renderer {
          if w == 0 || h == 0 {
              return None;
          }
 -        Some(self.target_image(cpu, format, w, h)?.0)
-+        if self.scalable(w, h) {
-+            self.scale_hint = self.res_scale;
-+        }
-+        let key = self.target_image(cpu, format, w, h).map(|t| t.0);
++        self.scale_hint = self.wanted_scale(format, w, h);
++        let found = self.target_image(cpu, format, w, h);
 +        self.scale_hint = 1;
-+        key
++        let (key, created) = found?;
++        if created {
++            self.images.get_mut(&key).unwrap().target = true;
++        }
++        Some(key)
      }
  
      pub fn clear_depth(&mut self, gpu: &Gpu, regs: &[u32], depth: bool, stencil: bool) {
-@@ -345,6 +396,7 @@ impl Renderer {
+         let Some(key) = self.depth_target(gpu, regs) else { return };
++        self.contact.forget_scene();
+         let aspects = aspect_of(key.format);
+         let mut mask = vk::ImageAspectFlags::empty();
+         if depth {
+@@ -345,6 +405,7 @@ impl Renderer {
              return;
          }
          let Some(area) = clear_area(regs, key) else { return };
@@ -5610,7 +6113,7 @@ index aa608c4..27632f5 100644
          self.begin();
          self.end_rendering();
          let depth = f32::from_bits(regs[0x364]).clamp(0.0, 1.0);
-@@ -388,6 +440,7 @@ impl Renderer {
+@@ -388,6 +449,7 @@ impl Renderer {
      pub fn clear(&mut self, gpu: &Gpu, mem: &GuestMemory, regs: &[u32], s: &Surface, color: [u32; 4]) {
          let Some((key, fmt)) = self.surface_image(gpu, mem, s, false) else { return };
          let Some(area) = clear_area(regs, key) else { return };
@@ -5618,7 +6121,7 @@ index aa608c4..27632f5 100644
          self.begin();
          self.end_rendering();
          let value = match fmt.kind {
-@@ -435,8 +488,8 @@ impl Renderer {
+@@ -435,8 +497,8 @@ impl Renderer {
                  (sk, dk, aspect_of(sk.format))
              }
              _ => {
@@ -5629,7 +6132,7 @@ index aa608c4..27632f5 100644
                  (sk, dk, vk::ImageAspectFlags::COLOR)
              }
          };
-@@ -444,7 +497,8 @@ impl Renderer {
+@@ -444,7 +506,8 @@ impl Renderer {
          self.begin();
          self.end_rendering();
          let sub = vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 };
@@ -5639,7 +6142,7 @@ index aa608c4..27632f5 100644
          let region = [vk::ImageBlit::default()
              .src_subresource(sub)
              .src_offsets([
-@@ -453,8 +507,8 @@ impl Renderer {
+@@ -453,8 +516,8 @@ impl Renderer {
              ])
              .dst_subresource(sub)
              .dst_offsets([
@@ -5650,7 +6153,7 @@ index aa608c4..27632f5 100644
              ])];
          let (si, di) = (self.images[&sk].image, self.images[&dk].image);
          let filter = if linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
-@@ -557,6 +611,10 @@ pub(super) fn same_class(a: vk::Format, b: vk::Format) -> bool {
+@@ -557,6 +620,10 @@ pub(super) fn same_class(a: vk::Format, b: vk::Format) -> bool {
  const CLEAR_FLAGS: usize = 0x43e;
  const CLEAR_SCISSOR: u32 = 0x100;
  
@@ -5662,10 +6165,14 @@ index aa608c4..27632f5 100644
      if regs[CLEAR_FLAGS] & CLEAR_SCISSOR == 0 || regs[reg::SCISSOR] & 1 == 0 {
          return Some(None);
 diff --git a/crates/rt/src/gpu/vulkan/mod.rs b/crates/rt/src/gpu/vulkan/mod.rs
-index 98d04f4..51e4316 100644
+index 98d04f4..ef25d69 100644
 --- a/crates/rt/src/gpu/vulkan/mod.rs
 +++ b/crates/rt/src/gpu/vulkan/mod.rs
-@@ -13,6 +13,7 @@ mod buffers;
+@@ -10,9 +10,11 @@ use super::fxhash::FastMap as HashMap;
+ use super::tic;
+ 
+ mod buffers;
++mod contact;
  mod descriptors;
  mod draw;
  mod guest_writes;
@@ -5673,19 +6180,32 @@ index 98d04f4..51e4316 100644
  mod images;
  mod pipeline;
  mod present;
-@@ -22,6 +23,7 @@ mod textures;
+@@ -22,6 +24,9 @@ mod textures;
  mod tiling;
  mod volumes;
  mod lines;
 +mod scale;
++#[path = "shaders/spirv.rs"]
++mod shaders;
  
  pub use images::{Surface, color_surface};
  pub use present::Presented;
-@@ -88,6 +90,11 @@ pub struct Renderer {
+@@ -74,6 +79,8 @@ pub struct Renderer {
+     images: HashMap<ImageKey, Image>,
+     by_cpu: std::collections::BTreeMap<u64, Vec<ImageKey>>,
+     samplers: HashMap<tic::Sampler, vk::Sampler>,
++    old_samplers: Vec<vk::Sampler>,
++    forced_anisotropy: u32,
+     shaders: HashMap<ShaderKey, Arc<ShaderModule>>,
+     pipelines: HashMap<PipelineKey, vk::Pipeline>,
+     layouts: HashMap<LayoutKey, (vk::DescriptorSetLayout, vk::PipelineLayout)>,
+@@ -88,6 +95,13 @@ pub struct Renderer {
      readback: Option<(vk::Buffer, vk::DeviceMemory, u64, *mut u8)>,
      readback_coherent: bool,
      anisotropy: bool,
 +    res_scale: u32,
++    shadow_scale: u32,
++    contact: contact::Contact,
 +    scale_hint: u32,
 +    full_readback: bool,
 +    scaled_views: std::collections::HashSet<vk::ImageView>,
@@ -5693,7 +6213,7 @@ index 98d04f4..51e4316 100644
      shader_writes: HashMap<u64, bool>,
      skip_noop: bool,
      depth_clamp: bool,
-@@ -153,6 +160,7 @@ pub struct RenderStats {
+@@ -153,6 +167,7 @@ pub struct RenderStats {
      pub batches: u64,
      pub waits: u64,
      pub resolves: u64,
@@ -5701,19 +6221,42 @@ index 98d04f4..51e4316 100644
      pub patches: u64,
      pub crop_images: u64,
      pub written_back: u64,
-@@ -183,6 +191,7 @@ impl Drop for Renderer {
+@@ -183,8 +198,10 @@ impl Drop for Renderer {
          self.save_pipeline_cache(true);
          unsafe {
              let d = &self.device;
 +            pacer::drain();
              let _ = d.device_wait_idle();
              d.destroy_pipeline_cache(self.pipeline_cache, None);
++            self.contact.destroy(&self.device);
              for p in self.pipelines.values().chain(self.compute_pipelines.values()) {
-@@ -470,6 +479,11 @@ impl Renderer {
+                 d.destroy_pipeline(*p, None);
+             }
+@@ -195,7 +212,7 @@ impl Drop for Renderer {
+             for s in self.shaders.values() {
+                 d.destroy_shader_module(s.module, None);
+             }
+-            for s in self.samplers.values() {
++            for s in self.samplers.values().chain(&self.old_samplers) {
+                 d.destroy_sampler(*s, None);
+             }
+             for img in self.images.values() {
+@@ -456,6 +473,8 @@ impl Renderer {
+             images: HashMap::default(),
+             by_cpu: std::collections::BTreeMap::new(),
+             samplers: HashMap::default(),
++            old_samplers: Vec::new(),
++            forced_anisotropy: crate::settings::ANISOTROPY.get() as u32,
+             shaders: HashMap::default(),
+             pipelines: HashMap::default(),
+             layouts: HashMap::default(),
+@@ -470,6 +489,13 @@ impl Renderer {
              readback: None,
              readback_coherent: true,
              anisotropy: supported.sampler_anisotropy == vk::TRUE,
 +            res_scale: scale::configured(),
++            shadow_scale: crate::settings::SHADOW_SCALE.get() as u32,
++            contact: Default::default(),
 +            scale_hint: 1,
 +            full_readback: false,
 +            scaled_views: Default::default(),
@@ -5721,7 +6264,7 @@ index 98d04f4..51e4316 100644
              shader_writes: HashMap::default(),
              skip_noop: crate::env_var!("KIRIKAE_KEEP_NOOP_DRAWS").is_none(),
              depth_clamp: supported.depth_clamp == vk::TRUE,
-@@ -527,4 +541,9 @@ impl Renderer {
+@@ -527,4 +553,9 @@ impl Renderer {
      fn at(&self, cpu: u64) -> &[ImageKey] {
          self.by_cpu.get(&cpu).map_or(&[], |v| v.as_slice())
      }
@@ -5733,10 +6276,10 @@ index 98d04f4..51e4316 100644
  }
 diff --git a/crates/rt/src/gpu/vulkan/pacer.rs b/crates/rt/src/gpu/vulkan/pacer.rs
 new file mode 100644
-index 0000000..667f758
+index 0000000..fcbd2b7
 --- /dev/null
 +++ b/crates/rt/src/gpu/vulkan/pacer.rs
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,211 @@
 +//! Showing finished frames on a steady beat.
 +//!
 +//! A frame is rendered into its swapchain image and submitted as soon as the
@@ -5750,7 +6293,7 @@ index 0000000..667f758
 +//! latency, so it is off for games that present every second blank or less.
 +
 +use std::collections::VecDeque;
-+use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 +use std::sync::{Condvar, Mutex, OnceLock};
 +use std::time::{Duration, Instant};
 +
@@ -5799,16 +6342,16 @@ index 0000000..667f758
 +static WAITING: Mutex<VecDeque<Item>> = Mutex::new(VecDeque::new());
 +static CHANGED: Condvar = Condvar::new();
 +static LAST: Mutex<Option<u64>> = Mutex::new(None);
++static RATE: AtomicU64 = AtomicU64::new(0);
 +static EPOCH: OnceLock<Instant> = OnceLock::new();
 +
-+/// The time vertical blanks (60 per second) are counted from.
++/// The time vertical blanks (`settings::BLANK_RATE` per second) are counted from.
 +pub fn epoch() -> Instant {
 +    *EPOCH.get_or_init(Instant::now)
 +}
 +
 +pub fn depth() -> usize {
-+    static V: OnceLock<usize> = OnceLock::new();
-+    *V.get_or_init(|| std::env::var("KIRIKAE_FRAME_QUEUE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(2))
++    crate::settings::FRAME_QUEUE.get() as usize
 +}
 +
 +/// Leaves a rendered frame for the next `frame` call.
@@ -5883,18 +6426,23 @@ index 0000000..667f758
 +fn wait_for_slot(interval: u64) {
 +    let epoch = epoch();
 +    let now = Instant::now();
-+    let current = (now.duration_since(epoch).as_nanos() * 60 / 1_000_000_000) as u64;
++    let rate = crate::settings::BLANK_RATE.get() as u64;
++    let current = (now.duration_since(epoch).as_nanos() * rate as u128 / 1_000_000_000) as u64;
 +    let mut last = LAST.lock().unwrap();
++    if RATE.swap(rate, Ordering::Relaxed) != rate {
++        // Slots of another rate mean nothing in this one.
++        *last = None;
++    }
 +    let (slot, wait) = next_slot(*last, current, interval);
 +    *last = Some(slot);
 +    drop(last);
 +    if wait {
-+        let blank = epoch + Duration::from_nanos(slot * 1_000_000_000 / 60);
++        let blank = epoch + Duration::from_nanos(slot * 1_000_000_000 / rate);
 +        std::thread::sleep(blank.saturating_duration_since(now));
 +    }
 +}
 +
-+/// The vertical blank (counted at 60 Hz) a frame belongs to, and whether to
++/// The vertical blank a frame belongs to, and whether to
 +/// wait for it. Frames keep a fixed schedule of one per `interval` blanks:
 +/// one that is early waits for its blank; one that is late keeps its slot,
 +/// so the following frames catch up without waiting and the average stays
@@ -5944,7 +6492,7 @@ index 0000000..667f758
 +    }
 +}
 diff --git a/crates/rt/src/gpu/vulkan/present.rs b/crates/rt/src/gpu/vulkan/present.rs
-index d6621bb..8a1eaf4 100644
+index d6621bb..8731b4e 100644
 --- a/crates/rt/src/gpu/vulkan/present.rs
 +++ b/crates/rt/src/gpu/vulkan/present.rs
 @@ -1,5 +1,7 @@
@@ -5955,7 +6503,38 @@ index d6621bb..8a1eaf4 100644
  use super::Renderer;
  use super::images::{ImageKey, aspect_of};
  use super::readback::decode_pixels;
-@@ -77,9 +79,16 @@ impl Renderer {
+@@ -56,6 +58,7 @@ impl Renderer {
+     }
+ 
+     pub(super) fn present_image(&mut self, key: ImageKey, width: u32, height: u32, flip_h: bool, flip_v: bool) -> Presented {
++        self.apply_settings();
+         let srgb = matches!(key.format, vk::Format::R8G8B8A8_SRGB | vk::Format::B8G8R8A8_SRGB | vk::Format::A8B8G8R8_SRGB_PACK32);
+         let dump = crate::env_var!("KIRIKAE_PRESENT_DUMP").filter(|_| self.stats.presents.is_multiple_of(60));
+         let readback = match (&dump, &self.swapchain) {
+@@ -67,7 +70,22 @@ impl Renderer {
+         };
+         let sc = self.swapchain.as_ref().unwrap();
+         let (target, extent, done) = (sc.images[index as usize], sc.extent, sc.done[index as usize]);
++        let rgba = matches!(sc.format, vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB);
+         self.begin();
++        let overlays: Vec<vk::BufferImageCopy> = crate::games::overlays(extent.width, extent.height)
++            .iter()
++            .filter(|o| o.width > 0 && o.height > 0 && o.x + o.width <= extent.width && o.y + o.height <= extent.height && o.pixels.len() == (o.width * o.height) as usize)
++            .filter_map(|o| {
++                let bytes: Vec<u8> = o.pixels.iter().flat_map(|p| if rgba { [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255] } else { [*p as u8, (p >> 8) as u8, (p >> 16) as u8, 255] }).collect();
++                Some(
++                    vk::BufferImageCopy::default()
++                        .buffer_offset(self.ring_copy(&bytes, 16)?)
++                        .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
++                        .image_offset(vk::Offset3D { x: o.x as i32, y: o.y as i32, z: 0 })
++                        .image_extent(vk::Extent3D { width: o.width, height: o.height, depth: 1 }),
++                )
++            })
++            .collect();
+         self.end_rendering();
+         self.barrier();
+         let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+@@ -77,9 +95,16 @@ impl Renderer {
              .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
              .image(target)
              .subresource_range(range)];
@@ -5965,7 +6544,7 @@ index d6621bb..8a1eaf4 100644
 +        let s = self.scale_of(key);
 +        let (w, h) = ((width.min(key.width) * s) as i32, (height.min(key.height) * s) as i32);
 +        // KIRIKAE_KEEP_ASPECT=1: fit the picture inside the window with black bars instead of stretching it.
-+        let keep = crate::env_var!("KIRIKAE_KEEP_ASPECT").is_some_and(|v| v != "0") && w > 0 && h > 0;
++        let keep = crate::settings::KEEP_ASPECT.on() && w > 0 && h > 0;
 +        let (ew, eh) = (extent.width as i64, extent.height as i64);
 +        let (bw, bh) = if !keep { (ew, eh) } else if ew * h as i64 > eh * w as i64 { (eh * w as i64 / h as i64, eh) } else { (ew, ew * h as i64 / w as i64) };
 +        let (bx, by) = (((ew - bw) / 2) as i32, ((eh - bh) / 2) as i32);
@@ -5975,7 +6554,7 @@ index d6621bb..8a1eaf4 100644
          let sub = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
          let region = [vk::ImageBlit::default()
              .src_subresource(sub)
-@@ -97,6 +106,12 @@ impl Renderer {
+@@ -97,7 +122,18 @@ impl Renderer {
          unsafe {
              let d = &self.device;
              d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &to_dst);
@@ -5986,9 +6565,15 @@ index d6621bb..8a1eaf4 100644
 +                d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &after, &[], &[]);
 +            }
              d.cmd_blit_image(self.cmd, source, vk::ImageLayout::GENERAL, target, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region, vk::Filter::LINEAR);
++            if !overlays.is_empty() {
++                let after = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
++                d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &after, &[], &[]);
++                d.cmd_copy_buffer_to_image(self.cmd, self.ring.buffer, target, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &overlays);
++            }
              if let Some(buffer) = readback {
                  let to_src = [vk::ImageMemoryBarrier::default()
-@@ -117,17 +132,9 @@ impl Renderer {
+                     .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+@@ -117,17 +153,9 @@ impl Renderer {
          self.submit_wait = Some(self.batches[self.current].acquired);
          self.submit_signal = Some(done);
          self.flush();
@@ -6009,7 +6594,7 @@ index d6621bb..8a1eaf4 100644
          let format = sc.format;
          self.stats.presents += 1;
          if let (Some(dir), Some(_)) = (dump, readback) {
-@@ -152,7 +159,19 @@ impl Renderer {
+@@ -152,7 +180,19 @@ impl Renderer {
              self.prepare_swapchain(srgb)?;
              let sc = self.swapchain.as_mut()?;
              let semaphore = self.batches[self.current].acquired;
@@ -6030,7 +6615,7 @@ index d6621bb..8a1eaf4 100644
                  Ok((index, suboptimal)) => {
                      sc.stale |= suboptimal;
                      return Some(index);
-@@ -206,7 +225,8 @@ impl Renderer {
+@@ -206,7 +246,8 @@ impl Renderer {
          if extent.width == 0 || extent.height == 0 {
              return None;
          }
@@ -6040,7 +6625,7 @@ index d6621bb..8a1eaf4 100644
          if !sc.stale && sc.extent == extent && sc.srgb == srgb {
              return Some(());
          }
-@@ -217,6 +237,7 @@ impl Renderer {
+@@ -217,6 +258,7 @@ impl Renderer {
              return None;
          }
          self.finish();
@@ -6048,18 +6633,18 @@ index d6621bb..8a1eaf4 100644
          unsafe { self.device.device_wait_idle().ok()? };
          let formats = unsafe { surface_fn.get_physical_device_surface_formats(self.physical, surface) }.ok()?;
          let wanted: &[vk::Format] = if srgb { &[vk::Format::B8G8R8A8_SRGB, vk::Format::R8G8B8A8_SRGB] } else { &[vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM] };
-@@ -230,7 +251,9 @@ impl Renderer {
+@@ -230,7 +272,9 @@ impl Renderer {
          let order: &[vk::PresentModeKHR] =
              if crate::env_var!("KIRIKAE_VSYNC").is_some() { &[vk::PresentModeKHR::FIFO] } else { &[vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::FIFO] };
          let mode = order.iter().copied().find(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO);
 -        let count = if caps.max_image_count > 0 { (caps.min_image_count + 1).min(caps.max_image_count) } else { caps.min_image_count + 1 };
-+        // One more for each frame that waits to be shown.
-+        let count = caps.min_image_count + 1 + pacer::depth() as u32;
++        // One more for each frame that may wait to be shown (`settings::FRAME_QUEUE` can change later).
++        let count = caps.min_image_count + 3;
 +        let count = if caps.max_image_count > 0 { count.min(caps.max_image_count) } else { count };
          let old = self.swapchain.as_ref().map_or(vk::SwapchainKHR::null(), |sc| sc.handle);
          let readable = crate::env_var!("KIRIKAE_PRESENT_DUMP").is_some() && caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
          let usage = if readable { vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC } else { vk::ImageUsageFlags::TRANSFER_DST };
-@@ -271,6 +294,7 @@ impl Renderer {
+@@ -271,6 +315,7 @@ impl Renderer {
  
      pub(super) fn drop_swapchain(&mut self, surface: bool) {
          let Some(sc) = self.swapchain.as_mut() else { return };
@@ -6144,10 +6729,10 @@ index 038ef74..db8bf5d 100644
                  let _ = std::fs::write(dir.join(name), &raw);
 diff --git a/crates/rt/src/gpu/vulkan/scale.rs b/crates/rt/src/gpu/vulkan/scale.rs
 new file mode 100644
-index 0000000..3943159
+index 0000000..74d94e8
 --- /dev/null
 +++ b/crates/rt/src/gpu/vulkan/scale.rs
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,231 @@
 +//! Resolution scaling (`KIRIKAE_RES_SCALE=N`, 1..=8): render targets the size of the screen, or an
 +//! exact fraction of it, are created N times larger on the host. Guest-visible sizes stay as the game set
 +//! them; viewports, scissors, clears, copies, uploads and readbacks convert at the edges.
@@ -6156,10 +6741,11 @@ index 0000000..3943159
 +
 +use super::images::{ImageKey, aspect_of};
 +use super::submit::Garbage;
++use super::textures::DERIVED;
 +use super::{Renderer, find_memory};
 +
 +pub(super) fn configured() -> u32 {
-+    crate::env_var!("KIRIKAE_RES_SCALE").and_then(|v| v.to_str()).and_then(|v| v.trim().parse().ok()).unwrap_or(1u32).clamp(1, 8)
++    crate::settings::RES_SCALE.get() as u32
 +}
 +
 +impl Renderer {
@@ -6178,6 +6764,79 @@ index 0000000..3943159
 +            let d = 1u32 << k;
 +            (sw / d).abs_diff(width) <= 1 && (sh / d).abs_diff(height) <= 1 && width >= 64
 +        })
++    }
++
++    /// Shadow maps: square 16-bit depth targets.
++    fn shadow_map(format: vk::Format, width: u32, height: u32) -> bool {
++        format == vk::Format::D16_UNORM && width == height && width >= 512 && width.is_power_of_two()
++    }
++
++    /// Host pixels per guest pixel a render target should have.
++    pub(super) fn wanted_scale(&self, format: vk::Format, width: u32, height: u32) -> u32 {
++        if Self::shadow_map(format, width, height) {
++            // Within what every desktop GPU can make.
++            return (1..=self.shadow_scale).rev().find(|s| width * s <= 8192).unwrap_or(1);
++        }
++        if self.scalable(width, height) { self.res_scale } else { 1 }
++    }
++
++    /// Follows settings changed since the last frame. Screen-sized render targets that exist already are made
++    /// again at the new scale with their contents, as the game may never clear or redraw some of them.
++    pub(super) fn apply_settings(&mut self) {
++        let aniso = crate::settings::ANISOTROPY.get() as u32;
++        if aniso != self.forced_anisotropy {
++            self.forced_anisotropy = aniso;
++            // Descriptors may still name the old samplers: they are kept until the end.
++            self.old_samplers.extend(self.samplers.drain().map(|(_, s)| s));
++            self.generation += 1;
++        }
++        let (scale, shadows) = (configured(), crate::settings::SHADOW_SCALE.get() as u32);
++        if (scale, shadows) == (self.res_scale, self.shadow_scale) {
++            return;
++        }
++        (self.res_scale, self.shadow_scale) = (scale, shadows);
++        let keys: Vec<(ImageKey, u32)> = self
++            .images
++            .iter()
++            .filter(|(k, i)| k.cpu & DERIVED == 0 && i.layers == 1 && i.levels == 1 && (i.scale > 1 || i.target))
++            .map(|(k, _)| (*k, self.wanted_scale(k.format, k.width, k.height)))
++            .collect();
++        for (key, scale) in keys {
++            self.rescale(key, scale);
++        }
++        eprintln!("kirikae: resolution scale {scale}, shadow scale {shadows}");
++    }
++
++    fn rescale(&mut self, key: ImageKey, scale: u32) {
++        let old = &self.images[&key];
++        if old.scale == scale {
++            return;
++        }
++        let (image, from) = (old.image, old.scale);
++        let state = (old.gpu_dirty, old.source, old.drawn, old.cleared, old.clear_streak, old.target);
++        self.begin();
++        self.end_rendering();
++        // The old image stays until the commands recorded now are done.
++        self.destroy_image(key);
++        self.scale_hint = scale;
++        let made = self.create_image(key, 1, 1).is_ok();
++        self.scale_hint = 1;
++        if !made {
++            return;
++        }
++        let new = self.images.get_mut(&key).unwrap();
++        (new.gpu_dirty, new.source, new.drawn, new.cleared, new.clear_streak, new.target) = state;
++        let target = new.image;
++        let sub = vk::ImageSubresourceLayers { aspect_mask: aspect_of(key.format), mip_level: 0, base_array_layer: 0, layer_count: 1 };
++        let corner = |s: u32| vk::Offset3D { x: (key.width * s) as i32, y: (key.height * s) as i32, z: 1 };
++        let region = [vk::ImageBlit::default()
++            .src_subresource(sub)
++            .src_offsets([vk::Offset3D::default(), corner(from)])
++            .dst_subresource(sub)
++            .dst_offsets([vk::Offset3D::default(), corner(scale)])];
++        self.barrier();
++        unsafe { self.device.cmd_blit_image(self.cmd, image, vk::ImageLayout::GENERAL, target, vk::ImageLayout::GENERAL, &region, Self::filter_for(key.format)) };
++        self.barrier();
 +    }
 +
 +    /// One temporary unscaled image of `format`, not tracked as guest memory; freed through the garbage list.
@@ -6305,6 +6964,399 @@ index 0000000..3943159
 +        }
 +    }
 +}
+diff --git a/crates/rt/src/gpu/vulkan/shaders/contact.frag b/crates/rt/src/gpu/vulkan/shaders/contact.frag
+new file mode 100644
+index 0000000..ae3a856
+--- /dev/null
++++ b/crates/rt/src/gpu/vulkan/shaders/contact.frag
+@@ -0,0 +1,48 @@
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++// How much of the space around a point of the scene is filled (0 = open), from the depth buffer.
++// Runs at the game's own resolution. Method: "Scalable Ambient Obscurance" style sum of height over distance.
++layout(std140, set = 0, binding = 0) uniform P {
++    vec4 proj;   // 1/P00, 1/P11, a, b with view depth = b / (depth - a)
++    vec4 size;   // width, height in guest pixels, host pixels per guest pixel, strength
++    vec4 reach;  // radius in game units, radius * P11 * height / 2, -, -
++};
++layout(set = 0, binding = 1) uniform texture2D depth;
++layout(location = 0) out vec4 result;
++
++vec3 at(ivec2 p) {
++    p = clamp(p, ivec2(0), ivec2(size.xy) - 1);
++    float w = proj.w / (texelFetch(depth, ivec2((vec2(p) + 0.5) * size.z), 0).x - proj.z);
++    vec2 ndc = (vec2(p) + 0.5) / size.xy * 2.0 - 1.0;
++    return vec3(ndc * proj.xy * w, w);
++}
++
++// The smaller of the two differences, so edges do not bend the surface direction.
++vec3 slope(vec3 c, vec3 l, vec3 r) {
++    return abs(r.z - c.z) < abs(c.z - l.z) ? r - c : c - l;
++}
++
++void main() {
++    ivec2 p = ivec2(gl_FragCoord.xy);
++    result = vec4(0.0);
++    if (texelFetch(depth, ivec2((vec2(p) + 0.5) * size.z), 0).x <= 0.0) return;
++    vec3 c = at(p);
++    vec3 n = normalize(cross(slope(c, at(p - ivec2(1, 0)), at(p + ivec2(1, 0))), slope(c, at(p - ivec2(0, 1)), at(p + ivec2(0, 1)))));
++    if (dot(n, c) > 0.0) n = -n;
++    float r2 = reach.x * reach.x;
++    float pixels = clamp(reach.y / c.z, 4.0, size.y * 0.12);
++    // 16 turns that repeat every 4x4 pixels; the blur afterwards averages them away.
++    const int order[16] = int[](0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5);
++    float turn = (float(order[(p.y & 3) * 4 + (p.x & 3)]) + 0.5) / 16.0;
++    const int N = 14;
++    float sum = 0.0;
++    for (int i = 0; i < N; i++) {
++        float t = (float(i) + turn) / float(N);
++        float angle = 6.2831853 * (t * 5.0 + turn);
++        vec3 v = at(p + ivec2(round(vec2(cos(angle), sin(angle)) * pixels * t))) - c;
++        float vv = dot(v, v);
++        float f = max(r2 - vv, 0.0) / r2;
++        sum += f * f * max(dot(v, n) - 0.0006 * c.z, 0.0) / (sqrt(vv) + 0.02);
++    }
++    result = vec4(clamp(sum / float(N) * 7.0, 0.0, 1.0));
++}
+diff --git a/crates/rt/src/gpu/vulkan/shaders/contact.vert b/crates/rt/src/gpu/vulkan/shaders/contact.vert
+new file mode 100644
+index 0000000..0c3e23b
+--- /dev/null
++++ b/crates/rt/src/gpu/vulkan/shaders/contact.vert
+@@ -0,0 +1,5 @@
++#version 450
++// One triangle over the whole target.
++void main() {
++    gl_Position = vec4(float(gl_VertexIndex & 1) * 4.0 - 1.0, float(gl_VertexIndex >> 1) * 4.0 - 1.0, 0.0, 1.0);
++}
+diff --git a/crates/rt/src/gpu/vulkan/shaders/contact_apply.frag b/crates/rt/src/gpu/vulkan/shaders/contact_apply.frag
+new file mode 100644
+index 0000000..5682bff
+--- /dev/null
++++ b/crates/rt/src/gpu/vulkan/shaders/contact_apply.frag
+@@ -0,0 +1,32 @@
++#version 450
++#extension GL_EXT_samplerless_texture_functions : require
++// Smooths `contact.frag` over 4x4 pixels of the same surface and darkens the scene with it (multiply blending).
++layout(std140, set = 0, binding = 0) uniform P { vec4 proj; vec4 size; vec4 reach; };
++layout(set = 0, binding = 1) uniform texture2D depth;
++layout(set = 0, binding = 2) uniform texture2D filled;
++layout(location = 0) out vec4 result;
++
++float far(ivec2 p) {
++    return proj.w / (texelFetch(depth, ivec2((vec2(p) + 0.5) * size.z), 0).x - proj.z);
++}
++
++void main() {
++    float d = texelFetch(depth, ivec2(gl_FragCoord.xy), 0).x;
++    result = vec4(1.0);
++    if (d <= 0.0) return;
++    float w = proj.w / (d - proj.z);
++    vec2 q = gl_FragCoord.xy / size.z - 2.0;
++    ivec2 base = ivec2(floor(q));
++    vec2 part = q - vec2(base);
++    float sum = 0.0, all = 0.0001;
++    for (int y = 0; y < 5; y++) for (int x = 0; x < 5; x++) {
++        ivec2 p = clamp(base + ivec2(x, y), ivec2(0), ivec2(size.xy) - 1);
++        // A 4 pixel wide box, its border cells weighted by how much of them it covers.
++        float cover = (x == 0 ? 1.0 - part.x : x == 4 ? part.x : 1.0) * (y == 0 ? 1.0 - part.y : y == 4 ? part.y : 1.0);
++        float k = cover * max(0.0, 1.0 - abs(far(p) - w) * 6.0);
++        sum += k * texelFetch(filled, p, 0).x;
++        all += k;
++    }
++    float dark = sum / all * size.w;
++    result = vec4(1.0 - dark * vec3(0.95, 0.88, 0.8), 1.0);
++}
+diff --git a/crates/rt/src/gpu/vulkan/shaders/make.py b/crates/rt/src/gpu/vulkan/shaders/make.py
+new file mode 100644
+index 0000000..03246c1
+--- /dev/null
++++ b/crates/rt/src/gpu/vulkan/shaders/make.py
+@@ -0,0 +1,13 @@
++"""Compiles the runtime's own shaders to `spirv.rs` (needs glslangValidator): python make.py"""
++import pathlib, struct, subprocess, sys
++here = pathlib.Path(__file__).parent
++tool = sys.argv[1:] or ["glslangValidator"]
++out = "// Made by make.py from the files next to it.\n"
++for f in ("contact.vert", "contact.frag", "contact_apply.frag"):
++    subprocess.run([*tool, "-V", "--target-env", "vulkan1.1", "-g0", f, "-o", "out.spv"], cwd=here, check=True)
++    b = (here / "out.spv").read_bytes()
++    (here / "out.spv").unlink()
++    w = struct.unpack(f"<{len(b) // 4}I", b)
++    out += f"\npub const {f.replace('.', '_').upper()}: &[u32] = &[\n"
++    out += "".join("    " + " ".join(f"{x:#x}," for x in w[i:i + 12]) + "\n" for i in range(0, len(w), 12)) + "];\n"
++(here / "spirv.rs").write_bytes(out.encode())
+diff --git a/crates/rt/src/gpu/vulkan/shaders/spirv.rs b/crates/rt/src/gpu/vulkan/shaders/spirv.rs
+new file mode 100644
+index 0000000..d6fd89f
+--- /dev/null
++++ b/crates/rt/src/gpu/vulkan/shaders/spirv.rs
+@@ -0,0 +1,265 @@
++// Made by make.py from the files next to it.
++
++pub const CONTACT_VERT: &[u32] = &[
++    0x7230203, 0x10300, 0x8000b, 0x23, 0x0, 0x20011, 0x1, 0x6000b, 0x1, 0x4c534c47, 0x6474732e, 0x3035342e,
++    0x0, 0x3000e, 0x0, 0x1, 0x7000f, 0x0, 0x4, 0x6e69616d, 0x0, 0xd, 0x11, 0x30047,
++    0xb, 0x2, 0x50048, 0xb, 0x0, 0xb, 0x0, 0x50048, 0xb, 0x1, 0xb, 0x1,
++    0x50048, 0xb, 0x2, 0xb, 0x3, 0x50048, 0xb, 0x3, 0xb, 0x4, 0x40047, 0x11,
++    0xb, 0x2a, 0x20013, 0x2, 0x30021, 0x3, 0x2, 0x30016, 0x6, 0x20, 0x40017, 0x7,
++    0x6, 0x4, 0x40015, 0x8, 0x20, 0x0, 0x4002b, 0x8, 0x9, 0x1, 0x4001c, 0xa,
++    0x6, 0x9, 0x6001e, 0xb, 0x7, 0x6, 0xa, 0xa, 0x40020, 0xc, 0x3, 0xb,
++    0x4003b, 0xc, 0xd, 0x3, 0x40015, 0xe, 0x20, 0x1, 0x4002b, 0xe, 0xf, 0x0,
++    0x40020, 0x10, 0x1, 0xe, 0x4003b, 0x10, 0x11, 0x1, 0x4002b, 0xe, 0x13, 0x1,
++    0x4002b, 0x6, 0x16, 0x40800000, 0x4002b, 0x6, 0x18, 0x3f800000, 0x4002b, 0x6, 0x1f, 0x0,
++    0x40020, 0x21, 0x3, 0x7, 0x50036, 0x2, 0x4, 0x0, 0x3, 0x200f8, 0x5, 0x4003d,
++    0xe, 0x12, 0x11, 0x500c7, 0xe, 0x14, 0x12, 0x13, 0x4006f, 0x6, 0x15, 0x14,
++    0x50085, 0x6, 0x17, 0x15, 0x16, 0x50083, 0x6, 0x19, 0x17, 0x18, 0x4003d, 0xe,
++    0x1a, 0x11, 0x500c3, 0xe, 0x1b, 0x1a, 0x13, 0x4006f, 0x6, 0x1c, 0x1b, 0x50085,
++    0x6, 0x1d, 0x1c, 0x16, 0x50083, 0x6, 0x1e, 0x1d, 0x18, 0x70050, 0x7, 0x20,
++    0x19, 0x1e, 0x1f, 0x18, 0x50041, 0x21, 0x22, 0xd, 0xf, 0x3003e, 0x22, 0x20,
++    0x100fd, 0x10038,
++];
++
++pub const CONTACT_FRAG: &[u32] = &[
++    0x7230203, 0x10300, 0x8000b, 0x145, 0x0, 0x20011, 0x1, 0x6000b, 0x1, 0x4c534c47, 0x6474732e, 0x3035342e,
++    0x0, 0x3000e, 0x0, 0x1, 0x7000f, 0x4, 0x4, 0x6e69616d, 0x0, 0x7c, 0x81, 0x30010,
++    0x4, 0x7, 0x30047, 0x1a, 0x2, 0x50048, 0x1a, 0x0, 0x23, 0x0, 0x50048, 0x1a,
++    0x1, 0x23, 0x10, 0x50048, 0x1a, 0x2, 0x23, 0x20, 0x40047, 0x1c, 0x21, 0x0,
++    0x40047, 0x1c, 0x22, 0x0, 0x40047, 0x30, 0x21, 0x1, 0x40047, 0x30, 0x22, 0x0,
++    0x40047, 0x7c, 0xb, 0xf, 0x40047, 0x81, 0x1e, 0x0, 0x20013, 0x2, 0x30021, 0x3,
++    0x2, 0x40015, 0x6, 0x20, 0x1, 0x40017, 0x7, 0x6, 0x2, 0x40020, 0x8, 0x7,
++    0x7, 0x30016, 0x9, 0x20, 0x40017, 0xa, 0x9, 0x3, 0x40021, 0xb, 0xa, 0x8,
++    0x40020, 0xf, 0x7, 0xa, 0x60021, 0x10, 0xa, 0xf, 0xf, 0xf, 0x4002b, 0x6,
++    0x17, 0x0, 0x5002c, 0x7, 0x18, 0x17, 0x17, 0x40017, 0x19, 0x9, 0x4, 0x5001e,
++    0x1a, 0x19, 0x19, 0x19, 0x40020, 0x1b, 0x2, 0x1a, 0x4003b, 0x1b, 0x1c, 0x2,
++    0x4002b, 0x6, 0x1d, 0x1, 0x40017, 0x1e, 0x9, 0x2, 0x40020, 0x1f, 0x2, 0x19,
++    0x40020, 0x27, 0x7, 0x9, 0x40015, 0x29, 0x20, 0x0, 0x4002b, 0x29, 0x2a, 0x3,
++    0x40020, 0x2b, 0x2, 0x9, 0x90019, 0x2e, 0x9, 0x1, 0x0, 0x0, 0x0, 0x1,
++    0x0, 0x40020, 0x2f, 0x0, 0x2e, 0x4003b, 0x2f, 0x30, 0x0, 0x4002b, 0x9, 0x34,
++    0x3f000000, 0x4002b, 0x29, 0x37, 0x2, 0x4002b, 0x29, 0x3d, 0x0, 0x40020, 0x43, 0x7,
++    0x1e, 0x4002b, 0x9, 0x4d, 0x40000000, 0x4002b, 0x9, 0x4f, 0x3f800000, 0x20014, 0x6b, 0x40020,
++    0x7b, 0x1, 0x19, 0x4003b, 0x7b, 0x7c, 0x1, 0x40020, 0x80, 0x3, 0x19, 0x4003b,
++    0x80, 0x81, 0x3, 0x4002b, 0x9, 0x82, 0x0, 0x7002c, 0x19, 0x83, 0x82, 0x82,
++    0x82, 0x82, 0x5002c, 0x7, 0x99, 0x1d, 0x17, 0x5002c, 0x7, 0xa7, 0x17, 0x1d,
++    0x4002b, 0x6, 0xbf, 0x2, 0x4002b, 0x29, 0xc6, 0x1, 0x4002b, 0x9, 0xcc, 0x40800000,
++    0x4002b, 0x9, 0xcf, 0x3df5c28f, 0x4002b, 0x29, 0xd3, 0x10, 0x4001c, 0xd4, 0x6, 0xd3,
++    0x4002b, 0x6, 0xd5, 0x8, 0x4002b, 0x6, 0xd6, 0xa, 0x4002b, 0x6, 0xd7, 0xc,
++    0x4002b, 0x6, 0xd8, 0x4, 0x4002b, 0x6, 0xd9, 0xe, 0x4002b, 0x6, 0xda, 0x6,
++    0x4002b, 0x6, 0xdb, 0x3, 0x4002b, 0x6, 0xdc, 0xb, 0x4002b, 0x6, 0xdd, 0x9,
++    0x4002b, 0x6, 0xde, 0xf, 0x4002b, 0x6, 0xdf, 0x7, 0x4002b, 0x6, 0xe0, 0xd,
++    0x4002b, 0x6, 0xe1, 0x5, 0x13002c, 0xd4, 0xe2, 0x17, 0xd5, 0xbf, 0xd6, 0xd7,
++    0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0x1d, 0xdd, 0xde, 0xdf, 0xe0, 0xe1, 0x40020,
++    0xe3, 0x7, 0x6, 0x40020, 0xec, 0x7, 0xd4, 0x4002b, 0x9, 0xf2, 0x41800000, 0x4002b,
++    0x9, 0x102, 0x41600000, 0x4002b, 0x9, 0x105, 0x40c90fdb, 0x4002b, 0x9, 0x107, 0x40a00000, 0x4002b,
++    0x9, 0x12f, 0x3a1d4952, 0x4002b, 0x9, 0x138, 0x3ca3d70a, 0x4002b, 0x9, 0x141, 0x40e00000, 0x50036,
++    0x2, 0x4, 0x0, 0x3, 0x200f8, 0x5, 0x4003b, 0x8, 0x7a, 0x7, 0x4003b, 0xf,
++    0x93, 0x7, 0x4003b, 0x8, 0x94, 0x7, 0x4003b, 0xf, 0x97, 0x7, 0x4003b, 0x8,
++    0x9b, 0x7, 0x4003b, 0x8, 0x9f, 0x7, 0x4003b, 0xf, 0xa1, 0x7, 0x4003b, 0xf,
++    0xa3, 0x7, 0x4003b, 0xf, 0xa4, 0x7, 0x4003b, 0x8, 0xa9, 0x7, 0x4003b, 0x8,
++    0xad, 0x7, 0x4003b, 0xf, 0xaf, 0x7, 0x4003b, 0xf, 0xb1, 0x7, 0x4003b, 0xf,
++    0xb2, 0x7, 0x4003b, 0x27, 0xbe, 0x7, 0x4003b, 0x27, 0xc5, 0x7, 0x4003b, 0x27,
++    0xd2, 0x7, 0x4003b, 0xec, 0xed, 0x7, 0x4003b, 0x27, 0xf4, 0x7, 0x4003b, 0xe3,
++    0xf5, 0x7, 0x4003b, 0x27, 0xfd, 0x7, 0x4003b, 0x27, 0x104, 0x7, 0x4003b, 0xf,
++    0x10c, 0x7, 0x4003b, 0x8, 0x11a, 0x7, 0x4003b, 0x27, 0x11e, 0x7, 0x4003b, 0x27,
++    0x122, 0x7, 0x4003d, 0x19, 0x7d, 0x7c, 0x7004f, 0x1e, 0x7e, 0x7d, 0x7d, 0x0,
++    0x1, 0x4006e, 0x7, 0x7f, 0x7e, 0x3003e, 0x7a, 0x7f, 0x3003e, 0x81, 0x83, 0x4003d,
++    0x2e, 0x84, 0x30, 0x4003d, 0x7, 0x85, 0x7a, 0x4006f, 0x1e, 0x86, 0x85, 0x50050,
++    0x1e, 0x87, 0x34, 0x34, 0x50081, 0x1e, 0x88, 0x86, 0x87, 0x60041, 0x2b, 0x89,
++    0x1c, 0x1d, 0x37, 0x4003d, 0x9, 0x8a, 0x89, 0x5008e, 0x1e, 0x8b, 0x88, 0x8a,
++    0x4006e, 0x7, 0x8c, 0x8b, 0x7005f, 0x19, 0x8d, 0x84, 0x8c, 0x2, 0x17, 0x50051,
++    0x9, 0x8e, 0x8d, 0x0, 0x500bc, 0x6b, 0x8f, 0x8e, 0x82, 0x300f7, 0x91, 0x0,
++    0x400fa, 0x8f, 0x90, 0x91, 0x200f8, 0x90, 0x100fd, 0x200f8, 0x91, 0x4003d, 0x7, 0x95,
++    0x7a, 0x3003e, 0x94, 0x95, 0x50039, 0xa, 0x96, 0xd, 0x94, 0x3003e, 0x93, 0x96,
++    0x4003d, 0x7, 0x98, 0x7a, 0x50082, 0x7, 0x9a, 0x98, 0x99, 0x3003e, 0x9b, 0x9a,
++    0x50039, 0xa, 0x9c, 0xd, 0x9b, 0x4003d, 0x7, 0x9d, 0x7a, 0x50080, 0x7, 0x9e,
++    0x9d, 0x99, 0x3003e, 0x9f, 0x9e, 0x50039, 0xa, 0xa0, 0xd, 0x9f, 0x4003d, 0xa,
++    0xa2, 0x93, 0x3003e, 0xa1, 0xa2, 0x3003e, 0xa3, 0x9c, 0x3003e, 0xa4, 0xa0, 0x70039,
++    0xa, 0xa5, 0x14, 0xa1, 0xa3, 0xa4, 0x4003d, 0x7, 0xa6, 0x7a, 0x50082, 0x7,
++    0xa8, 0xa6, 0xa7, 0x3003e, 0xa9, 0xa8, 0x50039, 0xa, 0xaa, 0xd, 0xa9, 0x4003d,
++    0x7, 0xab, 0x7a, 0x50080, 0x7, 0xac, 0xab, 0xa7, 0x3003e, 0xad, 0xac, 0x50039,
++    0xa, 0xae, 0xd, 0xad, 0x4003d, 0xa, 0xb0, 0x93, 0x3003e, 0xaf, 0xb0, 0x3003e,
++    0xb1, 0xaa, 0x3003e, 0xb2, 0xae, 0x70039, 0xa, 0xb3, 0x14, 0xaf, 0xb1, 0xb2,
++    0x7000c, 0xa, 0xb4, 0x1, 0x44, 0xa5, 0xb3, 0x6000c, 0xa, 0xb5, 0x1, 0x45,
++    0xb4, 0x3003e, 0x97, 0xb5, 0x4003d, 0xa, 0xb6, 0x97, 0x4003d, 0xa, 0xb7, 0x93,
++    0x50094, 0x9, 0xb8, 0xb6, 0xb7, 0x500ba, 0x6b, 0xb9, 0xb8, 0x82, 0x300f7, 0xbb,
++    0x0, 0x400fa, 0xb9, 0xba, 0xbb, 0x200f8, 0xba, 0x4003d, 0xa, 0xbc, 0x97, 0x4007f,
++    0xa, 0xbd, 0xbc, 0x3003e, 0x97, 0xbd, 0x200f9, 0xbb, 0x200f8, 0xbb, 0x60041, 0x2b,
++    0xc0, 0x1c, 0xbf, 0x3d, 0x4003d, 0x9, 0xc1, 0xc0, 0x60041, 0x2b, 0xc2, 0x1c,
++    0xbf, 0x3d, 0x4003d, 0x9, 0xc3, 0xc2, 0x50085, 0x9, 0xc4, 0xc1, 0xc3, 0x3003e,
++    0xbe, 0xc4, 0x60041, 0x2b, 0xc7, 0x1c, 0xbf, 0xc6, 0x4003d, 0x9, 0xc8, 0xc7,
++    0x50041, 0x27, 0xc9, 0x93, 0x37, 0x4003d, 0x9, 0xca, 0xc9, 0x50088, 0x9, 0xcb,
++    0xc8, 0xca, 0x60041, 0x2b, 0xcd, 0x1c, 0x1d, 0xc6, 0x4003d, 0x9, 0xce, 0xcd,
++    0x50085, 0x9, 0xd0, 0xce, 0xcf, 0x8000c, 0x9, 0xd1, 0x1, 0x2b, 0xcb, 0xcc,
++    0xd0, 0x3003e, 0xc5, 0xd1, 0x50041, 0xe3, 0xe4, 0x7a, 0xc6, 0x4003d, 0x6, 0xe5,
++    0xe4, 0x500c7, 0x6, 0xe6, 0xe5, 0xdb, 0x50084, 0x6, 0xe7, 0xe6, 0xd8, 0x50041,
++    0xe3, 0xe8, 0x7a, 0x3d, 0x4003d, 0x6, 0xe9, 0xe8, 0x500c7, 0x6, 0xea, 0xe9,
++    0xdb, 0x50080, 0x6, 0xeb, 0xe7, 0xea, 0x3003e, 0xed, 0xe2, 0x50041, 0xe3, 0xee,
++    0xed, 0xeb, 0x4003d, 0x6, 0xef, 0xee, 0x4006f, 0x9, 0xf0, 0xef, 0x50081, 0x9,
++    0xf1, 0xf0, 0x34, 0x50088, 0x9, 0xf3, 0xf1, 0xf2, 0x3003e, 0xd2, 0xf3, 0x3003e,
++    0xf4, 0x82, 0x3003e, 0xf5, 0x17, 0x200f9, 0xf6, 0x200f8, 0xf6, 0x400f6, 0xf8, 0xf9,
++    0x0, 0x200f9, 0xfa, 0x200f8, 0xfa, 0x4003d, 0x6, 0xfb, 0xf5, 0x500b1, 0x6b, 0xfc,
++    0xfb, 0xd9, 0x400fa, 0xfc, 0xf7, 0xf8, 0x200f8, 0xf7, 0x4003d, 0x6, 0xfe, 0xf5,
++    0x4006f, 0x9, 0xff, 0xfe, 0x4003d, 0x9, 0x100, 0xd2, 0x50081, 0x9, 0x101, 0xff,
++    0x100, 0x50088, 0x9, 0x103, 0x101, 0x102, 0x3003e, 0xfd, 0x103, 0x4003d, 0x9, 0x106,
++    0xfd, 0x50085, 0x9, 0x108, 0x106, 0x107, 0x4003d, 0x9, 0x109, 0xd2, 0x50081, 0x9,
++    0x10a, 0x108, 0x109, 0x50085, 0x9, 0x10b, 0x105, 0x10a, 0x3003e, 0x104, 0x10b, 0x4003d,
++    0x7, 0x10d, 0x7a, 0x4003d, 0x9, 0x10e, 0x104, 0x6000c, 0x9, 0x10f, 0x1, 0xe,
++    0x10e, 0x4003d, 0x9, 0x110, 0x104, 0x6000c, 0x9, 0x111, 0x1, 0xd, 0x110, 0x50050,
++    0x1e, 0x112, 0x10f, 0x111, 0x4003d, 0x9, 0x113, 0xc5, 0x5008e, 0x1e, 0x114, 0x112,
++    0x113, 0x4003d, 0x9, 0x115, 0xfd, 0x5008e, 0x1e, 0x116, 0x114, 0x115, 0x6000c, 0x1e,
++    0x117, 0x1, 0x1, 0x116, 0x4006e, 0x7, 0x118, 0x117, 0x50080, 0x7, 0x119, 0x10d,
++    0x118, 0x3003e, 0x11a, 0x119, 0x50039, 0xa, 0x11b, 0xd, 0x11a, 0x4003d, 0xa, 0x11c,
++    0x93, 0x50083, 0xa, 0x11d, 0x11b, 0x11c, 0x3003e, 0x10c, 0x11d, 0x4003d, 0xa, 0x11f,
++    0x10c, 0x4003d, 0xa, 0x120, 0x10c, 0x50094, 0x9, 0x121, 0x11f, 0x120, 0x3003e, 0x11e,
++    0x121, 0x4003d, 0x9, 0x123, 0xbe, 0x4003d, 0x9, 0x124, 0x11e, 0x50083, 0x9, 0x125,
++    0x123, 0x124, 0x7000c, 0x9, 0x126, 0x1, 0x28, 0x125, 0x82, 0x4003d, 0x9, 0x127,
++    0xbe, 0x50088, 0x9, 0x128, 0x126, 0x127, 0x3003e, 0x122, 0x128, 0x4003d, 0x9, 0x129,
++    0x122, 0x4003d, 0x9, 0x12a, 0x122, 0x50085, 0x9, 0x12b, 0x129, 0x12a, 0x4003d, 0xa,
++    0x12c, 0x10c, 0x4003d, 0xa, 0x12d, 0x97, 0x50094, 0x9, 0x12e, 0x12c, 0x12d, 0x50041,
++    0x27, 0x130, 0x93, 0x37, 0x4003d, 0x9, 0x131, 0x130, 0x50085, 0x9, 0x132, 0x12f,
++    0x131, 0x50083, 0x9, 0x133, 0x12e, 0x132, 0x7000c, 0x9, 0x134, 0x1, 0x28, 0x133,
++    0x82, 0x50085, 0x9, 0x135, 0x12b, 0x134, 0x4003d, 0x9, 0x136, 0x11e, 0x6000c, 0x9,
++    0x137, 0x1, 0x1f, 0x136, 0x50081, 0x9, 0x139, 0x137, 0x138, 0x50088, 0x9, 0x13a,
++    0x135, 0x139, 0x4003d, 0x9, 0x13b, 0xf4, 0x50081, 0x9, 0x13c, 0x13b, 0x13a, 0x3003e,
++    0xf4, 0x13c, 0x200f9, 0xf9, 0x200f8, 0xf9, 0x4003d, 0x6, 0x13d, 0xf5, 0x50080, 0x6,
++    0x13e, 0x13d, 0x1d, 0x3003e, 0xf5, 0x13e, 0x200f9, 0xf6, 0x200f8, 0xf8, 0x4003d, 0x9,
++    0x13f, 0xf4, 0x50088, 0x9, 0x140, 0x13f, 0x102, 0x50085, 0x9, 0x142, 0x140, 0x141,
++    0x8000c, 0x9, 0x143, 0x1, 0x2b, 0x142, 0x82, 0x4f, 0x70050, 0x19, 0x144, 0x143,
++    0x143, 0x143, 0x143, 0x3003e, 0x81, 0x144, 0x100fd, 0x10038, 0x50036, 0xa, 0xd, 0x0,
++    0xb, 0x30037, 0x8, 0xc, 0x200f8, 0xe, 0x4003b, 0x27, 0x28, 0x7, 0x4003b, 0x43,
++    0x44, 0x7, 0x4003d, 0x7, 0x16, 0xc, 0x50041, 0x1f, 0x20, 0x1c, 0x1d, 0x4003d,
++    0x19, 0x21, 0x20, 0x7004f, 0x1e, 0x22, 0x21, 0x21, 0x0, 0x1, 0x4006e, 0x7,
++    0x23, 0x22, 0x50050, 0x7, 0x24, 0x1d, 0x1d, 0x50082, 0x7, 0x25, 0x23, 0x24,
++    0x8000c, 0x7, 0x26, 0x1, 0x2d, 0x16, 0x18, 0x25, 0x3003e, 0xc, 0x26, 0x60041,
++    0x2b, 0x2c, 0x1c, 0x17, 0x2a, 0x4003d, 0x9, 0x2d, 0x2c, 0x4003d, 0x2e, 0x31,
++    0x30, 0x4003d, 0x7, 0x32, 0xc, 0x4006f, 0x1e, 0x33, 0x32, 0x50050, 0x1e, 0x35,
++    0x34, 0x34, 0x50081, 0x1e, 0x36, 0x33, 0x35, 0x60041, 0x2b, 0x38, 0x1c, 0x1d,
++    0x37, 0x4003d, 0x9, 0x39, 0x38, 0x5008e, 0x1e, 0x3a, 0x36, 0x39, 0x4006e, 0x7,
++    0x3b, 0x3a, 0x7005f, 0x19, 0x3c, 0x31, 0x3b, 0x2, 0x17, 0x50051, 0x9, 0x3e,
++    0x3c, 0x0, 0x60041, 0x2b, 0x3f, 0x1c, 0x17, 0x37, 0x4003d, 0x9, 0x40, 0x3f,
++    0x50083, 0x9, 0x41, 0x3e, 0x40, 0x50088, 0x9, 0x42, 0x2d, 0x41, 0x3003e, 0x28,
++    0x42, 0x4003d, 0x7, 0x45, 0xc, 0x4006f, 0x1e, 0x46, 0x45, 0x50050, 0x1e, 0x47,
++    0x34, 0x34, 0x50081, 0x1e, 0x48, 0x46, 0x47, 0x50041, 0x1f, 0x49, 0x1c, 0x1d,
++    0x4003d, 0x19, 0x4a, 0x49, 0x7004f, 0x1e, 0x4b, 0x4a, 0x4a, 0x0, 0x1, 0x50088,
++    0x1e, 0x4c, 0x48, 0x4b, 0x5008e, 0x1e, 0x4e, 0x4c, 0x4d, 0x50050, 0x1e, 0x50,
++    0x4f, 0x4f, 0x50083, 0x1e, 0x51, 0x4e, 0x50, 0x3003e, 0x44, 0x51, 0x4003d, 0x1e,
++    0x52, 0x44, 0x50041, 0x1f, 0x53, 0x1c, 0x17, 0x4003d, 0x19, 0x54, 0x53, 0x7004f,
++    0x1e, 0x55, 0x54, 0x54, 0x0, 0x1, 0x50085, 0x1e, 0x56, 0x52, 0x55, 0x4003d,
++    0x9, 0x57, 0x28, 0x5008e, 0x1e, 0x58, 0x56, 0x57, 0x4003d, 0x9, 0x59, 0x28,
++    0x50051, 0x9, 0x5a, 0x58, 0x0, 0x50051, 0x9, 0x5b, 0x58, 0x1, 0x60050, 0xa,
++    0x5c, 0x5a, 0x5b, 0x59, 0x200fe, 0x5c, 0x10038, 0x50036, 0xa, 0x14, 0x0, 0x10,
++    0x30037, 0xf, 0x11, 0x30037, 0xf, 0x12, 0x30037, 0xf, 0x13, 0x200f8, 0x15, 0x4003b,
++    0xf, 0x6d, 0x7, 0x50041, 0x27, 0x5f, 0x13, 0x37, 0x4003d, 0x9, 0x60, 0x5f,
++    0x50041, 0x27, 0x61, 0x11, 0x37, 0x4003d, 0x9, 0x62, 0x61, 0x50083, 0x9, 0x63,
++    0x60, 0x62, 0x6000c, 0x9, 0x64, 0x1, 0x4, 0x63, 0x50041, 0x27, 0x65, 0x11,
++    0x37, 0x4003d, 0x9, 0x66, 0x65, 0x50041, 0x27, 0x67, 0x12, 0x37, 0x4003d, 0x9,
++    0x68, 0x67, 0x50083, 0x9, 0x69, 0x66, 0x68, 0x6000c, 0x9, 0x6a, 0x1, 0x4,
++    0x69, 0x500b8, 0x6b, 0x6c, 0x64, 0x6a, 0x300f7, 0x6f, 0x0, 0x400fa, 0x6c, 0x6e,
++    0x73, 0x200f8, 0x6e, 0x4003d, 0xa, 0x70, 0x13, 0x4003d, 0xa, 0x71, 0x11, 0x50083,
++    0xa, 0x72, 0x70, 0x71, 0x3003e, 0x6d, 0x72, 0x200f9, 0x6f, 0x200f8, 0x73, 0x4003d,
++    0xa, 0x74, 0x11, 0x4003d, 0xa, 0x75, 0x12, 0x50083, 0xa, 0x76, 0x74, 0x75,
++    0x3003e, 0x6d, 0x76, 0x200f9, 0x6f, 0x200f8, 0x6f, 0x4003d, 0xa, 0x77, 0x6d, 0x200fe,
++    0x77, 0x10038,
++];
++
++pub const CONTACT_APPLY_FRAG: &[u32] = &[
++    0x7230203, 0x10300, 0x8000b, 0xe1, 0x0, 0x20011, 0x1, 0x6000b, 0x1, 0x4c534c47, 0x6474732e, 0x3035342e,
++    0x0, 0x3000e, 0x0, 0x1, 0x7000f, 0x4, 0x4, 0x6e69616d, 0x0, 0x35, 0x3c, 0x30010,
++    0x4, 0x7, 0x30047, 0xf, 0x2, 0x50048, 0xf, 0x0, 0x23, 0x0, 0x50048, 0xf,
++    0x1, 0x23, 0x10, 0x50048, 0xf, 0x2, 0x23, 0x20, 0x40047, 0x11, 0x21, 0x0,
++    0x40047, 0x11, 0x22, 0x0, 0x40047, 0x1a, 0x21, 0x1, 0x40047, 0x1a, 0x22, 0x0,
++    0x40047, 0x35, 0xb, 0xf, 0x40047, 0x3c, 0x1e, 0x0, 0x40047, 0xbe, 0x21, 0x2,
++    0x40047, 0xbe, 0x22, 0x0, 0x20013, 0x2, 0x30021, 0x3, 0x2, 0x40015, 0x6, 0x20,
++    0x1, 0x40017, 0x7, 0x6, 0x2, 0x40020, 0x8, 0x7, 0x7, 0x30016, 0x9, 0x20,
++    0x40021, 0xa, 0x9, 0x8, 0x40017, 0xe, 0x9, 0x4, 0x5001e, 0xf, 0xe, 0xe,
++    0xe, 0x40020, 0x10, 0x2, 0xf, 0x4003b, 0x10, 0x11, 0x2, 0x4002b, 0x6, 0x12,
++    0x0, 0x40015, 0x13, 0x20, 0x0, 0x4002b, 0x13, 0x14, 0x3, 0x40020, 0x15, 0x2,
++    0x9, 0x90019, 0x18, 0x9, 0x1, 0x0, 0x0, 0x0, 0x1, 0x0, 0x40020, 0x19,
++    0x0, 0x18, 0x4003b, 0x19, 0x1a, 0x0, 0x40017, 0x1d, 0x9, 0x2, 0x4002b, 0x9,
++    0x1f, 0x3f000000, 0x4002b, 0x6, 0x22, 0x1, 0x4002b, 0x13, 0x23, 0x2, 0x4002b, 0x13,
++    0x29, 0x0, 0x40020, 0x31, 0x7, 0x9, 0x40020, 0x34, 0x1, 0xe, 0x4003b, 0x34,
++    0x35, 0x1, 0x40020, 0x3b, 0x3, 0xe, 0x4003b, 0x3b, 0x3c, 0x3, 0x4002b, 0x9,
++    0x3d, 0x3f800000, 0x7002c, 0xe, 0x3e, 0x3d, 0x3d, 0x3d, 0x3d, 0x4002b, 0x9, 0x40,
++    0x0, 0x20014, 0x41, 0x40020, 0x4e, 0x7, 0x1d, 0x4002b, 0x9, 0x56, 0x40000000, 0x4002b,
++    0x9, 0x64, 0x38d1b717, 0x40020, 0x65, 0x7, 0x6, 0x4002b, 0x6, 0x6d, 0x5, 0x5002c,
++    0x7, 0x7d, 0x12, 0x12, 0x40020, 0x7e, 0x2, 0xe, 0x4002b, 0x6, 0x91, 0x4,
++    0x4002b, 0x13, 0xa0, 0x1, 0x4002b, 0x9, 0xb8, 0x40c00000, 0x4003b, 0x19, 0xbe, 0x0,
++    0x40017, 0xd5, 0x9, 0x3, 0x4002b, 0x9, 0xd6, 0x3f733333, 0x4002b, 0x9, 0xd7, 0x3f6147ae,
++    0x4002b, 0x9, 0xd8, 0x3f4ccccd, 0x6002c, 0xd5, 0xd9, 0xd6, 0xd7, 0xd8, 0x50036, 0x2,
++    0x4, 0x0, 0x3, 0x200f8, 0x5, 0x4003b, 0x31, 0x32, 0x7, 0x4003b, 0x31, 0x46,
++    0x7, 0x4003b, 0x4e, 0x4f, 0x7, 0x4003b, 0x8, 0x59, 0x7, 0x4003b, 0x4e, 0x5d,
++    0x7, 0x4003b, 0x31, 0x62, 0x7, 0x4003b, 0x31, 0x63, 0x7, 0x4003b, 0x65, 0x66,
++    0x7, 0x4003b, 0x65, 0x6f, 0x7, 0x4003b, 0x8, 0x77, 0x7, 0x4003b, 0x31, 0x86,
++    0x7, 0x4003b, 0x31, 0x89, 0x7, 0x4003b, 0x31, 0x93, 0x7, 0x4003b, 0x31, 0x9d,
++    0x7, 0x4003b, 0x31, 0xa7, 0x7, 0x4003b, 0x31, 0xb0, 0x7, 0x4003b, 0x8, 0xb2,
++    0x7, 0x4003b, 0x31, 0xcd, 0x7, 0x4003d, 0x18, 0x33, 0x1a, 0x4003d, 0xe, 0x36,
++    0x35, 0x7004f, 0x1d, 0x37, 0x36, 0x36, 0x0, 0x1, 0x4006e, 0x7, 0x38, 0x37,
++    0x7005f, 0xe, 0x39, 0x33, 0x38, 0x2, 0x12, 0x50051, 0x9, 0x3a, 0x39, 0x0,
++    0x3003e, 0x32, 0x3a, 0x3003e, 0x3c, 0x3e, 0x4003d, 0x9, 0x3f, 0x32, 0x500bc, 0x41,
++    0x42, 0x3f, 0x40, 0x300f7, 0x44, 0x0, 0x400fa, 0x42, 0x43, 0x44, 0x200f8, 0x43,
++    0x100fd, 0x200f8, 0x44, 0x60041, 0x15, 0x47, 0x11, 0x12, 0x14, 0x4003d, 0x9, 0x48,
++    0x47, 0x4003d, 0x9, 0x49, 0x32, 0x60041, 0x15, 0x4a, 0x11, 0x12, 0x23, 0x4003d,
++    0x9, 0x4b, 0x4a, 0x50083, 0x9, 0x4c, 0x49, 0x4b, 0x50088, 0x9, 0x4d, 0x48,
++    0x4c, 0x3003e, 0x46, 0x4d, 0x4003d, 0xe, 0x50, 0x35, 0x7004f, 0x1d, 0x51, 0x50,
++    0x50, 0x0, 0x1, 0x60041, 0x15, 0x52, 0x11, 0x22, 0x23, 0x4003d, 0x9, 0x53,
++    0x52, 0x50050, 0x1d, 0x54, 0x53, 0x53, 0x50088, 0x1d, 0x55, 0x51, 0x54, 0x50050,
++    0x1d, 0x57, 0x56, 0x56, 0x50083, 0x1d, 0x58, 0x55, 0x57, 0x3003e, 0x4f, 0x58,
++    0x4003d, 0x1d, 0x5a, 0x4f, 0x6000c, 0x1d, 0x5b, 0x1, 0x8, 0x5a, 0x4006e, 0x7,
++    0x5c, 0x5b, 0x3003e, 0x59, 0x5c, 0x4003d, 0x1d, 0x5e, 0x4f, 0x4003d, 0x7, 0x5f,
++    0x59, 0x4006f, 0x1d, 0x60, 0x5f, 0x50083, 0x1d, 0x61, 0x5e, 0x60, 0x3003e, 0x5d,
++    0x61, 0x3003e, 0x62, 0x40, 0x3003e, 0x63, 0x64, 0x3003e, 0x66, 0x12, 0x200f9, 0x67,
++    0x200f8, 0x67, 0x400f6, 0x69, 0x6a, 0x0, 0x200f9, 0x6b, 0x200f8, 0x6b, 0x4003d, 0x6,
++    0x6c, 0x66, 0x500b1, 0x41, 0x6e, 0x6c, 0x6d, 0x400fa, 0x6e, 0x68, 0x69, 0x200f8,
++    0x68, 0x3003e, 0x6f, 0x12, 0x200f9, 0x70, 0x200f8, 0x70, 0x400f6, 0x72, 0x73, 0x0,
++    0x200f9, 0x74, 0x200f8, 0x74, 0x4003d, 0x6, 0x75, 0x6f, 0x500b1, 0x41, 0x76, 0x75,
++    0x6d, 0x400fa, 0x76, 0x71, 0x72, 0x200f8, 0x71, 0x4003d, 0x7, 0x78, 0x59, 0x4003d,
++    0x6, 0x79, 0x6f, 0x4003d, 0x6, 0x7a, 0x66, 0x50050, 0x7, 0x7b, 0x79, 0x7a,
++    0x50080, 0x7, 0x7c, 0x78, 0x7b, 0x50041, 0x7e, 0x7f, 0x11, 0x22, 0x4003d, 0xe,
++    0x80, 0x7f, 0x7004f, 0x1d, 0x81, 0x80, 0x80, 0x0, 0x1, 0x4006e, 0x7, 0x82,
++    0x81, 0x50050, 0x7, 0x83, 0x22, 0x22, 0x50082, 0x7, 0x84, 0x82, 0x83, 0x8000c,
++    0x7, 0x85, 0x1, 0x2d, 0x7c, 0x7d, 0x84, 0x3003e, 0x77, 0x85, 0x4003d, 0x6,
++    0x87, 0x6f, 0x500aa, 0x41, 0x88, 0x87, 0x12, 0x300f7, 0x8b, 0x0, 0x400fa, 0x88,
++    0x8a, 0x8f, 0x200f8, 0x8a, 0x50041, 0x31, 0x8c, 0x5d, 0x29, 0x4003d, 0x9, 0x8d,
++    0x8c, 0x50083, 0x9, 0x8e, 0x3d, 0x8d, 0x3003e, 0x89, 0x8e, 0x200f9, 0x8b, 0x200f8,
++    0x8f, 0x4003d, 0x6, 0x90, 0x6f, 0x500aa, 0x41, 0x92, 0x90, 0x91, 0x300f7, 0x95,
++    0x0, 0x400fa, 0x92, 0x94, 0x98, 0x200f8, 0x94, 0x50041, 0x31, 0x96, 0x5d, 0x29,
++    0x4003d, 0x9, 0x97, 0x96, 0x3003e, 0x93, 0x97, 0x200f9, 0x95, 0x200f8, 0x98, 0x3003e,
++    0x93, 0x3d, 0x200f9, 0x95, 0x200f8, 0x95, 0x4003d, 0x9, 0x99, 0x93, 0x3003e, 0x89,
++    0x99, 0x200f9, 0x8b, 0x200f8, 0x8b, 0x4003d, 0x9, 0x9a, 0x89, 0x4003d, 0x6, 0x9b,
++    0x66, 0x500aa, 0x41, 0x9c, 0x9b, 0x12, 0x300f7, 0x9f, 0x0, 0x400fa, 0x9c, 0x9e,
++    0xa4, 0x200f8, 0x9e, 0x50041, 0x31, 0xa1, 0x5d, 0xa0, 0x4003d, 0x9, 0xa2, 0xa1,
++    0x50083, 0x9, 0xa3, 0x3d, 0xa2, 0x3003e, 0x9d, 0xa3, 0x200f9, 0x9f, 0x200f8, 0xa4,
++    0x4003d, 0x6, 0xa5, 0x66, 0x500aa, 0x41, 0xa6, 0xa5, 0x91, 0x300f7, 0xa9, 0x0,
++    0x400fa, 0xa6, 0xa8, 0xac, 0x200f8, 0xa8, 0x50041, 0x31, 0xaa, 0x5d, 0xa0, 0x4003d,
++    0x9, 0xab, 0xaa, 0x3003e, 0xa7, 0xab, 0x200f9, 0xa9, 0x200f8, 0xac, 0x3003e, 0xa7,
++    0x3d, 0x200f9, 0xa9, 0x200f8, 0xa9, 0x4003d, 0x9, 0xad, 0xa7, 0x3003e, 0x9d, 0xad,
++    0x200f9, 0x9f, 0x200f8, 0x9f, 0x4003d, 0x9, 0xae, 0x9d, 0x50085, 0x9, 0xaf, 0x9a,
++    0xae, 0x3003e, 0x86, 0xaf, 0x4003d, 0x9, 0xb1, 0x86, 0x4003d, 0x7, 0xb3, 0x77,
++    0x3003e, 0xb2, 0xb3, 0x50039, 0x9, 0xb4, 0xc, 0xb2, 0x4003d, 0x9, 0xb5, 0x46,
++    0x50083, 0x9, 0xb6, 0xb4, 0xb5, 0x6000c, 0x9, 0xb7, 0x1, 0x4, 0xb6, 0x50085,
++    0x9, 0xb9, 0xb7, 0xb8, 0x50083, 0x9, 0xba, 0x3d, 0xb9, 0x7000c, 0x9, 0xbb,
++    0x1, 0x28, 0x40, 0xba, 0x50085, 0x9, 0xbc, 0xb1, 0xbb, 0x3003e, 0xb0, 0xbc,
++    0x4003d, 0x9, 0xbd, 0xb0, 0x4003d, 0x18, 0xbf, 0xbe, 0x4003d, 0x7, 0xc0, 0x77,
++    0x7005f, 0xe, 0xc1, 0xbf, 0xc0, 0x2, 0x12, 0x50051, 0x9, 0xc2, 0xc1, 0x0,
++    0x50085, 0x9, 0xc3, 0xbd, 0xc2, 0x4003d, 0x9, 0xc4, 0x62, 0x50081, 0x9, 0xc5,
++    0xc4, 0xc3, 0x3003e, 0x62, 0xc5, 0x4003d, 0x9, 0xc6, 0xb0, 0x4003d, 0x9, 0xc7,
++    0x63, 0x50081, 0x9, 0xc8, 0xc7, 0xc6, 0x3003e, 0x63, 0xc8, 0x200f9, 0x73, 0x200f8,
++    0x73, 0x4003d, 0x6, 0xc9, 0x6f, 0x50080, 0x6, 0xca, 0xc9, 0x22, 0x3003e, 0x6f,
++    0xca, 0x200f9, 0x70, 0x200f8, 0x72, 0x200f9, 0x6a, 0x200f8, 0x6a, 0x4003d, 0x6, 0xcb,
++    0x66, 0x50080, 0x6, 0xcc, 0xcb, 0x22, 0x3003e, 0x66, 0xcc, 0x200f9, 0x67, 0x200f8,
++    0x69, 0x4003d, 0x9, 0xce, 0x62, 0x4003d, 0x9, 0xcf, 0x63, 0x50088, 0x9, 0xd0,
++    0xce, 0xcf, 0x60041, 0x15, 0xd1, 0x11, 0x22, 0x14, 0x4003d, 0x9, 0xd2, 0xd1,
++    0x50085, 0x9, 0xd3, 0xd0, 0xd2, 0x3003e, 0xcd, 0xd3, 0x4003d, 0x9, 0xd4, 0xcd,
++    0x5008e, 0xd5, 0xda, 0xd9, 0xd4, 0x60050, 0xd5, 0xdb, 0x3d, 0x3d, 0x3d, 0x50083,
++    0xd5, 0xdc, 0xdb, 0xda, 0x50051, 0x9, 0xdd, 0xdc, 0x0, 0x50051, 0x9, 0xde,
++    0xdc, 0x1, 0x50051, 0x9, 0xdf, 0xdc, 0x2, 0x70050, 0xe, 0xe0, 0xdd, 0xde,
++    0xdf, 0x3d, 0x3003e, 0x3c, 0xe0, 0x100fd, 0x10038, 0x50036, 0x9, 0xc, 0x0, 0xa,
++    0x30037, 0x8, 0xb, 0x200f8, 0xd, 0x60041, 0x15, 0x16, 0x11, 0x12, 0x14, 0x4003d,
++    0x9, 0x17, 0x16, 0x4003d, 0x18, 0x1b, 0x1a, 0x4003d, 0x7, 0x1c, 0xb, 0x4006f,
++    0x1d, 0x1e, 0x1c, 0x50050, 0x1d, 0x20, 0x1f, 0x1f, 0x50081, 0x1d, 0x21, 0x1e,
++    0x20, 0x60041, 0x15, 0x24, 0x11, 0x22, 0x23, 0x4003d, 0x9, 0x25, 0x24, 0x5008e,
++    0x1d, 0x26, 0x21, 0x25, 0x4006e, 0x7, 0x27, 0x26, 0x7005f, 0xe, 0x28, 0x1b,
++    0x27, 0x2, 0x12, 0x50051, 0x9, 0x2a, 0x28, 0x0, 0x60041, 0x15, 0x2b, 0x11,
++    0x12, 0x23, 0x4003d, 0x9, 0x2c, 0x2b, 0x50083, 0x9, 0x2d, 0x2a, 0x2c, 0x50088,
++    0x9, 0x2e, 0x17, 0x2d, 0x200fe, 0x2e, 0x10038,
++];
 diff --git a/crates/rt/src/gpu/vulkan/submit.rs b/crates/rt/src/gpu/vulkan/submit.rs
 index b9a7870..d6e28f6 100644
 --- a/crates/rt/src/gpu/vulkan/submit.rs
@@ -6318,10 +7370,22 @@ index b9a7870..d6e28f6 100644
          }
          self.recording = false;
 diff --git a/crates/rt/src/gpu/vulkan/textures.rs b/crates/rt/src/gpu/vulkan/textures.rs
-index 69e549f..bc4963e 100644
+index 69e549f..f441aa1 100644
 --- a/crates/rt/src/gpu/vulkan/textures.rs
 +++ b/crates/rt/src/gpu/vulkan/textures.rs
-@@ -305,6 +305,7 @@ impl Renderer {
+@@ -50,7 +50,10 @@ pub(super) const FEEDBACK: u64 = 1 << 59;
+ 
+ pub(super) const ARRAY_VOLUME: u64 = 1 << 58;
+ 
+-pub(super) const DERIVED: u64 = CROP | GATHER | TWIN | FEEDBACK;
++/// The work image of `contact.rs`.
++pub(super) const CONTACT: u64 = 1 << 57;
++
++pub(super) const DERIVED: u64 = CROP | GATHER | TWIN | FEEDBACK | CONTACT;
+ 
+ pub(super) const CROP_SIZES: usize = 3;
+ 
+@@ -305,6 +308,7 @@ impl Renderer {
                      self.retired.push(k);
                  }
              }
@@ -6329,7 +7393,7 @@ index 69e549f..bc4963e 100644
              self.create_image(key, 1, 1).map_err(|e| format!("image: {e:?}"))?;
              self.stats.crop_images += 1;
          }
-@@ -312,10 +313,8 @@ impl Renderer {
+@@ -312,10 +316,8 @@ impl Renderer {
          self.begin();
          self.end_rendering();
          let sub = vk::ImageSubresourceLayers { aspect_mask: aspect_of(src.format), mip_level: 0, base_array_layer: 0, layer_count: 1 };
@@ -6341,7 +7405,7 @@ index 69e549f..bc4963e 100644
          self.barrier();
          self.clock += 1;
          self.images.get_mut(&key).unwrap().stamp = self.clock;
-@@ -335,17 +334,22 @@ impl Renderer {
+@@ -335,17 +337,22 @@ impl Renderer {
          if self.images.get(&key).is_some_and(|i| i.levels != levels || i.layers != layers) {
              self.destroy_image(key);
          }
@@ -6365,7 +7429,7 @@ index 69e549f..bc4963e 100644
              })
              .collect();
          let (si, di) = (self.images[&src].image, self.images[&key].image);
-@@ -367,11 +371,16 @@ impl Renderer {
+@@ -367,11 +374,16 @@ impl Renderer {
          if self.images.get(&key).is_some_and(|i| i.layers != layers) {
              self.destroy_image(key);
          }
@@ -6383,7 +7447,7 @@ index 69e549f..bc4963e 100644
          self.begin();
          self.end_rendering();
          let offset = self.ring_alloc(size, 16).ok_or("depth copy too large")?.0;
-@@ -379,7 +388,7 @@ impl Renderer {
+@@ -379,7 +391,7 @@ impl Renderer {
              [vk::BufferImageCopy::default()
                  .buffer_offset(offset)
                  .image_subresource(vk::ImageSubresourceLayers { aspect_mask, mip_level: 0, base_array_layer: 0, layer_count: layers })
@@ -6392,7 +7456,7 @@ index 69e549f..bc4963e 100644
          };
          let (si, di, buffer) = (self.images[&src].image, self.images[&key].image, self.ring.buffer);
          self.barrier();
-@@ -447,10 +456,15 @@ impl Renderer {
+@@ -447,10 +459,15 @@ impl Renderer {
              let (layer, level) = (i as u32 / levels, i as u32 % levels);
              let from = vk::ImageSubresourceLayers { aspect_mask: aspect, mip_level: 0, base_array_layer: 0, layer_count: 1 };
              let to = vk::ImageSubresourceLayers { mip_level: level, base_array_layer: layer, ..from };
@@ -6412,17 +7476,17 @@ index 69e549f..bc4963e 100644
          }
          self.barrier();
          self.clock += 1;
-@@ -507,6 +521,9 @@ impl Renderer {
+@@ -507,6 +524,9 @@ impl Renderer {
              _ => vk::SamplerAddressMode::CLAMP_TO_EDGE,
          };
          let filter = |l: bool| if l { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
 +        // KIRIKAE_ANISOTROPY=N raises anisotropic filtering of mipmapped, linearly filtered colour samplers.
-+        let forced = crate::env_var!("KIRIKAE_ANISOTROPY").and_then(|v| v.to_str()).and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
++        let forced = self.forced_anisotropy;
 +        let aniso = if forced > 1 && s.min_linear && s.mip >= 2 && s.compare.is_none() { (s.max_anisotropy as u32).max(forced) } else { s.max_anisotropy as u32 };
          let info = vk::SamplerCreateInfo::default()
              .mag_filter(filter(s.mag_linear))
              .min_filter(filter(s.min_linear))
-@@ -519,8 +536,8 @@ impl Renderer {
+@@ -519,8 +539,8 @@ impl Renderer {
              .mip_lod_bias(s.lod_bias as f32 / 256.0)
              .min_lod(s.min_lod as f32 / 256.0)
              .max_lod(if s.mip == 1 { 0.25 } else { (s.max_lod as f32 / 256.0).max(s.min_lod as f32 / 256.0) })
@@ -6742,10 +7806,26 @@ index 0000000..d68157d
 +    }
 +}
 diff --git a/crates/rt/src/input.rs b/crates/rt/src/input.rs
-index 267cfae..3b8a51e 100644
+index 267cfae..58a41ed 100644
 --- a/crates/rt/src/input.rs
 +++ b/crates/rt/src/input.rs
-@@ -186,13 +186,16 @@ fn parse_script(s: &str) -> Result<Vec<Step>, String> {
+@@ -1,5 +1,6 @@
+ use std::collections::HashSet;
+ use std::sync::Mutex;
++use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+ 
+ use winit::keyboard::KeyCode;
+ 
+@@ -22,6 +23,8 @@ pub mod button {
+     pub const DOWN: u64 = 1 << 15;
+     pub const STICK_L_LEFT: u64 = 1 << 16;
+     pub const STICK_R_LEFT: u64 = 1 << 20;
++    /// The controller's Home/Guide button; only the game's hooks see it.
++    pub const GUIDE: u64 = 1 << 62;
+ }
+ 
+ pub const STICK_MAX: i32 = 0x7fff;
+@@ -186,13 +189,16 @@ fn parse_script(s: &str) -> Result<Vec<Step>, String> {
      Ok(steps)
  }
  
@@ -6767,7 +7847,7 @@ index 267cfae..3b8a51e 100644
                  Vec::new()
              }
              Err(_) => Vec::new(),
-@@ -200,25 +203,534 @@ fn scripted() -> Option<PadState> {
+@@ -200,25 +206,623 @@ fn scripted() -> Option<PadState> {
          (std::time::Instant::now(), steps)
      });
      let t = start.elapsed().as_secs_f64();
@@ -6854,7 +7934,7 @@ index 267cfae..3b8a51e 100644
 +        (d[0].0.max(d[1].0), d[0].1.max(d[1].1))
 +    };
 +    // Linear HD rumble amplitudes feel weak on Xbox-style motors: lift the low end like emulators do.
-+    let gain = std::env::var("KIRIKAE_RUMBLE_GAIN").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).max(0.0);
++    let gain = std::env::var("KIRIKAE_RUMBLE_GAIN").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).max(0.0) * crate::settings::RUMBLE.get() as f32 / 100.0;
 +    let curve = |a: f32| ((a + a.sqrt()) * 0.5 * gain).clamp(0.0, 1.0);
 +    let (l, h) = (curve(l), curve(h));
 +    if std::env::var_os("KIRIKAE_TRACE_RUMBLE").is_some() {
@@ -6888,6 +7968,10 @@ index 267cfae..3b8a51e 100644
 +/// Player 1 (index 0) is the keyboard, the test scripts and the first gamepad; player N+1 is the next
 +/// gamepad (with `KIRIKAE_KEYBOARD_ALONE=1` the keyboard is player 1 alone and gamepads start at player 2).
 +pub fn state_for(player: usize) -> PadState {
++    if CAPTURED.load(Relaxed) { PadState::default() } else { live_state(player) }
++}
++
++fn live_state(player: usize) -> PadState {
 +    let pads: Vec<PadState> = poll_pads().into_iter().flatten().collect();
 +    let pad_index = if keyboard_alone() { player.checked_sub(1) } else { Some(player) };
 +    let mut s = if player == 0 { keyboard() } else { PadState::default() };
@@ -6895,7 +7979,9 @@ index 267cfae..3b8a51e 100644
 +        s = merge(s, *g);
 +    }
 +    if let Some(g) = scripted(player) {
-+        s = merge(s, g);
++        // A script stands for a controller, so remapping applies to it as well.
++        PRESSED.fetch_or(g.buttons, Relaxed);
++        s = merge(s, adjust(g));
 +    }
 +    finish(s)
 +}
@@ -7038,7 +8124,7 @@ index 267cfae..3b8a51e 100644
 +            button::Y,
 +            button::X,
 +            button::MINUS,
-+            0,
++            button::GUIDE,
 +            button::PLUS,
 +            button::STICK_L,
 +            button::STICK_R,
@@ -7057,12 +8143,9 @@ index 267cfae..3b8a51e 100644
 +        if axes[5] > TRIGGER {
 +            buttons |= button::ZR;
 +        }
-+        let axis = |v: i16, dead: i32| {
-+            let v = (v as i32).clamp(-STICK_MAX, STICK_MAX);
-+            if v.abs() < dead { 0 } else { v }
-+        };
++        let axis = |v: i16| (v as i32).clamp(-STICK_MAX, STICK_MAX);
 +        // SDL's vertical axes point down, the Switch's up.
-+        PadState { buttons, left: (axis(axes[0], 7849), -axis(axes[1], 7849)), right: (axis(axes[2], 8689), -axis(axes[3], 8689)) }
++        PadState { buttons, left: (axis(axes[0]), -axis(axes[1])), right: (axis(axes[2]), -axis(axes[3])) }
 +    }
 +
 +    /// A layout for a controller SDL does not know: the button order most generic USB pads share.
@@ -7298,7 +8381,93 @@ index 267cfae..3b8a51e 100644
 +    if gamepads_off() {
 +        return [None; 4];
 +    }
-+    sdl::poll_all().unwrap_or_else(gamepad::poll_all)
++    let mut pads = sdl::poll_all().unwrap_or_else(gamepad::poll_all);
++    for p in pads.iter_mut().flatten() {
++        PRESSED.fetch_or(p.buttons, Relaxed);
++        *p = adjust(*p);
++    }
++    pads
++}
++
++/// Controller buttons that can trade places, in the order of `MAPPING`.
++pub const MAPPABLE: [u64; 12] =
++    [button::A, button::B, button::X, button::Y, button::L, button::R, button::ZL, button::ZR, button::PLUS, button::MINUS, button::STICK_L, button::STICK_R];
++
++/// For each of `MAPPABLE`, the index of the controller button that presses it.
++static MAPPING: [AtomicU8; 12] = [const { AtomicU8::new(u8::MAX) }; 12];
++static PRESSED: AtomicU64 = AtomicU64::new(0);
++static CAPTURED: AtomicBool = AtomicBool::new(false);
++
++pub fn mapping(i: usize) -> usize {
++    match MAPPING[i].load(Relaxed) as usize {
++        m if m < MAPPABLE.len() => m,
++        _ => i,
++    }
++}
++
++/// Makes controller button `from` press button `i`; whatever `from` did before takes the button `i` had, so
++/// every button keeps exactly one use.
++pub fn set_mapping(i: usize, from: usize) {
++    let before = mapping(i);
++    if let Some(other) = (0..MAPPABLE.len()).find(|&k| k != i && mapping(k) == from) {
++        MAPPING[other].store(before as u8, Relaxed);
++    }
++    MAPPING[i].store(from as u8, Relaxed);
++}
++
++/// The entry of `MAPPING` in effect for button `i`: swapping A/B and X/Y comes after the mapping, pairs 0-1 and 2-3.
++fn entry(i: usize) -> usize {
++    if i < 4 && crate::settings::SWAP_AB.on() { i ^ 1 } else { i }
++}
++
++/// The controller button that presses `i` now, swapping included.
++pub fn source(i: usize) -> usize {
++    mapping(entry(i))
++}
++
++/// Makes controller button `from` press button `i` now, whether or not A/B and X/Y are swapped.
++pub fn set_source(i: usize, from: usize) {
++    set_mapping(entry(i), from);
++}
++
++pub fn reset_mapping() {
++    for m in &MAPPING {
++        m.store(u8::MAX, Relaxed);
++    }
++}
++
++/// Controller buttons held since the last call, before remapping (for choosing a new button).
++pub fn take_pressed() -> u64 {
++    PRESSED.swap(0, Relaxed)
++}
++
++fn adjust(p: PadState) -> PadState {
++    let fixed = !MAPPABLE.iter().fold(0, |a, b| a | b);
++    let mut buttons = p.buttons & fixed;
++    for (i, b) in MAPPABLE.iter().enumerate() {
++        if p.buttons & MAPPABLE[source(i)] != 0 {
++            buttons |= b;
++        }
++    }
++    let dead = crate::settings::DEAD_ZONE.get() as f32 / 100.0;
++    PadState { buttons, left: dead_zone(p.left, dead), right: dead_zone(p.right, dead) }
++}
++
++/// Round dead zone: zero inside it, then rising smoothly from zero, so slow movements stay possible.
++fn dead_zone((x, y): (i32, i32), dead: f32) -> (i32, i32) {
++    let (fx, fy) = (x as f32 / STICK_MAX as f32, y as f32 / STICK_MAX as f32);
++    let len = fx.hypot(fy);
++    if len <= dead || len == 0.0 {
++        return (0, 0);
++    }
++    let k = ((len - dead) / (1.0 - dead) / len) * STICK_MAX as f32;
++    (((fx * k) as i32).clamp(-STICK_MAX, STICK_MAX), ((fy * k) as i32).clamp(-STICK_MAX, STICK_MAX))
++}
++
++/// Once per input tick, before the states are read: the game's hooks see the controls first and may keep them.
++pub fn begin_tick(p: &crate::process::Process) {
++    let all = (0..4).map(live_state).reduce(merge).unwrap_or_default();
++    CAPTURED.store(crate::games::controls(p, &all), Relaxed);
 +}
 +
 +fn rumble_pad(index: usize, low: f32, high: f32) {
@@ -7310,7 +8479,7 @@ index 267cfae..3b8a51e 100644
  #[cfg(windows)]
  mod gamepad {
      use std::ffi::{c_char, c_void};
-@@ -241,6 +753,7 @@ mod gamepad {
+@@ -241,6 +845,7 @@ mod gamepad {
      }
  
      type GetState = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
@@ -7318,7 +8487,7 @@ index 267cfae..3b8a51e 100644
  
      unsafe extern "system" {
          fn LoadLibraryA(name: *const c_char) -> *mut c_void;
-@@ -249,6 +762,9 @@ mod gamepad {
+@@ -249,6 +854,9 @@ mod gamepad {
  
      struct Pads {
          get_state: Option<GetState>,
@@ -7328,10 +8497,13 @@ index 267cfae..3b8a51e 100644
          connected: [bool; 4],
          last_scan: Option<Instant>,
      }
-@@ -273,6 +789,36 @@ mod gamepad {
+@@ -273,9 +881,38 @@ mod gamepad {
          None
      }
  
+-    fn axis(v: i16, dead: i32) -> i32 {
+-        let v = (v as i32).clamp(-STICK_MAX, STICK_MAX);
+-        if v.abs() < dead { 0 } else { v }
 +    fn load_set() -> Option<SetState> {
 +        for dll in [c"xinput1_4.dll", c"xinput1_3.dll", c"xinput9_1_0.dll"] {
 +            // SAFETY: NUL-terminated names; XInputSetState has this signature in every XInput version.
@@ -7362,11 +8534,17 @@ index 267cfae..3b8a51e 100644
 +        unsafe { set_state(slot as u32, &mut v) };
 +    }
 +
-     fn axis(v: i16, dead: i32) -> i32 {
-         let v = (v as i32).clamp(-STICK_MAX, STICK_MAX);
-         if v.abs() < dead { 0 } else { v }
-@@ -305,9 +851,40 @@ mod gamepad {
-         PadState { buttons, left: (axis(s.lx, 7849), axis(s.ly, 7849)), right: (axis(s.rx, 8689), axis(s.ry, 8689)) }
++    fn axis(v: i16) -> i32 {
++        (v as i32).clamp(-STICK_MAX, STICK_MAX)
+     }
+ 
+     fn convert(s: &XInputState) -> PadState {
+@@ -302,12 +939,43 @@ mod gamepad {
+         if s.right_trigger > 30 {
+             buttons |= button::ZR;
+         }
+-        PadState { buttons, left: (axis(s.lx, 7849), axis(s.ly, 7849)), right: (axis(s.rx, 8689), axis(s.ry, 8689)) }
++        PadState { buttons, left: (axis(s.lx), axis(s.ly)), right: (axis(s.rx), axis(s.ry)) }
      }
  
 +    /// Every XInput slot, in slot order (connected pads only are Some).
@@ -7407,15 +8585,17 @@ index 267cfae..3b8a51e 100644
          let get_state = pads.get_state?;
          let scan = pads.last_scan.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
          if scan {
-@@ -338,13 +915,21 @@ mod gamepad {
+@@ -338,13 +1006,21 @@ mod gamepad {
  
      use super::{button, PadState, STICK_MAX};
  
 -    static STATE: Mutex<Option<PadState>> = Mutex::new(None);
 +    static STATE: Mutex<[Option<PadState>; 4]> = Mutex::new([None; 4]);
  
-     fn axis(v: f32, dead: f32) -> i32 {
-         if v.abs() < dead { 0 } else { (v.clamp(-1.0, 1.0) * STICK_MAX as f32) as i32 }
+-    fn axis(v: f32, dead: f32) -> i32 {
+-        if v.abs() < dead { 0 } else { (v.clamp(-1.0, 1.0) * STICK_MAX as f32) as i32 }
++    fn axis(v: f32) -> i32 {
++        (v.clamp(-1.0, 1.0) * STICK_MAX as f32) as i32
      }
  
 -    fn read(gilrs: &Gilrs) -> Option<PadState> {
@@ -7431,13 +8611,14 @@ index 267cfae..3b8a51e 100644
          const MAP: [(Button, u64); 16] = [
              (Button::DPadUp, button::UP),
              (Button::DPadDown, button::DOWN),
-@@ -363,12 +948,59 @@ mod gamepad {
+@@ -363,12 +1039,59 @@ mod gamepad {
              (Button::West, button::Y),
              (Button::North, button::X),
          ];
 -        let (_, pad) = gilrs.gamepads().find(|(_, g)| g.is_connected())?;
          let buttons = MAP.iter().filter(|(b, _)| pad.is_pressed(*b)).fold(0, |acc, (_, n)| acc | n);
-         let stick = |x: Axis, y: Axis| (axis(pad.value(x), 0.24), axis(pad.value(y), 0.24));
+-        let stick = |x: Axis, y: Axis| (axis(pad.value(x), 0.24), axis(pad.value(y), 0.24));
++        let stick = |x: Axis, y: Axis| (axis(pad.value(x)), axis(pad.value(y)));
          Some(PadState { buttons, left: stick(Axis::LeftStickX, Axis::LeftStickY), right: stick(Axis::RightStickX, Axis::RightStickY) })
      }
  
@@ -7492,7 +8673,7 @@ index 267cfae..3b8a51e 100644
      fn run() {
          let mut gilrs = match Gilrs::new() {
              Ok(g) => g,
-@@ -377,14 +1009,23 @@ mod gamepad {
+@@ -377,14 +1100,23 @@ mod gamepad {
                  return;
              }
          };
@@ -7518,7 +8699,7 @@ index 267cfae..3b8a51e 100644
          static STARTED: OnceLock<()> = OnceLock::new();
          STARTED.get_or_init(|| {
              let _ = std::thread::Builder::new().name("kirikae-gamepad".into()).spawn(run);
-@@ -425,4 +1066,24 @@ mod tests {
+@@ -425,4 +1157,49 @@ mod tests {
          assert!(parse_script("4:JUMP").is_err());
          assert!(parse_script("A").is_err());
      }
@@ -7530,7 +8711,7 @@ index 267cfae..3b8a51e 100644
 +        pressed[6] = true;
 +        let s = sdl::convert(&pressed, &[i16::MIN, i16::MIN, 5000, 20000, 0, i16::MAX]);
 +        assert_eq!(s.buttons, button::A | button::PLUS | button::ZR);
-+        assert_eq!((s.left, s.right), ((-STICK_MAX, STICK_MAX), (0, -20000)));
++        assert_eq!((s.left, s.right), ((-STICK_MAX, STICK_MAX), (5000, -20000)));
 +        assert!(sdl::in_use(&s));
 +        assert!(!sdl::in_use(&sdl::convert(&[false; 15], &[9000, 0, 0, 0, 0, 0])), "a drifting stick must not join");
 +    }
@@ -7542,19 +8723,47 @@ index 267cfae..3b8a51e 100644
 +        assert!(m.contains("start:b9,") && !m.contains("leftstick") && m.contains("righty:a3,") && m.contains("dpup:h0.1,"), "{m}");
 +        assert_eq!(sdl::generic_mapping("0300", "Pedals", 2, 3, 0), None);
 +    }
++
++    #[test]
++    fn sticks_have_a_round_dead_zone() {
++        assert_eq!(dead_zone((4000, 4000), 0.2), (0, 0));
++        assert_eq!(dead_zone((STICK_MAX, 0), 0.2).0, STICK_MAX);
++        let (x, _) = dead_zone((7000, 0), 0.2);
++        assert!((1..1000).contains(&x), "starts from zero: {x}");
++        assert_eq!(dead_zone((300, 0), 0.0).0, 300);
++    }
++
++    #[test]
++    fn remapped_buttons_trade_places() {
++        set_mapping(0, 4);
++        let press = |b| adjust(PadState { buttons: b, ..Default::default() }).buttons;
++        assert_eq!((press(button::L), press(button::A), press(button::UP)), (button::A, button::L, button::UP));
++        reset_mapping();
++        assert_eq!(press(button::L), button::L);
++        crate::settings::SWAP_AB.set(1);
++        assert_eq!((press(button::A), press(button::Y)), (button::B, button::X));
++        assert_eq!((source(0), source(1), source(4)), (1, 0, 4), "the menu shows what is in effect");
++        set_source(0, 5);
++        assert_eq!((press(button::R), press(button::B), source(0)), (button::A, button::R, 5));
++        reset_mapping();
++        crate::settings::SWAP_AB.set(0);
++    }
  }
 diff --git a/crates/rt/src/lib.rs b/crates/rt/src/lib.rs
-index 8c35a9f..1c1e7b1 100644
+index 8c35a9f..4d1492f 100644
 --- a/crates/rt/src/lib.rs
 +++ b/crates/rt/src/lib.rs
-@@ -25,6 +25,7 @@ pub mod mem;
+@@ -25,8 +25,10 @@ pub mod mem;
  pub mod nvn;
  pub mod process;
  pub mod prof;
 +pub mod host_cpu;
  pub mod sched;
  pub mod services;
++pub mod settings;
  pub mod simd;
+ pub mod threads;
+ pub mod usage;
 diff --git a/crates/rt/src/mem.rs b/crates/rt/src/mem.rs
 index dfbdad6..a5f5612 100644
 --- a/crates/rt/src/mem.rs
@@ -8459,7 +9668,7 @@ index 627da45..b94a60d 100644
      #[test]
      fn the_purchase_event_manager_hands_out_a_kernel_event() {
 diff --git a/crates/rt/src/services/audio/out.rs b/crates/rt/src/services/audio/out.rs
-index bbe9be7..4b8e56b 100644
+index bbe9be7..4ec0c34 100644
 --- a/crates/rt/src/services/audio/out.rs
 +++ b/crates/rt/src/services/audio/out.rs
 @@ -138,6 +138,13 @@ fn start_playback(p: &'static Process, out: Arc<AudioOut>) {
@@ -8476,6 +9685,15 @@ index bbe9be7..4b8e56b 100644
          let mut next = Instant::now();
          let mut frames: Vec<[f32; 2]> = Vec::new();
          loop {
+@@ -154,7 +161,7 @@ fn start_playback(p: &'static Process, out: Arc<AudioOut>) {
+                 continue;
+             };
+             let pcm = p.memory.read(b.samples, b.size).unwrap_or_default();
+-            let volume = out.state.lock().unwrap().volume;
++            let volume = out.state.lock().unwrap().volume * crate::settings::VOLUME.get() as f32 / 100.0;
+             frames.clear();
+             frames.extend(pcm.chunks_exact(2 * channels).map(|f| {
+                 let s = |i: usize| i16::from_le_bytes([f[2 * i], f[2 * i + 1]]) as f32 / 32768.0 * volume;
 @@ -163,6 +170,9 @@ fn start_playback(p: &'static Process, out: Arc<AudioOut>) {
              if let Some(o) = &output {
                  o.push(&frames);
@@ -8979,7 +10197,7 @@ index b87c381..9f2bec9 100644
      #[test]
      fn call_service_opens_the_service_by_its_registered_name() {
 diff --git a/crates/rt/src/services/hid.rs b/crates/rt/src/services/hid.rs
-index 6feabb0..b0624ed 100644
+index 6feabb0..6d45c04 100644
 --- a/crates/rt/src/services/hid.rs
 +++ b/crates/rt/src/services/hid.rs
 @@ -124,6 +124,8 @@ struct Npads {
@@ -8991,6 +10209,15 @@ index 6feabb0..b0624ed 100644
      sampling: u64,
      tail: [u64; 10],
      count: [u64; 10],
+@@ -149,7 +151,7 @@ fn common_storage(sampling: u64, pad: &PadState, attributes: u32) -> [u8; COMMON
+     let mut b = [0; COMMON_STORAGE as usize];
+     put64(&mut b, 0, storage_sequence(sampling));
+     put64(&mut b, 0x8, sampling);
+-    put64(&mut b, 0x10, pad.buttons);
++    put64(&mut b, 0x10, pad.buttons & !crate::input::button::GUIDE);
+     put32(&mut b, 0x18, pad.left.0 as u32);
+     put32(&mut b, 0x1c, pad.left.1 as u32);
+     put32(&mut b, 0x20, pad.right.0 as u32);
 @@ -245,6 +247,50 @@ impl Npads {
      }
  }
@@ -9042,11 +10269,12 @@ index 6feabb0..b0624ed 100644
  fn write_header(write: &mut dyn FnMut(u64, &[u8]), index: usize, style: Option<&Style>) {
      let base = NPAD + index as u64 * NPAD_ENTRY;
      let mut h = [0u8; 0x28];
-@@ -300,7 +346,14 @@ impl Npads {
+@@ -300,7 +346,15 @@ impl Npads {
  
      fn tick(&self, p: &Process) {
          let mut write = |off: u64, bytes: &[u8]| self.memory.write(&p.memory, off, bytes);
 -        let changed = self.update(&crate::input::state(), wanted(), &mut write);
++        crate::input::begin_tick(p);
 +        let mut changed = self.update(&crate::input::state(), wanted(), &mut write);
 +        let players = crate::input::player_count();
 +        let pads: Vec<PadState> = (0..players).map(crate::input::state_for).collect();
@@ -9058,7 +10286,7 @@ index 6feabb0..b0624ed 100644
          if changed.is_empty() {
              return;
          }
-@@ -372,7 +425,20 @@ impl Service for Hid {
+@@ -372,7 +426,20 @@ impl Service for Hid {
          match req.cmd {
              0 => Reply::ok().object(Arc::new(AppletResource)),
              1 | 11 | 21 | 31 | 40 | 66 | 67 | 68 | 69 | 82 | 103 | 104 | 109 | 122 | 123 | 124 | 125 | 128 | 129 | 130 | 131
@@ -9080,7 +10308,7 @@ index 6feabb0..b0624ed 100644
              100 => {
                  SUPPORTED_STYLES.store(req.u32(0), Relaxed);
                  npads(c).tick(c.process());
-@@ -416,6 +482,22 @@ impl Service for Hid {
+@@ -416,6 +483,22 @@ impl Service for Hid {
      }
  }
  
@@ -9443,6 +10671,90 @@ index bbd6a31..13f7ee0 100644
  struct ParcelReader<'a> {
      payload: &'a [u8],
      pos: usize,
+diff --git a/crates/rt/src/settings.rs b/crates/rt/src/settings.rs
+new file mode 100644
+index 0000000..8f4ad5a
+--- /dev/null
++++ b/crates/rt/src/settings.rs
+@@ -0,0 +1,78 @@
++//! Options that can change while the game runs. Each starts from its environment variable and is set later by
++//! the game's hooks (a settings menu, for example).
++
++use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
++
++const UNREAD: i32 = i32::MIN;
++
++pub struct Setting {
++    env: &'static str,
++    default: i32,
++    range: (i32, i32),
++    value: AtomicI32,
++}
++
++impl Setting {
++    const fn new(env: &'static str, default: i32, min: i32, max: i32) -> Self {
++        Setting { env, default, range: (min, max), value: AtomicI32::new(UNREAD) }
++    }
++
++    pub fn get(&self) -> i32 {
++        let v = self.value.load(Relaxed);
++        if v != UNREAD {
++            return v;
++        }
++        let v = std::env::var(self.env).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(self.default).clamp(self.range.0, self.range.1);
++        // A `set` that came in between wins.
++        match self.value.compare_exchange(UNREAD, v, Relaxed, Relaxed) {
++            Ok(_) => v,
++            Err(now) => now,
++        }
++    }
++
++    pub fn on(&self) -> bool {
++        self.get() != 0
++    }
++
++    pub fn set(&self, v: i32) {
++        self.value.store(v.clamp(self.range.0, self.range.1), Relaxed);
++    }
++}
++
++/// Host pixels per guest pixel of screen-sized render targets, on each axis.
++pub static RES_SCALE: Setting = Setting::new("KIRIKAE_RES_SCALE", 1, 1, 8);
++/// Host pixels per guest pixel of shadow maps, on each axis.
++pub static SHADOW_SCALE: Setting = Setting::new("KIRIKAE_SHADOW_SCALE", 1, 1, 4);
++/// Percent of darkening in corners and where objects touch; 0 is the original look.
++pub static CONTACT_SHADING: Setting = Setting::new("KIRIKAE_CONTACT_SHADING", 0, 0, 100);
++/// Least anisotropy of mipmapped colour textures; 0 leaves the game's choice.
++pub static ANISOTROPY: Setting = Setting::new("KIRIKAE_ANISOTROPY", 0, 0, 16);
++/// 1 fits the picture inside the window with black bars, 0 stretches it.
++pub static KEEP_ASPECT: Setting = Setting::new("KIRIKAE_KEEP_ASPECT", 0, 0, 1);
++/// Finished frames the game may be ahead of the screen (see `pacer`).
++pub static FRAME_QUEUE: Setting = Setting::new("KIRIKAE_FRAME_QUEUE", 0, 0, 2);
++/// Vertical blanks per second that frames are paced to.
++pub static BLANK_RATE: Setting = Setting::new("KIRIKAE_BLANK_RATE", 60, 30, 1000);
++/// Percent of the game's own loudness.
++pub static VOLUME: Setting = Setting::new("KIRIKAE_VOLUME", 100, 0, 100);
++/// Percent of the usual rumble strength.
++pub static RUMBLE: Setting = Setting::new("KIRIKAE_RUMBLE", 100, 0, 200);
++/// Percent of a stick's travel around its centre that counts as centred.
++pub static DEAD_ZONE: Setting = Setting::new("KIRIKAE_DEAD_ZONE", 20, 0, 60);
++/// 1 swaps A with B and X with Y on controllers.
++pub static SWAP_AB: Setting = Setting::new("KIRIKAE_SWAP_AB", 0, 0, 1);
++/// Use `display::set_fullscreen` to change it.
++pub static FULLSCREEN: Setting = Setting::new("KIRIKAE_FULLSCREEN", 0, 0, 1);
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn settings_start_from_their_default_and_stay_in_range() {
++        static S: Setting = Setting::new("KIRIKAE_TEST_UNSET", 3, 1, 8);
++        assert_eq!(S.get(), 3);
++        S.set(99);
++        assert_eq!(S.get(), 8);
++    }
++}
 diff --git a/crates/rt/tests/interpreter.rs b/crates/rt/tests/interpreter.rs
 index 7d9f052..81e561d 100644
 --- a/crates/rt/tests/interpreter.rs

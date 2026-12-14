@@ -1,0 +1,20 @@
+# Good Job! 1.0.0: the screen width becomes the setting `picture` (16:9 stays 1920x1080).
+# d53bf0xx reads the width the runtime was given. module offset old new
+main 1df0cd4 32190fe2 d53bf002 # back buffer width
+main 1df1154 32190fe8 d53bf008 # display width
+main 1df117c 32190fe8 d53bf008 # display width
+main 1ac8770 7a409904 7100011f # accept shapes other than 16:9
+main 1ac8790 711e02bf d53bf008 # w8 = screen width
+main 1ac8794 32190fe8 6b0802bf # cmp w21, w8: largest width
+main 1ac87c8 711402bf b9007668 # str w8, [x19, #0x74]
+main 1ac87cc b9007668 d53bf008 # w8 = screen width
+main 1ac87d0 540000a1 6b0802bf # cmp w21, w8
+main 1ac87d4 710b429f 1a9f07e8 # cset w8, ne
+main 1ac87d8 54000061 7110e29f # cmp w20, #1080
+main 1ac87dc 2a1f03e8 1a9f07e9 # cset w9, ne
+main 1ac87e0 14000006 2a090108 # orr w8, w8, w9
+main 1ac87e4 711e02bf 711402bf # cmp w21, #1280
+main 1ac87e8 1a9f07e8 1a8803e8 # csel w8, wzr, w8, eq
+main 1ac87ec 7110e29f 14000003 # b: on
+main 1e04ad4 32190fe1 d53bf001 # window texture width
+main 1e04d24 32190fe1 d53bf001 # window texture width

@@ -65,7 +65,7 @@ fi
 
 step "Recompiling the game (several minutes)"
 python3 "$ROOT/tools/build.py" --game "$GAME" --out "$OUT"
-[ -f "$OUT/goodjob.cfg" ] || printf '# Good Job! PC settings\n# fps = 60 presents every frame (the Switch game runs at 30).\nfps = 30\n# resolution_scale = 2 renders at 2x (3840x2160); anisotropy = 16 sharper angled textures.\n# resolution_scale = 1\n# anisotropy = 16\n' > "$OUT/goodjob.cfg"
+[ -f "$OUT/goodjob.cfg" ] || printf '# Good Job! PC settings\n# In the game: F1, Home or both sticks opens the settings menu, F11 is full screen.\n# fps = 60 presents every frame (the Switch game runs at 30).\nfps = 30\n# resolution_scale = 2 renders at 2x (3840x2160); anisotropy = 16 sharper angled textures.\n# resolution_scale = 1\n# anisotropy = 16\n' > "$OUT/goodjob.cfg"
 if [ "$KEEP_BUILD" = 0 ]; then
     step "Removing build intermediates"
     rm -rf "$OUT/game-build" "$OUT/goodjob-plugin" "$ROOT/build/target"

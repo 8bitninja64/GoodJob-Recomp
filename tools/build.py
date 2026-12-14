@@ -75,6 +75,12 @@ def prepare_kirikae(src: Path) -> None:
         if old_want != want and old_tree == tree_hash():
             # Untouched since we patched it, with an older patch: back to the pinned commit, patch again.
             run(["git", "-C", src, "checkout", "--", "."])
+            # `checkout` keeps files the older patch had added; this patch brings its own copies of them.
+            for patch in patches:
+                lines = patch.read_text(encoding="utf-8").splitlines()
+                for at, line in enumerate(lines):
+                    if line.startswith("new file mode "):
+                        (src / lines[at - 1].rsplit(" b/", 1)[1]).unlink(missing_ok=True)
     for patch in patches:
         check = subprocess.run(["git", "-C", src, "apply", "--check", patch], capture_output=True)
         if check.returncode == 0:
@@ -127,6 +133,7 @@ def main() -> int:
     if not a.slow_regs:
         cmd.append("--fast-regs")
     cmd += ["--memory", a.memory, "--fp", a.fp]
+    cmd += ["--patch", ROOT / "patches" / "goodjob.words"]
     hot = ROOT / "profiles" / "goodjob.hot"
     if hot.exists():
         # Hot functions first and together in game.exe: fewer iTLB/cache misses.

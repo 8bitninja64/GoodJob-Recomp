@@ -11,3 +11,4 @@ path = "{src}/lib.rs"
 
 [dependencies]
 kirikae-rt = { path = '{rt}' }
+winit = "0.30"
