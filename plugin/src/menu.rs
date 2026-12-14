@@ -1,4 +1,5 @@
-//! The settings menu (F1, Home, or both sticks pressed in) and the keys that go with it.
+//! The settings menu (F1, Home, or both sticks pressed in) and the keys that go with it. The same pages also open
+//! inside the game's own Settings screen; `native.rs` draws them there.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -10,6 +11,7 @@ use kirikae_rt::{display, settings};
 use winit::keyboard::KeyCode;
 
 use crate::config;
+use crate::native;
 use crate::text::{self, Canvas, mix};
 
 const NAVY: u32 = 0x18284a;
@@ -48,6 +50,30 @@ const MAIN: &[Row] =
     &[Row::Fullscreen, Row::Fps, Row::Resolution, Row::Graphics, Row::Volume, Row::Rumble, Row::Controller, Row::ShowFps, Row::Close];
 const GRAPHICS: &[Row] = &[Row::Picture, Row::Shape, Row::Textures, Row::Shadows, Row::Contact, Row::Motion, Row::Back];
 const CONTROLLER: &[Row] = &[Row::SwapAb, Row::DeadZone, Row::Buttons, Row::Reset, Row::Back];
+
+/// What the game's own sounds are for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sound {
+    Move,
+    Submit,
+    Back,
+}
+
+/// The open page as the game's Settings screen shows it.
+pub struct View {
+    pub title: &'static str,
+    pub rows: Vec<ViewRow>,
+    pub cursor: usize,
+    /// Another number whenever something is different.
+    pub version: u64,
+}
+
+pub struct ViewRow {
+    pub label: String,
+    pub value: String,
+    /// Left and right change it.
+    pub arrows: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
@@ -90,6 +116,11 @@ enum Press {
 
 struct Menu {
     page: Option<Page>,
+    /// The page is in the game's Settings screen, not over the picture.
+    native: bool,
+    /// For the game's Settings screen to play.
+    sound: Option<Sound>,
+    accept_held: bool,
     cursor: usize,
     /// Waiting for a controller button for this entry of `MAPPABLE`.
     /// The button being chosen, since when, and whether the press that started it is over.
@@ -112,6 +143,9 @@ static MENU: Mutex<Option<Menu>> = Mutex::new(None);
 fn with<R>(f: impl FnOnce(&mut Menu) -> R) -> R {
     f(MENU.lock().unwrap().get_or_insert_with(|| Menu {
         page: None,
+        native: false,
+        sound: None,
+        accept_held: false,
         cursor: 0,
         choosing: None,
         draining: false,
@@ -186,7 +220,10 @@ fn value(row: Row) -> String {
             100 => "Strong".into(),
             n => format!("{n} %"),
         },
-        Row::Picture => crate::PICTURES[crate::picture()].0.into(),
+        Row::Picture => {
+            let name = crate::PICTURES[crate::picture()].0;
+            if crate::picture() == crate::started_picture() { name.into() } else { format!("{name} (next start)") }
+        }
         Row::Shape => if settings::KEEP_ASPECT.on() { "Black bars" } else { "Stretched" }.into(),
         Row::Motion => if settings::FRAME_QUEUE.on() { "Smoothest" } else { "Less delay" }.into(),
         Row::ShowFps => on(crate::show_fps()),
@@ -276,7 +313,8 @@ fn toggle_fullscreen() {
 }
 
 impl Menu {
-    fn open(&mut self) {
+    fn open(&mut self, native: bool) {
+        self.native = native;
         self.page = Some(Page::Main);
         self.cursor = 0;
         self.draining = false;
@@ -314,6 +352,12 @@ impl Menu {
         let rows = page.rows();
         let row = rows[self.cursor.min(rows.len() - 1)];
         self.version += 1;
+        self.sound = self.native.then_some(match press {
+            Press::Back => Sound::Back,
+            Press::Accept if matches!(row, Row::Back | Row::Close) => Sound::Back,
+            Press::Accept => Sound::Submit,
+            _ => Sound::Move,
+        });
         match press {
             Press::Up => self.cursor = (self.cursor + rows.len() - 1) % rows.len(),
             Press::Down => self.cursor = (self.cursor + 1) % rows.len(),
@@ -358,8 +402,14 @@ impl Menu {
         let opening = s.buttons & button::GUIDE != 0 || s.buttons & (button::STICK_L | button::STICK_R) == button::STICK_L | button::STICK_R;
         let opened = opening && !self.open_held;
         self.open_held = opening;
+        let accept = presses(s).contains(&Press::Accept);
+        let accepted = accept && !self.accept_held;
+        self.accept_held = accept;
         if opened && self.choosing.is_none() {
-            if self.page.is_some() { self.close() } else { self.open() }
+            if self.page.is_some() { self.close() } else { self.open(false) }
+        } else if accepted && self.page.is_none() && !self.draining && native::on_entry() {
+            self.open(true);
+            self.sound = Some(Sound::Submit);
         } else if self.choosing.is_some() {
             self.choose(s);
         } else if self.page.is_some() {
@@ -473,7 +523,7 @@ pub fn key(_p: &Process, code: KeyCode, pressed: bool, repeat: bool) -> bool {
         }
         KeyCode::F1 => {
             if pressed && !repeat {
-                if m.page.is_some() { m.close() } else { m.open() }
+                if m.page.is_some() { m.close() } else { m.open(false) }
             }
             true
         }
@@ -487,10 +537,58 @@ pub fn key(_p: &Process, code: KeyCode, pressed: bool, repeat: bool) -> bool {
     })
 }
 
+/// The open page, if it belongs in the game's Settings screen.
+pub fn view() -> Option<View> {
+    with(|m| {
+        let page = m.page.filter(|_| m.native)?;
+        let rows = page.rows();
+        let rows = rows.iter().map(|&row| {
+            let waiting = matches!((row, m.choosing), (Row::Button(k), Some((c, ..))) if k == c);
+            let value = if waiting { "Press a button...".into() } else { value(row).replace('×', "x") };
+            ViewRow { label: native_label(row), arrows: !value.is_empty() && !matches!(row, Row::Button(_)), value }
+        });
+        let title = if page == Page::Main { "Recomp Options" } else { page.title() };
+        Some(View { title, rows: rows.collect(), cursor: m.cursor, version: m.version })
+    })
+}
+
+/// The game's Settings screen closed, whoever closed it.
+pub fn leave_game_screen() {
+    with(|m| {
+        if m.native {
+            m.close();
+        }
+    });
+}
+
+pub fn take_sound() -> Option<Sound> {
+    with(|m| m.sound.take())
+}
+
+/// The game's list has large letters and little room.
+fn native_label(row: Row) -> String {
+    match row {
+        Row::Graphics => "Graphics".into(),
+        Row::Controller => "Controller".into(),
+        Row::Rumble => "Rumble strength".into(),
+        Row::ShowFps => "Show fps".into(),
+        Row::Close => "Back".into(),
+        Row::Textures => "Textures".into(),
+        Row::Shape => "Other windows".into(),
+        Row::SwapAb => "Swap A/B, X/Y".into(),
+        Row::DeadZone => "Dead zone".into(),
+        Row::Buttons => "Buttons".into(),
+        Row::Reset => "Reset".into(),
+        Row::Button(i) if i < 10 => format!("Button {}", ["A", "B", "X", "Y", "L", "R", "ZL", "ZR", "+", "-"][i]),
+        Row::Button(i) => button_name(i).into(),
+        _ => label(row),
+    }
+}
+
 /// The menu for a window of this size.
 pub fn overlay(width: u32, height: u32) -> Option<Arc<Overlay>> {
     with(|m| {
-        let page = m.page?;
+        let page = m.page.filter(|_| !m.native)?;
         if let Some((v, w, h, o)) = &m.drawn
             && (*v, *w, *h) == (m.version, width, height)
         {

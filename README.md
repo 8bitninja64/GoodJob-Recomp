@@ -70,8 +70,9 @@ tools/setup.sh --nsp "path/to/Good Job.nsp" --keys path/to/prod.keys
 
 ## Settings
 
-Press **F1**, **Home/Guide**, or **both sticks in** while playing. The menu works with a controller or the
-keyboard, changes the running game and saves to `goodjob.cfg` next to `game.exe`. **F11** or **Alt+Enter**
+Choose **Recomp Options** at the end of the game's own Settings screen (main menu or pause menu), or press
+**F1**, **Home/Guide**, or **both sticks in** at any time. Both have the same settings, work with a controller or
+the keyboard, change the running game and save to `goodjob.cfg` next to `game.exe`. **F11** or **Alt+Enter**
 switches full screen.
 
 `goodjob.cfg` holds one `key = value` per line; `#` starts a comment:

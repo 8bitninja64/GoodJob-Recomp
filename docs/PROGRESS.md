@@ -287,3 +287,12 @@ First play test: the user's controller (8BitDo Ultimate 2 over Bluetooth, 2DC8:6
 - Heat: at 2x 21:9 in 9-1 the GPU reached 80 C (the test guard's limit) on this laptop.
 - Remapping was tried in the game with scripted input (scripts now count as a controller, remapping included); not with a real pad.
 - Tests: all recompiler, shader, runtime (223 Windows, 224 Linux) and plugin tests pass. Linux (WSL, software Vulkan): builds, title screen in 16:9 and 21:9 with contact shading and shadows set; no level was played there.
+
+### All settings in the game's own Settings screen (2026-12-14)
+- Settings (main menu and pause menu) has a last row "Recomp Options" with every F1 setting. `menu.rs` still decides what the rows are and do; `native.rs` only shows them, in copies of the game's "Language" row, so the look, animation and sounds are the game's.
+- How the plugin gets into the game: `svc #0xF000+n` in `patches/goodjob.words` calls `GameHooks::guest` on the game's own thread with all registers, and `games::call` calls the game's functions back. Three places: the window manager's update (every frame), Settings shown, Settings hidden. Unity may only be used there.
+- Two traps: a window collects the rows it fades in once, so copies stay invisible until that list is made again (`FADE_LIST`); rows find their neighbours once, so the flag is cleared and the search repeated each time the screen opens (a level hides the Language row).
+- The game's font has no "×"; the rows write "x". The texts are English in every language, like F1.
+- `GOODJOB_NO_GAME_OPTIONS=1` leaves the game's screen alone.
+- Checked with scripted input: all pages, scrolling, reassigning a button, closing and reopening, 21:9, French and Italian, the pause menu in 9-1 with the frame rate (60 to 90) and resolution (1x to 2x) changed there and saved, play going on afterwards. Not checked: a real pad, the sounds by ear, Linux gameplay.
+- Linux: 224 runtime tests pass, the game builds and starts (software Vulkan).

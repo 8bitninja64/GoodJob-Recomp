@@ -24,7 +24,8 @@
 //! laptop it gave under 1 fps in the busiest level and slightly longer worst frames.
 //!
 //! Settings menu (`menu.rs`): F1, Home or both sticks pressed in. It changes the settings of a running game
-//! and saves them in `goodjob.cfg`. F11 and Alt+Enter switch to full screen.
+//! and saves them in `goodjob.cfg`. F11 and Alt+Enter switch to full screen. The same settings are in the game's
+//! own Settings screen under "Recomp Options" (`native.rs`; `GOODJOB_NO_GAME_OPTIONS=1` leaves that screen alone).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -36,10 +37,13 @@ use kirikae_rt::settings;
 
 mod config;
 mod menu;
+mod native;
 mod text;
 
 static FPS: AtomicU32 = AtomicU32::new(30);
 static PICTURE: AtomicU32 = AtomicU32::new(0);
+/// The shape the game was started with.
+static STARTED_PICTURE: AtomicU32 = AtomicU32::new(0);
 static SHOW_FPS: AtomicBool = AtomicBool::new(false);
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
@@ -64,6 +68,10 @@ pub(crate) fn picture() -> usize {
 
 pub(crate) fn set_picture(i: usize) {
     PICTURE.store(i.min(PICTURES.len() - 1) as u32, Relaxed);
+}
+
+pub(crate) fn started_picture() -> usize {
+    STARTED_PICTURE.load(Relaxed) as usize
 }
 
 pub(crate) fn show_fps() -> bool {
@@ -156,6 +164,7 @@ pub fn install() {
             None => eprintln!("goodjob: picture: {v:?} ignored"),
         }
     }
+    STARTED_PICTURE.store(picture() as u32, Relaxed);
     if picture() != 0 && std::env::var_os("KIRIKAE_DISPLAY_RES").is_none() {
         // As in `setting`: no thread runs yet.
         unsafe { std::env::set_var("KIRIKAE_DISPLAY_RES", format!("{}x1080", PICTURES[picture()].1)) };
@@ -169,5 +178,5 @@ pub fn install() {
     if fps() >= 60 {
         eprintln!("goodjob: {} fps mode", fps());
     }
-    install_hooks(GameHooks { pace_interval, presented, controls: menu::controls, key: menu::key, overlays });
+    install_hooks(GameHooks { pace_interval, presented, controls: menu::controls, key: menu::key, overlays, guest: native::guest });
 }

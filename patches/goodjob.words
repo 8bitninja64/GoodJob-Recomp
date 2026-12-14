@@ -18,3 +18,7 @@ main 1ac87e8 1a9f07e8 1a8803e8 # csel w8, wzr, w8, eq
 main 1ac87ec 7110e29f 14000003 # b: on
 main 1e04ad4 32190fe1 d53bf001 # window texture width
 main 1e04d24 32190fe1 d53bf001 # window texture width
+# Calls into the plugin (plugin/src/native.rs), each in place of `mov x1, xzr`.
+main b586c aa1f03e1 d41e0021 # 1: window manager, every frame
+main 29e8 aa1f03e1 d41e0041 # 2: settings window shows (x19)
+main 2ab0 aa1f03e1 d41e0061 # 3: settings window hides
