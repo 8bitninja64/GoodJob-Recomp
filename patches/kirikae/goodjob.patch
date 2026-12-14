@@ -6353,7 +6353,7 @@ index 163e36c..9a12a61 100644
 +    }
 +}
 diff --git a/crates/rt/src/display.rs b/crates/rt/src/display.rs
-index 8fdcb21..b5f75b7 100644
+index 8fdcb21..b1f83f2 100644
 --- a/crates/rt/src/display.rs
 +++ b/crates/rt/src/display.rs
 @@ -28,11 +28,18 @@ pub fn uncapped_fps(frames: u64, secs: f64, paced: u64) -> f64 {
@@ -6377,16 +6377,18 @@ index 8fdcb21..b5f75b7 100644
              let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
              eprintln!("kirikae: hitch: frame {} took {:.0} ms, ending at {:.3}", FRAMES.load(Ordering::Relaxed), (now - last).as_secs_f64() * 1e3, unix.as_secs_f64());
          }
-@@ -46,6 +53,8 @@ pub fn take_longest_frame() -> std::time::Duration {
+@@ -46,6 +53,10 @@ pub fn take_longest_frame() -> std::time::Duration {
  pub enum Shown {
      Frame(Frame),
      Gpu,
 +    /// `settings::FULLSCREEN` changed.
 +    Fullscreen,
++    /// The game asks to end, as the window's close button does.
++    Close,
  }
  
  static PROXY: OnceLock<Option<Mutex<EventLoopProxy<Shown>>>> = OnceLock::new();
-@@ -110,7 +119,6 @@ fn dumps(next: u64) -> bool {
+@@ -110,7 +121,6 @@ fn dumps(next: u64) -> bool {
  
  pub fn presented(p: &Process, dump: Option<&Frame>) {
      let n = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -6394,7 +6396,7 @@ index 8fdcb21..b5f75b7 100644
      if n == 1 {
          p.warn_once("display: first frame presented (Vulkan swapchain)".to_string());
      }
-@@ -134,6 +142,20 @@ fn write_dump(p: &Process, n: u64, frame: &Frame) {
+@@ -134,6 +144,30 @@ fn write_dump(p: &Process, n: u64, frame: &Frame) {
      }
  }
  
@@ -6403,6 +6405,16 @@ index 8fdcb21..b5f75b7 100644
 +    crate::settings::FULLSCREEN.set(on as i32);
 +    if let Some(Some(proxy)) = PROXY.get() {
 +        let _ = proxy.lock().unwrap().send_event(Shown::Fullscreen);
++    }
++}
++
++/// Ends the program as the window's close button does.
++pub fn close(p: &Process) {
++    match PROXY.get() {
++        Some(Some(proxy)) => {
++            let _ = proxy.lock().unwrap().send_event(Shown::Close);
++        }
++        _ => p.terminate(0),
 +    }
 +}
 +
@@ -6415,7 +6427,7 @@ index 8fdcb21..b5f75b7 100644
  pub fn start(p: &'static Process, title: String) {
      PROXY.get_or_init(|| {
          if headless() {
-@@ -172,7 +194,6 @@ pub fn start(p: &'static Process, title: String) {
+@@ -172,7 +206,6 @@ pub fn start(p: &'static Process, title: String) {
  
  pub fn present(p: &Process, frame: Frame) {
      let n = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -6423,7 +6435,20 @@ index 8fdcb21..b5f75b7 100644
      if n == 1 {
          p.warn_once(format!("display: first frame presented ({}x{})", frame.width, frame.height));
      }
-@@ -210,7 +231,7 @@ impl ApplicationHandler<Shown> for App {
+@@ -205,12 +238,20 @@ struct App {
+     counted: (u64, u64),
+ }
+ 
++impl App {
++    fn close(&self, el: &ActiveEventLoop) {
++        self.p.terminate(0);
++        self.p.gpu.shutdown();
++        el.exit();
++    }
++}
++
+ impl ApplicationHandler<Shown> for App {
+     fn resumed(&mut self, el: &ActiveEventLoop) {
          if self.window.is_some() {
              return;
          }
@@ -6432,7 +6457,7 @@ index 8fdcb21..b5f75b7 100644
          let window = match el.create_window(attrs) {
              Ok(w) => Rc::new(w),
              Err(e) => {
-@@ -225,6 +246,9 @@ impl ApplicationHandler<Shown> for App {
+@@ -225,12 +266,16 @@ impl ApplicationHandler<Shown> for App {
              }
              None => self.p.warn_once("display: unsupported window system; frames are read back instead".to_string()),
          }
@@ -6442,7 +6467,15 @@ index 8fdcb21..b5f75b7 100644
          set_window_size(window.inner_size());
          self.window = Some(window);
      }
-@@ -238,6 +262,11 @@ impl ApplicationHandler<Shown> for App {
+ 
+-    fn user_event(&mut self, _el: &ActiveEventLoop, shown: Shown) {
++    fn user_event(&mut self, el: &ActiveEventLoop, shown: Shown) {
+         match shown {
++            Shown::Close => self.close(el),
+             Shown::Frame(frame) if !self.gpu => {
+                 self.frame = Some(frame);
+                 if let Some(w) = &self.window {
+@@ -238,6 +283,11 @@ impl ApplicationHandler<Shown> for App {
                  }
              }
              Shown::Frame(_) => {}
@@ -6454,7 +6487,16 @@ index 8fdcb21..b5f75b7 100644
              Shown::Gpu => {
                  self.gpu = true;
                  self.frame = None;
-@@ -257,7 +286,11 @@ impl ApplicationHandler<Shown> for App {
+@@ -249,15 +299,15 @@ impl ApplicationHandler<Shown> for App {
+ 
+     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+         match event {
+-            WindowEvent::CloseRequested => {
+-                self.p.terminate(0);
+-                self.p.gpu.shutdown();
+-                el.exit();
+-            }
++            WindowEvent::CloseRequested => self.close(el),
              WindowEvent::RedrawRequested => self.draw(),
              WindowEvent::KeyboardInput { event, .. } => {
                  if let winit::keyboard::PhysicalKey::Code(code) = event.physical_key {
@@ -6467,7 +6509,7 @@ index 8fdcb21..b5f75b7 100644
                  }
              }
              WindowEvent::Focused(false) => crate::input::release_all(),
-@@ -332,3 +365,13 @@ impl App {
+@@ -332,3 +382,13 @@ impl App {
          }
      }
  }

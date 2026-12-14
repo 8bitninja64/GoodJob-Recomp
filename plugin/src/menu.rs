@@ -43,12 +43,17 @@ enum Row {
     Buttons,
     Reset,
     Back,
+    Exit,
+    Stay,
+    Quit,
     Button(usize),
 }
 
 const MAIN: &[Row] =
-    &[Row::Fullscreen, Row::Fps, Row::Resolution, Row::Graphics, Row::Volume, Row::Rumble, Row::Controller, Row::ShowFps, Row::Close];
+    &[Row::Fullscreen, Row::Fps, Row::Resolution, Row::Graphics, Row::Volume, Row::Rumble, Row::Controller, Row::ShowFps, Row::Exit, Row::Close];
 const GRAPHICS: &[Row] = &[Row::Picture, Row::Shape, Row::Textures, Row::Shadows, Row::Contact, Row::Motion, Row::Back];
+/// "Keep playing" comes first: pressing twice by accident must not end a level.
+const EXIT: &[Row] = &[Row::Stay, Row::Quit];
 const CONTROLLER: &[Row] = &[Row::SwapAb, Row::DeadZone, Row::Buttons, Row::Reset, Row::Back];
 
 /// What the game's own sounds are for.
@@ -81,12 +86,15 @@ enum Page {
     Graphics,
     Controller,
     Buttons,
+    Exit,
 }
 
 impl Page {
-    fn rows(self) -> Vec<Row> {
+    /// In the game's Settings screen (`native`) "Exit Game" has a row of its own outside these pages.
+    fn rows(self, native: bool) -> Vec<Row> {
         match self {
-            Page::Main => MAIN.to_vec(),
+            Page::Main => MAIN.iter().copied().filter(|r| !native || *r != Row::Exit).collect(),
+            Page::Exit => EXIT.to_vec(),
             Page::Graphics => GRAPHICS.to_vec(),
             Page::Controller => CONTROLLER.to_vec(),
             Page::Buttons => (0..input::MAPPABLE.len()).map(Row::Button).chain([Row::Back]).collect(),
@@ -99,6 +107,7 @@ impl Page {
             Page::Graphics => "Graphics",
             Page::Controller => "Controller",
             Page::Buttons => "Buttons",
+            Page::Exit => "Exit Game?",
         }
     }
 }
@@ -118,6 +127,8 @@ struct Menu {
     page: Option<Page>,
     /// The page is in the game's Settings screen, not over the picture.
     native: bool,
+    /// The program is to end.
+    quit: bool,
     /// For the game's Settings screen to play.
     sound: Option<Sound>,
     accept_held: bool,
@@ -144,6 +155,7 @@ fn with<R>(f: impl FnOnce(&mut Menu) -> R) -> R {
     f(MENU.lock().unwrap().get_or_insert_with(|| Menu {
         page: None,
         native: false,
+        quit: false,
         sound: None,
         accept_held: false,
         cursor: 0,
@@ -235,7 +247,7 @@ fn value(row: Row) -> String {
         Row::SwapAb => on(settings::SWAP_AB.on()),
         Row::DeadZone => format!("{} %", settings::DEAD_ZONE.get()),
         Row::Button(i) => source_name(input::source(i)).into(),
-        Row::Graphics | Row::Controller | Row::Close | Row::Buttons | Row::Reset | Row::Back => String::new(),
+        Row::Graphics | Row::Controller | Row::Close | Row::Buttons | Row::Reset | Row::Back | Row::Exit | Row::Stay | Row::Quit => String::new(),
     }
 }
 
@@ -261,6 +273,9 @@ fn label(row: Row) -> String {
         Row::Buttons => "Change buttons...",
         Row::Reset => "Reset controller settings",
         Row::Back => "Back",
+        Row::Exit => "Exit Game...",
+        Row::Stay => "Keep playing",
+        Row::Quit => "Exit Game",
         Row::Button(i) => return format!("Game button {}", button_name(i)),
     }
     .into()
@@ -281,6 +296,7 @@ fn hint(row: Row) -> &'static str {
         Row::Rumble => "Strength of the controller's vibration",
         Row::SwapAb => "For controllers with Xbox-style labels",
         Row::DeadZone => "Raise it if the character moves on its own",
+        Row::Quit => "Closes the program",
         Row::Buttons | Row::Button(_) => "Select one, then press the button to use",
         _ => "",
     }
@@ -313,9 +329,9 @@ fn toggle_fullscreen() {
 }
 
 impl Menu {
-    fn open(&mut self, native: bool) {
+    fn open(&mut self, page: Page, native: bool) {
         self.native = native;
-        self.page = Some(Page::Main);
+        self.page = Some(page);
         self.cursor = 0;
         self.draining = false;
         self.version += 1;
@@ -335,7 +351,7 @@ impl Menu {
 
     fn go(&mut self, page: Page, row: Row) {
         self.page = Some(page);
-        self.cursor = page.rows().iter().position(|r| *r == row).unwrap_or(0);
+        self.cursor = page.rows(self.native).iter().position(|r| *r == row).unwrap_or(0);
     }
 
     fn back(&mut self) {
@@ -343,18 +359,19 @@ impl Menu {
             Some(Page::Buttons) => self.go(Page::Controller, Row::Buttons),
             Some(Page::Graphics) => self.go(Page::Main, Row::Graphics),
             Some(Page::Controller) => self.go(Page::Main, Row::Controller),
+            Some(Page::Exit) if !self.native => self.go(Page::Main, Row::Exit),
             _ => self.close(),
         }
     }
 
     fn press(&mut self, press: Press) {
         let Some(page) = self.page else { return };
-        let rows = page.rows();
+        let rows = page.rows(self.native);
         let row = rows[self.cursor.min(rows.len() - 1)];
         self.version += 1;
         self.sound = self.native.then_some(match press {
             Press::Back => Sound::Back,
-            Press::Accept if matches!(row, Row::Back | Row::Close) => Sound::Back,
+            Press::Accept if matches!(row, Row::Back | Row::Close | Row::Stay) => Sound::Back,
             Press::Accept => Sound::Submit,
             _ => Sound::Move,
         });
@@ -369,6 +386,12 @@ impl Menu {
                 Row::Controller => self.go(Page::Controller, Row::SwapAb),
                 Row::Buttons => self.go(Page::Buttons, Row::Button(0)),
                 Row::Close | Row::Back => self.back(),
+                Row::Exit => self.go(Page::Exit, Row::Stay),
+                Row::Stay => self.close(),
+                Row::Quit => {
+                    self.close();
+                    self.quit = true;
+                }
                 Row::Button(i) => {
                     input::take_pressed();
                     self.choosing = Some((i, Instant::now(), false));
@@ -406,9 +429,9 @@ impl Menu {
         let accepted = accept && !self.accept_held;
         self.accept_held = accept;
         if opened && self.choosing.is_none() {
-            if self.page.is_some() { self.close() } else { self.open(false) }
-        } else if accepted && self.page.is_none() && !self.draining && native::on_entry() {
-            self.open(true);
+            if self.page.is_some() { self.close() } else { self.open(Page::Main, false) }
+        } else if accepted && self.page.is_none() && !self.draining && let Some(entry) = native::on_entry() {
+            self.open(if entry == native::Entry::Exit { Page::Exit } else { Page::Main }, true);
             self.sound = Some(Sound::Submit);
         } else if self.choosing.is_some() {
             self.choose(s);
@@ -497,8 +520,12 @@ fn change(row: Row, by: i32, wrap: bool) {
     }
 }
 
-pub fn controls(_p: &Process, s: &PadState) -> bool {
-    with(|m| m.controls(s))
+pub fn controls(p: &Process, s: &PadState) -> bool {
+    let (ours, quit) = with(|m| (m.controls(s), std::mem::take(&mut m.quit)));
+    if quit {
+        display::close(p);
+    }
+    ours
 }
 
 pub fn key(_p: &Process, code: KeyCode, pressed: bool, repeat: bool) -> bool {
@@ -523,7 +550,7 @@ pub fn key(_p: &Process, code: KeyCode, pressed: bool, repeat: bool) -> bool {
         }
         KeyCode::F1 => {
             if pressed && !repeat {
-                if m.page.is_some() { m.close() } else { m.open(false) }
+                if m.page.is_some() { m.close() } else { m.open(Page::Main, false) }
             }
             true
         }
@@ -541,7 +568,7 @@ pub fn key(_p: &Process, code: KeyCode, pressed: bool, repeat: bool) -> bool {
 pub fn view() -> Option<View> {
     with(|m| {
         let page = m.page.filter(|_| m.native)?;
-        let rows = page.rows();
+        let rows = page.rows(true);
         let rows = rows.iter().map(|&row| {
             let waiting = matches!((row, m.choosing), (Row::Button(k), Some((c, ..))) if k == c);
             let value = if waiting { "Press a button...".into() } else { value(row).replace('×', "x") };
@@ -603,7 +630,7 @@ pub fn overlay(width: u32, height: u32) -> Option<Arc<Overlay>> {
 fn draw(page: Page, cursor: usize, choosing: Option<usize>, width: u32, height: u32) -> Overlay {
     // Sizes are for a 720 pixel high window; narrow windows shrink everything.
     let u = (height as f32 / 720.0).min(width as f32 / 700.0);
-    let rows = page.rows();
+    let rows = page.rows(false);
     let (head, line, foot, pad) = (64.0 * u, 39.0 * u, 50.0 * u, 28.0 * u);
     let (w, h) = (640.0 * u, head + line * rows.len() as f32 + 12.0 * u + foot);
     let (w, h) = ((w as u32).min(width), (h as u32).min(height));
@@ -667,6 +694,15 @@ mod tests {
     }
 
     #[test]
+    fn exit_needs_a_second_choice() {
+        for native in [false, true] {
+            let page = Page::Exit;
+            assert_eq!(page.rows(native), [Row::Stay, Row::Quit]);
+            assert_eq!(Page::Main.rows(native).contains(&Row::Exit), !native);
+        }
+    }
+
+    #[test]
     fn steps_stay_in_the_list() {
         assert_eq!(step(FPS, 30, -1), 30);
         assert_eq!(step(TEXTURES, 4, 1), 8);
@@ -677,7 +713,7 @@ mod tests {
     #[test]
     fn every_page_fits_small_and_large_windows() {
         for (w, h) in [(320, 180), (640, 480), (1280, 720), (3840, 1600)] {
-            for page in [Page::Main, Page::Graphics, Page::Controller, Page::Buttons] {
+            for page in [Page::Main, Page::Graphics, Page::Controller, Page::Buttons, Page::Exit] {
                 let o = draw(page, 0, None, w, h);
                 assert!(o.x + o.width <= w && o.y + o.height <= h, "{page:?} {w}x{h}");
                 assert_eq!(o.pixels.len(), (o.width * o.height) as usize);

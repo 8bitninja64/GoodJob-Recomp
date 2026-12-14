@@ -1,6 +1,6 @@
 //! The settings inside the game's own Settings screen (main menu and pause menu): a row "Recomp Options" at the
 //! end of the game's list opens a list that looks and moves like the game's, because it is made of copies of its
-//! "Language" row. What the rows are and do is `menu.rs`, the same as for F1.
+//! "Language" row. A row "Exit Game" below it opens such a list too, to confirm. What the rows are and do is `menu.rs`, the same as for F1.
 //!
 //! `patches/goodjob.words` puts three calls into the game (`guest`): the window manager's update, every frame on
 //! the game's main thread, and the Settings window showing and hiding. Only there may Unity be used.
@@ -9,7 +9,7 @@
 //! objects and transforms are looked up from them each time.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use kirikae_rt::cpu::Cpu;
 use kirikae_rt::games;
@@ -71,19 +71,30 @@ struct Screen {
     title: u64,
     /// The game's list and ours.
     lists: [u64; 2],
-    entry: Row,
-    entry_id: u64,
+    /// Our rows in the game's list, as in `ENTRIES`, their objects' ids, and the one last selected.
+    entries: [Row; 2],
+    entry_ids: [u64; 2],
+    used: usize,
     rows: Vec<Row>,
     /// The version of the menu that is shown, `None` while the game's list is.
     shown: Option<u64>,
 }
 
 static SCREEN: Mutex<Option<Screen>> = Mutex::new(None);
-/// The row "Recomp Options" is the selected one.
-static ON_ENTRY: AtomicBool = AtomicBool::new(false);
+/// A row of ours in the game's list.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Entry {
+    Options,
+    Exit,
+}
 
-pub fn on_entry() -> bool {
-    ON_ENTRY.load(Relaxed)
+const ENTRIES: [(Entry, &str, &str); 2] = [(Entry::Options, "RecompOptions", "Recomp Options"), (Entry::Exit, "ExitGame", "Exit Game")];
+
+/// Which of `ENTRIES` is the selected row, counted from 1; 0 for none.
+static ON_ENTRY: AtomicU8 = AtomicU8::new(0);
+
+pub fn on_entry() -> Option<Entry> {
+    ENTRIES.get((ON_ENTRY.load(Relaxed) as usize).wrapping_sub(1)).map(|e| e.0)
 }
 
 /// The part of a page to show: its first row and how many.
@@ -208,9 +219,12 @@ impl Game<'_> {
         let ours = self.component(ours, "VerticalLayoutGroup");
 
         let list_transform = self.call(at::TRANSFORM, &[list]);
-        let entry = self.row(language, list_transform, "RecompOptions")?;
-        self.show(entry.body, true);
-        self.fill(entry, "Recomp Options", "", false);
+        let mut entries = [Row::default(); 2];
+        for (entry, (_, name, words)) in entries.iter_mut().zip(ENTRIES) {
+            *entry = self.row(language, list_transform, name)?;
+            self.show(entry.body, true);
+            self.fill(*entry, words, "", false);
+        }
         // The window fades its rows in and out from a list it made before these were there.
         let window_object = self.object(window);
         let fade = self.component(window_object, "VisibilityBroadcaster");
@@ -218,12 +232,14 @@ impl Game<'_> {
             return None;
         }
         self.call(at::FADE_LIST, &[fade]);
-        let entry_object = self.object(entry.body);
-        let entry_id = self.call(at::INSTANCE_ID, &[entry_object]) as u32 as u64;
-        Some(Screen { window, title, lists: [list, ours], entry, entry_id, rows, ..Default::default() }).filter(|_| ours != 0)
+        let entry_ids = entries.map(|e| {
+            let object = self.object(e.body);
+            self.call(at::INSTANCE_ID, &[object]) as u32 as u64
+        });
+        Some(Screen { window, title, lists: [list, ours], entries, entry_ids, rows, ..Default::default() }).filter(|_| ours != 0)
     }
 
-    /// Lets every row of the game's list find its neighbours again, now that there is one more.
+    /// Lets every row of the game's list find its neighbours again, now that there are more.
     fn connect(&mut self, list: u64) {
         let t = self.call(at::TRANSFORM, &[list]);
         let n = self.call(at::CHILD_COUNT, &[t]) as u32 as u64;
@@ -291,7 +307,7 @@ impl Game<'_> {
         }
         self.show(s.lists[0], true);
         if let Some(m) = manager {
-            self.select(m, s.entry);
+            self.select(m, s.entries[s.used]);
         }
         self.show(s.lists[1], false);
         self.call(at::TRANSLATE, &[s.title]);
@@ -314,8 +330,16 @@ impl Game<'_> {
             self.play(manager, sound);
         }
         let selected = self.call(at::SELECTED, &[manager]);
-        let entry = s.shown.is_none() && selected != 0 && self.call(at::INSTANCE_ID, &[selected]) as u32 as u64 == s.entry_id;
-        ON_ENTRY.store(entry, Relaxed);
+        let entry = if s.shown.is_none() && selected != 0 {
+            let id = self.call(at::INSTANCE_ID, &[selected]) as u32 as u64;
+            s.entry_ids.iter().position(|e| *e == id)
+        } else {
+            None
+        };
+        if let Some(i) = entry {
+            s.used = i;
+        }
+        ON_ENTRY.store(entry.map_or(0, |i| i as u8 + 1), Relaxed);
     }
 }
 
@@ -364,7 +388,7 @@ fn run(c: &mut Cpu, hook: u16) {
             3 if s.open => {
                 g.leave_page(s, None);
                 s.open = false;
-                ON_ENTRY.store(false, Relaxed);
+                ON_ENTRY.store(0, Relaxed);
                 menu::leave_game_screen();
             }
             _ => {}

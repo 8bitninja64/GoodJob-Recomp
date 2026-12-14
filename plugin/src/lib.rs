@@ -25,7 +25,7 @@
 //!
 //! Settings menu (`menu.rs`): F1, Home or both sticks pressed in. It changes the settings of a running game
 //! and saves them in `goodjob.cfg`. F11 and Alt+Enter switch to full screen. The same settings are in the game's
-//! own Settings screen under "Recomp Options" (`native.rs`; `GOODJOB_NO_GAME_OPTIONS=1` leaves that screen alone).
+//! own Settings screen under "Recomp Options" (`native.rs`; `GOODJOB_NO_GAME_OPTIONS=1` leaves that screen alone), with "Exit Game" below it; both menus ask before they exit.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};

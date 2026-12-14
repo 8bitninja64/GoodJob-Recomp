@@ -77,6 +77,8 @@ Choose **Recomp Options** at the end of the game's own Settings screen (main men
 the keyboard, change the running game and save to `goodjob.cfg` next to `game.exe`. **F11** or **Alt+Enter**
 switches full screen.
 
+**Exit Game**, below Recomp Options and in the F1 menu, closes the game after asking once more.
+
 `goodjob.cfg` holds one `key = value` per line; `#` starts a comment:
 
 | Setting | Values | Effect |

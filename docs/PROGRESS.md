@@ -326,3 +326,8 @@ First play test: the user's controller (8BitDo Ultimate 2 over Bluetooth, 2DC8:6
 
 - "Headroom" is the fps without the limit that the stats line estimates. Late frames leave out the test's own screenshot every 600 frames (50-76 ms each); earlier "worst frame" figures from this script include those. Late frames did not get fewer: their cause is not average code speed. The 9-1 difference (14 / 24) comes from the first pair of runs (12 / 19); the second had 2 / 5.
 - `tools/build.py` uses Zig 0.17 when it finds it (PATH or `../_Tools/zig-*`), Windows only; `--no-clang` or no Zig gives the Cranelift build. Code generation 61 s -> 148 s. Not tested: the Clang path on Linux, whole levels played to the end, a person playing.
+
+### Exit Game in the menus (2026-12-14)
+- Settings (main menu and pause menu) has a row "Exit Game" below "Recomp Options"; the F1 menu has one above "Close". Both open a page "Exit Game?" with "Keep playing" selected, so pressing twice by accident does not end a level.
+- Choosing "Exit Game" does the same as the window's close button: `display::close` in the runtime asks the window's thread to end the program; without a window (headless) it ends the process directly.
+- Checked with scripted input: "Keep playing" returns to the row, Recomp Options still opens, exit from the main menu, from the pause menu in 9-1 and from F1 in a window; each time the program ended by itself with exit code 0 and no panic. The final Clang build was checked from the main menu only. Not checked: a real pad, full screen, Linux, and exiting while the game is writing a save.
