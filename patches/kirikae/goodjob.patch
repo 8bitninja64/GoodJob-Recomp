@@ -916,7 +916,7 @@ index e9e60b7..b928d42 100644
 +    validate(&shader.spirv);
 +}
 diff --git a/crates/recomp/src/clif.rs b/crates/recomp/src/clif.rs
-index 75d28d6..0849999 100644
+index 75d28d6..15020b9 100644
 --- a/crates/recomp/src/clif.rs
 +++ b/crates/recomp/src/clif.rs
 @@ -1,4 +1,4 @@
@@ -2837,7 +2837,7 @@ index 75d28d6..0849999 100644
  }
  
  fn entries_object(isa: OwnedTargetIsa, entries: &BTreeSet<u64>) -> Result<Vec<u8>, String> {
-@@ -1368,6 +2666,27 @@ fn entries_object(isa: OwnedTargetIsa, entries: &BTreeSet<u64>) -> Result<Vec<u8
+@@ -1368,6 +2666,29 @@ fn entries_object(isa: OwnedTargetIsa, entries: &BTreeSet<u64>) -> Result<Vec<u8
      c.module.finish().emit().map_err(|e| e.to_string())
  }
  
@@ -2848,7 +2848,7 @@ index 75d28d6..0849999 100644
 +    let target = if cfg!(windows) { "x86_64-windows-msvc" } else { "x86_64-linux-gnu" };
 +    let extra = std::env::var("KIRIKAE_LLVM_FLAGS").unwrap_or_default();
 +    let out = std::process::Command::new(zig)
-+        .args(["cc", "-c", "-O2", "-target", target, "-mcpu=native", "-Wno-override-module", "-fno-function-sections"])
++        .args(["cc", "-c", "-O3", "-mllvm", "-inline-threshold=1500", "-target", target, "-mcpu=native", "-Wno-override-module", "-fno-function-sections"])
 +        .args(extra.split_whitespace())
 +        .arg(&source)
 +        .arg("-o")
@@ -2859,13 +2859,15 @@ index 75d28d6..0849999 100644
 +        let text = String::from_utf8_lossy(&out.stderr);
 +        return Err(format!("Clang on {}: {}", source.display(), text.lines().take(12).collect::<Vec<_>>().join("\n")));
 +    }
++    // Large, and of use only when Clang fails.
++    let _ = std::fs::remove_file(&source);
 +    Ok(())
 +}
 +
  pub struct CompileReport {
      pub objects: Vec<PathBuf>,
      pub functions: usize,
-@@ -1377,20 +2696,31 @@ pub struct CompileReport {
+@@ -1377,20 +2698,32 @@ pub struct CompileReport {
  pub fn compile_program(
      space: &CodeSpace,
      entries: &BTreeSet<u64>,
@@ -2892,13 +2894,14 @@ index 75d28d6..0849999 100644
      let instructions = AtomicUsize::new(0);
      let failure: Mutex<Option<String>> = Mutex::new(None);
 +    let leaves: Mutex<HashMap<u64, Option<std::sync::Arc<crate::Function>>>> = Mutex::new(HashMap::new());
-+    // Experiment: compile this many of the hottest functions with Clang.
++    // With `KIRIKAE_LLVM` (the path of zig), Clang compiles the hottest
++    // functions: all of the hot list, or the first `KIRIKAE_LLVM_HOT`.
 +    let clang = std::env::var_os("KIRIKAE_LLVM");
 +    let llvm_functions: usize = std::env::var("KIRIKAE_LLVM_HOT").ok().and_then(|n| n.parse().ok()).unwrap_or(usize::MAX);
      let obj_path = |i: usize| dir.join(format!("chunk{i:05}.obj"));
  
      std::thread::scope(|scope| {
-@@ -1404,11 +2734,29 @@ pub fn compile_program(
+@@ -1404,11 +2737,29 @@ pub fn compile_program(
                      let result = (|| -> Result<(), String> {
                          let mut c = object_compiler(isa.clone(), &format!("chunk{i}"))?;
                          c.set_fast_regs(fast_regs);
@@ -2930,18 +2933,21 @@ index 75d28d6..0849999 100644
                      })();
 diff --git a/crates/recomp/src/clif/llvm.rs b/crates/recomp/src/clif/llvm.rs
 new file mode 100644
-index 0000000..d01a1f0
+index 0000000..1ddef10
 --- /dev/null
 +++ b/crates/recomp/src/clif/llvm.rs
-@@ -0,0 +1,723 @@
+@@ -0,0 +1,741 @@
 +//! A second back end for the hottest functions: the same Cranelift IR the other
 +//! functions are compiled from, written out as LLVM IR for Clang to optimise.
 +//!
-+//! What LLVM may assume is kept to what Cranelift's IR promises. Two things
++//! What LLVM may assume is kept to what Cranelift's IR promises. Three things
 +//! need more than a one-to-one translation:
 +//! - Cranelift never reorders memory accesses, and x86 keeps them in order, so
 +//!   the lifter drops the guest's weaker barriers. LLVM does reorder them; the
 +//!   instructions that order memory are marked with a source location (`Order`).
++//! - The host flushes subnormals to zero while guest code runs with FPCR.FZ, so
++//!   `x * 1.0` is not `x`. LLVM simplifies plain arithmetic as if it were; the
++//!   constrained operations (`strict`) keep every step that rounds.
 +//! - The guest's address 0 is host address 0 in `MemMode::Direct`.
 +
 +use std::collections::BTreeMap;
@@ -2996,8 +3002,8 @@ index 0000000..d01a1f0
 +        }
 +        out.push_str(&self.body);
 +        out.push_str(
-+            "\nattributes #0 = { nounwind uwtable null_pointer_is_valid \"denormal-fp-math\"=\"dynamic,dynamic\" \"frame-pointer\"=\"none\" }\n\
-+             attributes #1 = { nounwind }\n\
++            "\nattributes #0 = { nounwind strictfp uwtable null_pointer_is_valid \"denormal-fp-math\"=\"dynamic,dynamic\" \"frame-pointer\"=\"none\" }\n\
++             attributes #1 = { nounwind strictfp }\n\
 +             !0 = distinct !{!0, !\"memory\"}\n\
 +             !1 = distinct !{!1, !0, !\"state\"}\n\
 +             !2 = distinct !{!2, !0, !\"guest\"}\n\
@@ -3151,6 +3157,21 @@ index 0000000..d01a1f0
 +        let types: Vec<&str> = args.iter().map(|a| type_of(a)).collect();
 +        self.text.declare(name, format!("declare {ret} @{name}({})", types.join(", ")));
 +        format!("call {ret} @{name}({})", args.join(", "))
++    }
++
++    /// Floating-point arithmetic LLVM may not simplify away (see the top).
++    fn strict(&mut self, name: &str, args: &[Value], t: ir::Type) -> String {
++        let from = self.ty(args[0]);
++        let mut full = format!("llvm.experimental.constrained.{name}.{}", suffix(t));
++        if from != t {
++            full += &format!(".{}", suffix(from));
++        }
++        let mut list: Vec<String> = args.iter().map(|&a| self.arg(a)).collect();
++        if name != "fpext" {
++            list.push("metadata !\"round.dynamic\"".into());
++        }
++        list.push("metadata !\"fpexcept.ignore\"".into());
++        self.intrinsic(&full, &ty(t), &list) + " #1"
 +    }
 +
 +    /// `v` bit for bit as a value of type `to`.
@@ -3338,15 +3359,17 @@ index 0000000..d01a1f0
 +            O::Imul => "mul",
 +            O::Udiv => "udiv",
 +            O::Sdiv => "sdiv",
-+            O::Fadd => "fadd",
-+            O::Fsub => "fsub",
-+            O::Fmul => "fmul",
-+            O::Fdiv => "fdiv",
++            O::Fadd => return Some(self.strict("fadd", args, t)),
++            O::Fsub => return Some(self.strict("fsub", args, t)),
++            O::Fmul => return Some(self.strict("fmul", args, t)),
++            O::Fdiv => return Some(self.strict("fdiv", args, t)),
++            O::Fma => return Some(self.strict("fma", args, t)),
++            O::Sqrt => return Some(self.strict("sqrt", args, t)),
++            O::Fpromote => return Some(self.strict("fpext", args, t)),
++            O::Fdemote => return Some(self.strict("fptrunc", args, t)),
 +            O::Ireduce => return Some(self.convert("trunc", args, t)),
 +            O::Uextend => return Some(self.convert("zext", args, t)),
 +            O::Sextend => return Some(self.convert("sext", args, t)),
-+            O::Fpromote => return Some(self.convert("fpext", args, t)),
-+            O::Fdemote => return Some(self.convert("fptrunc", args, t)),
 +            O::FcvtFromUint => return Some(self.convert("uitofp", args, t)),
 +            O::FcvtFromSint => return Some(self.convert("sitofp", args, t)),
 +            O::Bitcast => return Some(self.convert("bitcast", args, t)),
@@ -3358,13 +3381,11 @@ index 0000000..d01a1f0
 +                    O::Smax => "smax",
 +                    O::Fmin => "minimum",
 +                    O::Fmax => "maximum",
-+                    O::Sqrt => "sqrt",
 +                    O::Ceil => "ceil",
 +                    O::Floor => "floor",
 +                    O::Trunc => "trunc",
 +                    O::Nearest => "roundeven",
 +                    O::Fabs => "fabs",
-+                    O::Fma => "fma",
 +                    O::Bswap => "bswap",
 +                    O::Bitrev => "bitreverse",
 +                    O::Popcnt => "ctpop",
@@ -5484,6 +5505,74 @@ index 0000000..1bd11ec
 +        }
 +        let functions = GetProcAddress(module, c"functions".as_ptr().cast()) as *const *const u8;
 +        (0..count).map(|i| functions.add(i).read()).collect()
++    }
++}
+diff --git a/crates/recomp/tests/llvm_order.rs b/crates/recomp/tests/llvm_order.rs
+new file mode 100644
+index 0000000..ac482f5
+--- /dev/null
++++ b/crates/recomp/tests/llvm_order.rs
+@@ -0,0 +1,62 @@
++//! LLVM may reorder plain memory accesses, so each guest instruction that
++//! orders memory must say so in the LLVM IR.
++
++use std::collections::BTreeSet;
++
++use cranelift_jit::{JITBuilder, JITModule};
++use kirikae_a64::lift;
++use kirikae_recomp::clif::{host_isa, Compiler};
++use kirikae_recomp::{Block, Function};
++
++/// The LLVM IR of `word` followed by a return.
++fn text(word: u32) -> String {
++    let b = JITBuilder::with_isa(host_isa().unwrap(), cranelift_module::default_libcall_names());
++    let mut c = Compiler::new(JITModule::new(b)).unwrap();
++    c.set_llvm();
++    let insns = vec![lift(0x1000, word), lift(0x1004, 0xd65f_03c0)];
++    let f = Function { entry: 0x1000, blocks: vec![Block { start: 0x1000, insns, next: 0x1008 }] };
++    c.compile(&f, &BTreeSet::from([0x1000])).unwrap();
++    c.take_llvm()
++}
++
++fn check(word: u32, what: &str, count: usize) {
++    let t = text(word);
++    assert_eq!(t.matches(what).count(), count, "{word:08x}: {what}\n{t}");
++}
++
++#[test]
++fn ordering_instructions_order_memory() {
++    const FULL: &str = "  fence seq_cst";
++    const WEAK: &str = "  fence syncscope(\"singlethread\") seq_cst";
++    // LDAR and LDAXR of 1, 2, 4 and 8 bytes.
++    for w in [0x08df_fc20, 0x48df_fc20, 0x88df_fc20, 0xc8df_fc20, 0x085f_fc20, 0x485f_fc20, 0x885f_fc20, 0xc85f_fc20] {
++        check(w, "load atomic", 1);
++        check(w, " acquire, ", 1);
++    }
++    check(0xc87f_8c20, "load atomic", 2); // LDAXP
++    // STLR: a release store, then the full fence the lifter adds.
++    for w in [0x089f_fc20, 0x489f_fc20, 0x889f_fc20, 0xc89f_fc20] {
++        check(w, "store atomic", 1);
++        check(w, " release, ", 1);
++        check(w, FULL, 1);
++    }
++    // LDXR orders nothing; STXR and STLXR are compare-and-swaps.
++    check(0xc85f_7c20, "atomic", 0);
++    for w in [0xc802_7c20, 0xc802_fc20] {
++        check(w, "cmpxchg", 1);
++    }
++    // DMB ISH, DSB SY; DMB ISHLD, ISHST, OSHLD.
++    for w in [0xd503_3bbf, 0xd503_3f9f] {
++        check(w, FULL, 1);
++        check(w, WEAK, 0);
++    }
++    for w in [0xd503_39bf, 0xd503_3abf, 0xd503_31bf] {
++        check(w, WEAK, 1);
++        check(w, FULL, 0);
++    }
++    // Plain accesses stay plain.
++    for w in [0xf940_0020, 0xf900_0020, 0xa940_0820] {
++        check(w, "atomic", 0);
++        check(w, "fence", 0);
 +    }
 +}
 diff --git a/crates/recomp/tests/vector_regs.rs b/crates/recomp/tests/vector_regs.rs

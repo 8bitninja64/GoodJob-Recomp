@@ -11,6 +11,10 @@ Steps:
 
 Needs Git, Python 3, Rust (cargo) and, on Windows, the MSVC build tools. If cargo is not on PATH and
 ../_Tools/rust exists, that toolchain is used.
+
+Optional: Zig 0.17 (for the Clang in it), on PATH or as ../_Tools/zig-*/zig.exe. On Windows the busiest
+functions then go through Clang: about 9 % faster, 1.5 minutes more to build. Without it, or with
+--no-clang, everything goes through Cranelift.
 """
 import argparse
 import hashlib
@@ -44,6 +48,21 @@ def toolchain_env() -> dict:
     # A short target folder: the MSVC linker fails on paths over 260 characters.
     env.setdefault("CARGO_TARGET_DIR", str(TOOLS / "kt") if TOOLS.exists() else str(ROOT / "build" / "target"))
     return env
+
+
+def find_zig() -> str | None:
+    """Zig 0.17, whose Clang the generated LLVM IR was tested with."""
+    exe = "zig.exe" if os.name == "nt" else "zig"
+    for cand in (shutil.which("zig"), *sorted(TOOLS.glob("zig-*/" + exe), reverse=True)):
+        if not cand:
+            continue
+        try:
+            version = subprocess.run([str(cand), "version"], capture_output=True, text=True).stdout.strip()
+        except OSError:
+            continue
+        if version.startswith("0.17."):
+            return str(cand)
+    return None
 
 
 def kirikae_source() -> Path:
@@ -107,6 +126,7 @@ def main() -> int:
     ap.add_argument("--fp", choices=["fast", "exact"], default=os.environ.get("KIRIKAE_FP", "fast"),
                     help="float arithmetic: fast (default) differs from the Switch only for results that round up to the "
                          "smallest normal number (about 1e-38), which stay instead of becoming zero; exact has no difference")
+    ap.add_argument("--no-clang", action="store_true", help="do not send the busiest functions through Clang")
     a = ap.parse_args()
 
     env = toolchain_env()
@@ -138,6 +158,15 @@ def main() -> int:
     if hot.exists():
         # Hot functions first and together in game.exe: fewer iTLB/cache misses.
         cmd += ["--hot", hot]
+        # KIRIKAE_LLVM already set: the caller's choice. Tested on Windows only.
+        zig = None if os.name != "nt" else env.get("KIRIKAE_LLVM") or find_zig()
+        if a.no_clang:
+            env.pop("KIRIKAE_LLVM", None)
+        elif zig:
+            env["KIRIKAE_LLVM"] = zig
+            for name in ("ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR"):
+                env.setdefault(name, str(Path(env["CARGO_TARGET_DIR"]) / "zig-cache"))
+        print("busiest functions:", f"Clang ({zig})" if env.get("KIRIKAE_LLVM") else "Cranelift", flush=True)
     run(cmd, env=env)
     return 0
 

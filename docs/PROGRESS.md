@@ -312,3 +312,17 @@ First play test: the user's controller (8BitDo Ultimate 2 over Bluetooth, 2DC8:6
 - Correctness: the random-instruction tests run on Clang's code too (`KIRIKAE_LLVM` set, Windows). `clif_ops`, `fast_regs` and `flag_conds` pass. `vector_regs` FAILS: 1 of 9000 single instructions and 45 runs of 10-instruction sequences keep a subnormal (below 1.2e-38) that flush-to-zero should make 0. Must be fixed before this could become the default. Only level starts of 9-1 and 7-C were looked at, no play-through.
 - Memory order: LLVM may reorder plain accesses, Cranelift does not. LDAR/STLR and exclusives become acquire/release accesses, the weaker DMBs compiler fences. No test covers this yet.
 - `KIRIKAE_NO_FRAME_LIMIT=<path>` now lifts the limit when that file appears, so menus stay cool. A measurement only counts with a picture: twice a copy was still in a menu (a cooling pause ate its input), giving false results such as "+52 %".
+
+### Clang for the hottest functions is the default (2026-12-14)
+- Subnormal mismatch fixed: LLVM drops `x * 1.0` and float -> double -> float, which flush subnormals at run time, and computes roots of subnormal constants when compiling; the `denormal-fp-math` attribute did not stop it. +, -, x, /, fma, sqrt and the float/double conversions are now LLVM's constrained operations. `clif_ops`, `fast_regs`, `flag_conds` and `vector_regs` pass on Clang's code, with the final flags. (A product of two constants of which one is subnormal is still folded; no test or game code is known to need it.)
+- New test `llvm_order`: LDAR/LDAXR/STLR and the DMB/DSB forms keep their order in the LLVM IR; LDXR and plain accesses stay plain.
+- Scripted play, 60 s measured per run, two runs each, alternating, 60 fps limit, 1x:
+
+| Level | Headroom Cranelift | Headroom Clang | Difference | Late frames (>= 18 ms) of ~7180, Cranelift / Clang |
+|---|---|---|---|---|
+| 9-1 | 111, 124 fps | 127, 130 fps | +8.9 % | 14 / 24 |
+| 7-C | 149, 153 fps | 160, 170 fps | +9.4 % | 9 / 9 |
+| 4-2 | 128, 120 fps | 137, 136 fps | +10.0 % | 6 / 5 |
+
+- "Headroom" is the fps without the limit that the stats line estimates. Late frames leave out the test's own screenshot every 600 frames (50-76 ms each); earlier "worst frame" figures from this script include those. Late frames did not get fewer: their cause is not average code speed. The 9-1 difference (14 / 24) comes from the first pair of runs (12 / 19); the second had 2 / 5.
+- `tools/build.py` uses Zig 0.17 when it finds it (PATH or `../_Tools/zig-*`), Windows only; `--no-clang` or no Zig gives the Cranelift build. Code generation 61 s -> 148 s. Not tested: the Clang path on Linux, whole levels played to the end, a person playing.

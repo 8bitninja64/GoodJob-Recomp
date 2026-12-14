@@ -15,6 +15,8 @@ render correctly at the game's own 30 fps (Windows). See `docs/PROGRESS.md`.
 
 Requirements: Git, Python 3 (with Pillow for the test tools), Rust (`cargo`), and on Windows the
 Visual Studio 2022 Build Tools (Desktop development with C++). A Vulkan 1.3 GPU to play.
+Optional on Windows: Zig 0.17 on `PATH`. Its Clang compiles the busiest functions, which makes the game
+about 9 % faster and the build 1.5 minutes longer.
 
 1. Dump the game from your own console (for example with nxdumptool): put `exefs/` (`main`, `main.npdm`,
    `rtld`, `sdk`, `subsdk0`) and `romfs/` in one folder.
