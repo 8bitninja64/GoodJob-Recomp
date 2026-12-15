@@ -22,3 +22,5 @@ main 1e04d24 32190fe1 d53bf001 # window texture width
 main b586c aa1f03e1 d41e0021 # 1: window manager, every frame
 main 29e8 aa1f03e1 d41e0041 # 2: settings window shows (x19)
 main 2ab0 aa1f03e1 d41e0061 # 3: settings window hides
+main 5073fc aa1f03e1 d41e0081 # 4: an image appears (x0)
+main 50745c aa1f03e1 d41e00a1 # 5: an image disappears (x0)

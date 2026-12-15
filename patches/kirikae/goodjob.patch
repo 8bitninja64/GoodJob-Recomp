@@ -8942,7 +8942,7 @@ index 0000000..d68157d
 +    }
 +}
 diff --git a/crates/rt/src/input.rs b/crates/rt/src/input.rs
-index 267cfae..58a41ed 100644
+index 267cfae..f7ea1ea 100644
 --- a/crates/rt/src/input.rs
 +++ b/crates/rt/src/input.rs
 @@ -1,5 +1,6 @@
@@ -8983,7 +8983,7 @@ index 267cfae..58a41ed 100644
                  Vec::new()
              }
              Err(_) => Vec::new(),
-@@ -200,25 +206,623 @@ fn scripted() -> Option<PadState> {
+@@ -200,25 +206,723 @@ fn scripted() -> Option<PadState> {
          (std::time::Instant::now(), steps)
      });
      let t = start.elapsed().as_secs_f64();
@@ -9012,7 +9012,7 @@ index 267cfae..58a41ed 100644
 +        offset: u64,
 +        pending: String,
 +        steps: Vec<Step>,
-+    }
+     }
 +    static LIVE: [std::sync::Mutex<Option<Live>>; 2] = [std::sync::Mutex::new(None), std::sync::Mutex::new(None)];
 +    let Some(cell) = LIVE.get(player) else { return Vec::new() };
 +    let mut guard = cell.lock().unwrap();
@@ -9031,7 +9031,7 @@ index 267cfae..58a41ed 100644
 +            live.offset += n as u64;
 +            live.pending.push_str(&text);
 +        }
-     }
++    }
 +    while let Some(end) = live.pending.find('\n') {
 +        let line: String = live.pending.drain(..=end).collect();
 +        match parse_script(line.trim()) {
@@ -9080,6 +9080,80 @@ index 267cfae..58a41ed 100644
 +    if let Some(i) = pad_index {
 +        rumble_pad(i, l, h);
 +    }
++}
++
++/// Whose buttons a player looks at: what is printed on them.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum Family {
++    Keyboard,
++    Xbox,
++    PlayStation,
++    Nintendo,
++}
++
++impl Family {
++    const ALL: [Family; 4] = [Family::Keyboard, Family::Xbox, Family::PlayStation, Family::Nintendo];
++
++    pub fn named(name: &str) -> Option<Family> {
++        ["keyboard", "xbox", "playstation", "nintendo"].iter().position(|n| *n == name.trim()).map(|i| Self::ALL[i])
++    }
++}
++
++/// The kinds of the joined pads, then of a pad that is connected but has not been used yet; `NO_PAD` for none.
++static FAMILIES: [AtomicU8; 5] = [const { AtomicU8::new(NO_PAD) }; 5];
++const NO_PAD: u8 = u8::MAX;
++
++/// What player 1 used last: nothing yet, the keyboard or a gamepad.
++static LAST: AtomicU8 = AtomicU8::new(UNUSED);
++const UNUSED: u8 = 0;
++const USED_KEYS: u8 = 1;
++const USED_PAD: u8 = 2;
++
++fn far(s: &PadState) -> bool {
++    let far = |(x, y): (i32, i32)| x.abs().max(y.abs()) > STICK_MAX / 2;
++    s.buttons != 0 || far(s.left) || far(s.right)
++}
++
++/// The pad wins a tick in which both are used, so that a key held by accident does not make pictures flicker.
++fn used_now(last: u8, keys: bool, pad: bool) -> u8 {
++    match (keys, pad) {
++        (_, true) => USED_PAD,
++        (true, false) => USED_KEYS,
++        _ => last,
++    }
++}
++
++fn family_of(last: u8, pads: [u8; 5]) -> Family {
++    let joined = pads[0];
++    let pad = match last {
++        USED_KEYS => NO_PAD,
++        USED_PAD => joined,
++        _ => if joined != NO_PAD { joined } else { pads[4] },
++    };
++    Family::ALL.get(pad as usize).copied().unwrap_or(Family::Keyboard)
++}
++
++/// The kind of controller player 1 is using: the one touched last, or before that the one that is connected.
++pub fn family() -> Family {
++    family_of(LAST.load(Relaxed), std::array::from_fn(|i| FAMILIES[i].load(Relaxed)))
++}
++
++/// The kind of player 1's gamepad, also while the keyboard is in use; Xbox without one.
++pub fn pad_family() -> Family {
++    [0, 4].iter().find_map(|&i| Family::ALL.get(FAMILIES[i].load(Relaxed) as usize).copied()).unwrap_or(Family::Xbox)
++}
++
++fn note_use() {
++    let keys = far(&keyboard());
++    let first = if keyboard_alone() { None } else { poll_pads()[0] };
++    let mut pad = first.is_some_and(|p| far(&p));
++    // Test scripts stand for a controller, of the kind `KIRIKAE_SCRIPT_PAD` names.
++    if scripted(0).is_some_and(|p| far(&p)) {
++        let f = std::env::var("KIRIKAE_SCRIPT_PAD").ok().and_then(|v| Family::named(&v)).unwrap_or(Family::Xbox);
++        FAMILIES[0].store(f as u8, Relaxed);
++        pad = true;
++    }
++    LAST.store(used_now(LAST.load(Relaxed), keys, pad), Relaxed);
 +}
 +
 +fn keyboard_alone() -> bool {
@@ -9139,7 +9213,7 @@ index 267cfae..58a41ed 100644
 +    use std::sync::{Mutex, Once};
 +    use std::time::{Duration, Instant};
 +
-+    use super::{button, PadState, STICK_MAX};
++    use super::{FAMILIES, Family, NO_PAD, PadState, STICK_MAX, button, far};
 +
 +    const INIT_GAMEPAD: u32 = 0x2000;
 +    const BUTTONS: usize = 15;
@@ -9196,6 +9270,7 @@ index 267cfae..58a41ed 100644
 +        close_gamepad: c"SDL_CloseGamepad" fn(*mut c_void);
 +        connected: c"SDL_GamepadConnected" fn(*mut c_void) -> bool;
 +        get_button: c"SDL_GetGamepadButton" fn(*mut c_void, c_int) -> bool;
++        button_label: c"SDL_GetGamepadButtonLabel" fn(*mut c_void, c_int) -> c_int;
 +        get_axis: c"SDL_GetGamepadAxis" fn(*mut c_void, c_int) -> i16;
 +        rumble: c"SDL_RumbleGamepad" fn(*mut c_void, u16, u16, u32) -> bool;
 +    }
@@ -9307,10 +9382,23 @@ index 267cfae..58a41ed 100644
 +        Some(m)
 +    }
 +
++    /// From the SDL_GamepadButtonLabel of the bottom button, which SDL knows for every kind of pad: 1 A, 2 B,
++    /// 5 cross. Pads it has no labels for mostly copy the Xbox ones.
++    pub(super) fn family(bottom: c_int, name: &str) -> Family {
++        let name = name.to_ascii_lowercase();
++        match bottom {
++            2 => Family::Nintendo,
++            5 => Family::PlayStation,
++            0 if ["playstation", "dualshock", "dualsense"].iter().any(|n| name.contains(n)) => Family::PlayStation,
++            _ => Family::Xbox,
++        }
++    }
++
 +    struct Pad {
 +        id: u32,
 +        handle: *mut c_void,
 +        name: String,
++        family: Family,
 +        /// A pad becomes a player with its first input, so idle or phantom devices take nobody's place.
 +        joined: bool,
 +        rumble: (f32, f32),
@@ -9425,8 +9513,9 @@ index 267cfae..58a41ed 100644
 +                    continue;
 +                }
 +                let how = if known { "" } else { " with a generic button layout (a gamecontrollerdb.txt can correct it)" };
-+                eprintln!("kirikae: gamepads: {name:?} connected{how}; it joins when a button is pressed");
-+                pads.push(Pad { id, handle, name, joined: false, rumble: (0.0, 0.0), rumble_at: Instant::now() });
++                let family = family((api.button_label)(handle, 0), &name);
++                eprintln!("kirikae: gamepads: {name:?} connected{how}, {family:?} buttons; it joins when a button is pressed");
++                pads.push(Pad { id, handle, name, family, joined: false, rumble: (0.0, 0.0), rumble_at: Instant::now() });
 +            }
 +        }
 +    }
@@ -9480,14 +9569,18 @@ index 267cfae..58a41ed 100644
 +            for (o, (_, s)) in out.iter_mut().zip(pads.iter().zip(&states).filter(|(p, _)| p.joined)) {
 +                *o = Some(*s);
 +            }
++            let joined = pads.iter().filter(|p| p.joined).count();
++            for (i, f) in FAMILIES.iter().enumerate() {
++                let pad = if i < 4 { pads.get(i).filter(|_| i < joined) } else { pads.get(joined) };
++                f.store(pad.map_or(NO_PAD, |p| p.family as u8), Relaxed);
++            }
 +            *STATE.lock().unwrap() = out;
 +        }
 +    }
 +
 +    /// Whether someone is using a pad: any button, or a stick pushed more than halfway (worn sticks drift).
 +    pub(super) fn in_use(s: &PadState) -> bool {
-+        let far = |(x, y): (i32, i32)| x.abs().max(y.abs()) > STICK_MAX / 2;
-+        s.buttons != 0 || far(s.left) || far(s.right)
++        far(s)
 +    }
 +
 +    unsafe fn apply_rumble(api: &Api, pads: &mut [Pad]) {
@@ -9517,7 +9610,13 @@ index 267cfae..58a41ed 100644
 +    if gamepads_off() {
 +        return [None; 4];
 +    }
-+    let mut pads = sdl::poll_all().unwrap_or_else(gamepad::poll_all);
++    let mut pads = sdl::poll_all().unwrap_or_else(|| {
++        let pads = gamepad::poll_all();
++        for (f, p) in FAMILIES.iter().zip(&pads) {
++            f.store(if p.is_some() { Family::Xbox as u8 } else { NO_PAD }, Relaxed);
++        }
++        pads
++    });
 +    for p in pads.iter_mut().flatten() {
 +        PRESSED.fetch_or(p.buttons, Relaxed);
 +        *p = adjust(*p);
@@ -9602,6 +9701,7 @@ index 267cfae..58a41ed 100644
 +
 +/// Once per input tick, before the states are read: the game's hooks see the controls first and may keep them.
 +pub fn begin_tick(p: &crate::process::Process) {
++    note_use();
 +    let all = (0..4).map(live_state).reduce(merge).unwrap_or_default();
 +    CAPTURED.store(crate::games::controls(p, &all), Relaxed);
 +}
@@ -9615,7 +9715,7 @@ index 267cfae..58a41ed 100644
  #[cfg(windows)]
  mod gamepad {
      use std::ffi::{c_char, c_void};
-@@ -241,6 +845,7 @@ mod gamepad {
+@@ -241,6 +945,7 @@ mod gamepad {
      }
  
      type GetState = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
@@ -9623,7 +9723,7 @@ index 267cfae..58a41ed 100644
  
      unsafe extern "system" {
          fn LoadLibraryA(name: *const c_char) -> *mut c_void;
-@@ -249,6 +854,9 @@ mod gamepad {
+@@ -249,6 +954,9 @@ mod gamepad {
  
      struct Pads {
          get_state: Option<GetState>,
@@ -9633,7 +9733,7 @@ index 267cfae..58a41ed 100644
          connected: [bool; 4],
          last_scan: Option<Instant>,
      }
-@@ -273,9 +881,38 @@ mod gamepad {
+@@ -273,9 +981,38 @@ mod gamepad {
          None
      }
  
@@ -9675,7 +9775,7 @@ index 267cfae..58a41ed 100644
      }
  
      fn convert(s: &XInputState) -> PadState {
-@@ -302,12 +939,43 @@ mod gamepad {
+@@ -302,12 +1039,43 @@ mod gamepad {
          if s.right_trigger > 30 {
              buttons |= button::ZR;
          }
@@ -9721,7 +9821,7 @@ index 267cfae..58a41ed 100644
          let get_state = pads.get_state?;
          let scan = pads.last_scan.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
          if scan {
-@@ -338,13 +1006,21 @@ mod gamepad {
+@@ -338,13 +1106,21 @@ mod gamepad {
  
      use super::{button, PadState, STICK_MAX};
  
@@ -9747,7 +9847,7 @@ index 267cfae..58a41ed 100644
          const MAP: [(Button, u64); 16] = [
              (Button::DPadUp, button::UP),
              (Button::DPadDown, button::DOWN),
-@@ -363,12 +1039,59 @@ mod gamepad {
+@@ -363,12 +1139,59 @@ mod gamepad {
              (Button::West, button::Y),
              (Button::North, button::X),
          ];
@@ -9809,7 +9909,7 @@ index 267cfae..58a41ed 100644
      fn run() {
          let mut gilrs = match Gilrs::new() {
              Ok(g) => g,
-@@ -377,14 +1100,23 @@ mod gamepad {
+@@ -377,14 +1200,23 @@ mod gamepad {
                  return;
              }
          };
@@ -9835,7 +9935,7 @@ index 267cfae..58a41ed 100644
          static STARTED: OnceLock<()> = OnceLock::new();
          STARTED.get_or_init(|| {
              let _ = std::thread::Builder::new().name("kirikae-gamepad".into()).spawn(run);
-@@ -425,4 +1157,49 @@ mod tests {
+@@ -425,4 +1257,67 @@ mod tests {
          assert!(parse_script("4:JUMP").is_err());
          assert!(parse_script("A").is_err());
      }
@@ -9850,6 +9950,24 @@ index 267cfae..58a41ed 100644
 +        assert_eq!((s.left, s.right), ((-STICK_MAX, STICK_MAX), (5000, -20000)));
 +        assert!(sdl::in_use(&s));
 +        assert!(!sdl::in_use(&sdl::convert(&[false; 15], &[9000, 0, 0, 0, 0, 0])), "a drifting stick must not join");
++    }
++
++    #[test]
++    fn the_controller_in_use_is_found() {
++        const X: u8 = Family::Xbox as u8;
++        const P: u8 = Family::PlayStation as u8;
++        let none = [NO_PAD; 5];
++        assert_eq!(family_of(UNUSED, none), Family::Keyboard);
++        assert_eq!(family_of(UNUSED, [NO_PAD, NO_PAD, NO_PAD, NO_PAD, P]), Family::PlayStation, "connected, not used yet");
++        assert_eq!(family_of(USED_KEYS, [X, NO_PAD, NO_PAD, NO_PAD, NO_PAD]), Family::Keyboard);
++        assert_eq!(family_of(USED_PAD, [X, P, NO_PAD, NO_PAD, NO_PAD]), Family::Xbox, "player 1's pad");
++        assert_eq!(family_of(USED_PAD, none), Family::Keyboard, "pulled out");
++        assert_eq!(used_now(USED_PAD, false, false), USED_PAD);
++        assert_eq!(used_now(USED_PAD, true, false), USED_KEYS);
++        assert_eq!(used_now(USED_KEYS, true, true), USED_PAD);
++        for (label, name, f) in [(1, "", Family::Xbox), (2, "", Family::Nintendo), (5, "", Family::PlayStation), (0, "Pad", Family::Xbox), (0, "PLAYSTATION(R)3", Family::PlayStation)] {
++            assert_eq!(sdl::family(label, name), f);
++        }
 +    }
 +
 +    #[test]

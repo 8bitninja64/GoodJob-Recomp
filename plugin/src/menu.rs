@@ -10,8 +10,8 @@ use kirikae_rt::process::Process;
 use kirikae_rt::{display, settings};
 use winit::keyboard::KeyCode;
 
-use crate::config;
-use crate::native;
+use crate::{badge, config};
+use crate::{native, pictures};
 use crate::text::{self, Canvas, mix};
 
 const NAVY: u32 = 0x18284a;
@@ -38,6 +38,7 @@ enum Row {
     Graphics,
     Controller,
     Close,
+    Pictures,
     SwapAb,
     DeadZone,
     Buttons,
@@ -54,7 +55,7 @@ const MAIN: &[Row] =
 const GRAPHICS: &[Row] = &[Row::Picture, Row::Shape, Row::Textures, Row::Shadows, Row::Contact, Row::Motion, Row::Back];
 /// "Keep playing" comes first: pressing twice by accident must not end a level.
 const EXIT: &[Row] = &[Row::Stay, Row::Quit];
-const CONTROLLER: &[Row] = &[Row::SwapAb, Row::DeadZone, Row::Buttons, Row::Reset, Row::Back];
+const CONTROLLER: &[Row] = &[Row::Pictures, Row::SwapAb, Row::DeadZone, Row::Buttons, Row::Reset, Row::Back];
 
 /// What the game's own sounds are for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -187,9 +188,9 @@ fn button_name(i: usize) -> &'static str {
     ["A", "B", "X", "Y", "L", "R", "ZL", "ZR", "+", "–", "Left stick", "Right stick"][i]
 }
 
-/// What a controller button is called on most PC controllers, whose A/B and X/Y sit the other way round.
+/// What a button of the player's controller is called.
 fn source_name(i: usize) -> &'static str {
-    ["Right (B)", "Bottom (A)", "Top (Y)", "Left (X)", "LB / L1", "RB / R1", "LT / L2", "RT / R2", "Start", "Back / Select", "Left stick", "Right stick"][i]
+    badge::name(input::pad_family(), i)
 }
 
 /// Names in `goodjob.cfg`.
@@ -244,6 +245,7 @@ fn value(row: Row) -> String {
             0 => "Off".into(),
             n => format!("{n} %"),
         },
+        Row::Pictures => pictures::CHOICES[pictures::choice()].1.into(),
         Row::SwapAb => on(settings::SWAP_AB.on()),
         Row::DeadZone => format!("{} %", settings::DEAD_ZONE.get()),
         Row::Button(i) => source_name(input::source(i)).into(),
@@ -268,6 +270,7 @@ fn label(row: Row) -> String {
         Row::Rumble => "Rumble",
         Row::Controller => "Controller...",
         Row::Close => "Close",
+        Row::Pictures => "Button pictures",
         Row::SwapAb => "Swap A/B and X/Y",
         Row::DeadZone => "Stick dead zone",
         Row::Buttons => "Change buttons...",
@@ -294,6 +297,7 @@ fn hint(row: Row) -> &'static str {
         Row::Shape => "When the window is not the picture's shape",
         Row::Motion => "Smoothest hides short hitches, one frame later",
         Row::Rumble => "Strength of the controller's vibration",
+        Row::Pictures => "Automatic follows the controller you use",
         Row::SwapAb => "For controllers with Xbox-style labels",
         Row::DeadZone => "Raise it if the character moves on its own",
         Row::Quit => "Closes the program",
@@ -319,6 +323,7 @@ fn save() {
         ("rumble", n(&settings::RUMBLE)),
         ("swap_ab", n(&settings::SWAP_AB)),
         ("dead_zone", n(&settings::DEAD_ZONE)),
+        ("button_pictures", pictures::CHOICES[pictures::choice()].0.to_string()),
         ("buttons", mapping_text()),
     ]);
 }
@@ -383,7 +388,7 @@ impl Menu {
             Press::Back => self.back(),
             Press::Accept => match row {
                 Row::Graphics => self.go(Page::Graphics, Row::Picture),
-                Row::Controller => self.go(Page::Controller, Row::SwapAb),
+                Row::Controller => self.go(Page::Controller, Row::Pictures),
                 Row::Buttons => self.go(Page::Buttons, Row::Button(0)),
                 Row::Close | Row::Back => self.back(),
                 Row::Exit => self.go(Page::Exit, Row::Stay),
@@ -509,6 +514,10 @@ fn change(row: Row, by: i32, wrap: bool) {
         Row::ShowFps => crate::set_show_fps(!crate::show_fps()),
         Row::Volume => tens(&settings::VOLUME, 10, 100),
         Row::Rumble => tens(&settings::RUMBLE, 10, 200),
+        Row::Pictures => {
+            let (now, n) = (pictures::choice() as i32, pictures::CHOICES.len() as i32);
+            pictures::set_choice(if wrap { (now + by) % n } else { (now + by).clamp(0, n - 1) } as usize);
+        }
         Row::SwapAb => flip(&settings::SWAP_AB),
         Row::DeadZone => tens(&settings::DEAD_ZONE, 5, 60),
         Row::Reset if wrap => {

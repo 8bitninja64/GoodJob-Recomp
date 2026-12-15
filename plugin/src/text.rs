@@ -3,6 +3,8 @@
 static FONT: &[u8] = include_bytes!("font.bin");
 const ENTRY: usize = 14;
 const HEADER: usize = 6;
+/// Where the middle of a capital letter is, in line heights from the top.
+pub const CAPITALS_MIDDLE: f32 = 0.4825;
 
 fn u16_at(at: usize) -> usize {
     u16::from_le_bytes([FONT[at], FONT[at + 1]]) as usize

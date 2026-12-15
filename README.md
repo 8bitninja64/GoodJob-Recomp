@@ -95,6 +95,7 @@ switches full screen.
 | `show_fps` | 0 (default) or 1 | Frame rate in the corner. |
 | `volume` | 0 to 100 (default) | Percent. |
 | `rumble` | 0 to 200 | Percent, 100 is the default. |
+| `button_pictures` | `auto` (default), `xbox`, `playstation`, `nintendo`, `keyboard`, `original` | On-screen buttons. `auto` follows the controller or keyboard you use last and changes as soon as you switch; `original` keeps the game's neutral pictures. |
 | `swap_ab` | 0 (default) or 1 | Swaps A with B and X with Y, for controllers with Xbox-style labels. |
 | `dead_zone` | 0 to 60 | Percent of stick travel that is ignored, 20 is the default. |
 | `buttons` | `a:l l:a` | Game button : controller button, as set in the menu. |

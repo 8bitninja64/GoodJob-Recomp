@@ -23,6 +23,10 @@
 //! thread never shares a core through SMT (`KIRIKAE_ONE_THREAD_PER_CORE`). Off by default: on a 6-core
 //! laptop it gave under 1 fps in the busiest level and slightly longer worst frames.
 //!
+//! Button pictures (`pictures.rs`, `badge.rs`): `button_pictures = auto` (default) shows the buttons of the
+//! controller or keyboard in use; `xbox`, `playstation`, `nintendo` and `keyboard` choose one, `original` keeps
+//! the game's neutral pictures.
+//!
 //! Settings menu (`menu.rs`): F1, Home or both sticks pressed in. It changes the settings of a running game
 //! and saves them in `goodjob.cfg`. F11 and Alt+Enter switch to full screen. The same settings are in the game's
 //! own Settings screen under "Recomp Options" (`native.rs`; `GOODJOB_NO_GAME_OPTIONS=1` leaves that screen alone), with "Exit Game" below it; both menus ask before they exit.
@@ -35,9 +39,11 @@ use kirikae_rt::games::{GameHooks, Overlay, install as install_hooks};
 use kirikae_rt::process::Process;
 use kirikae_rt::settings;
 
+mod badge;
 mod config;
 mod menu;
 mod native;
+mod pictures;
 mod text;
 
 static FPS: AtomicU32 = AtomicU32::new(30);
@@ -157,6 +163,12 @@ pub fn install() {
     setting("dead_zone", "KIRIKAE_DEAD_ZONE", None);
     if let Some(b) = config::value("buttons") {
         menu::load_mapping(&b);
+    }
+    if let Some(v) = config::value("button_pictures") {
+        match pictures::CHOICES.iter().position(|(name, _)| *name == v) {
+            Some(i) => pictures::set_choice(i),
+            None => eprintln!("goodjob: button_pictures: {v:?} ignored"),
+        }
     }
     if let Some(v) = config::value("picture") {
         match PICTURES.iter().position(|(name, _)| *name == v) {

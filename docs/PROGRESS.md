@@ -331,3 +331,15 @@ First play test: the user's controller (8BitDo Ultimate 2 over Bluetooth, 2DC8:6
 - Settings (main menu and pause menu) has a row "Exit Game" below "Recomp Options"; the F1 menu has one above "Close". Both open a page "Exit Game?" with "Keep playing" selected, so pressing twice by accident does not end a level.
 - Choosing "Exit Game" does the same as the window's close button: `display::close` in the runtime asks the window's thread to end the program; without a window (headless) it ends the process directly.
 - Checked with scripted input: "Keep playing" returns to the row, Recomp Options still opens, exit from the main menu, from the pause menu in 9-1 and from F1 in a window; each time the program ended by itself with exit code 0 and no panic. The final Clang build was checked from the main menu only. Not checked: a real pad, full screen, Linux, and exiting while the game is writing a save.
+
+### Button pictures for the controller in use (2026-12-15)
+- The game only has neutral diamond pictures. `plugin/src/pictures.rs` lays its own over them (`Image.overrideSprite`)
+  for Xbox, PlayStation, Nintendo and keyboard; `badge.rs` draws them. Hooks 4/5 in `goodjob.words` (Image
+  OnEnable/OnDisable) report visible images; once per frame new ones get a picture, and all of them when the
+  controller in use or the button mapping changes. Menus: by the picture's turn (180° back, 270° confirm).
+- The runtime (`input.rs`) now tells which kind of controller player 1 used last (SDL button labels and names,
+  XInput = Xbox, keyboard). Test scripts count as `KIRIKAE_SCRIPT_PAD` (default xbox).
+- Textures that are not square with power-of-two sides showed nothing: pictures are padded into such a square.
+- Checked in headless runs with each kind: title, main menu, Settings, Exit Game, floor select, elevator and
+  pick-up prompts, pause menu, intro "Hold to skip", changing the setting in the game, `original`. Not seen in a
+  run yet: the hold-to-use ring and the shoulder-button prompt; real PlayStation/Nintendo pads.

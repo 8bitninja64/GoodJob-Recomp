@@ -2,8 +2,9 @@
 //! end of the game's list opens a list that looks and moves like the game's, because it is made of copies of its
 //! "Language" row. A row "Exit Game" below it opens such a list too, to confirm. What the rows are and do is `menu.rs`, the same as for F1.
 //!
-//! `patches/goodjob.words` puts three calls into the game (`guest`): the window manager's update, every frame on
-//! the game's main thread, and the Settings window showing and hiding. Only there may Unity be used.
+//! `patches/goodjob.words` puts calls into the game (`guest`): the window manager's update, every frame on the
+//! game's main thread, and the Settings window showing and hiding. Only there may Unity be used. Two more tell
+//! `pictures.rs` which images are visible.
 //!
 //! Pointers kept between frames are to components written in C#, which Unity keeps alive with their object; game
 //! objects and transforms are looked up from them each time.
@@ -15,6 +16,7 @@ use kirikae_rt::cpu::Cpu;
 use kirikae_rt::games;
 
 use crate::menu::{self, Sound, View};
+use crate::pictures;
 
 /// The game's functions, as offsets in `main` (version 1.0.0).
 mod at {
@@ -103,17 +105,22 @@ fn visible(rows: usize, cursor: usize) -> (usize, usize) {
     (cursor.saturating_sub(n / 2).min(rows - n), n)
 }
 
-struct Game<'a> {
-    c: &'a mut Cpu,
-    base: u64,
+pub struct Game<'a> {
+    pub c: &'a mut Cpu,
+    pub base: u64,
 }
 
 impl Game<'_> {
-    fn call(&mut self, at: u64, args: &[u64]) -> u64 {
+    pub fn call(&mut self, at: u64, args: &[u64]) -> u64 {
         // The last argument of a compiled C# method is a pointer it does not need.
         let mut a = [0; 8];
         a[..args.len()].copy_from_slice(args);
         games::call(self.c, self.base + at, &a)
+    }
+
+    /// Memory of the game that lasts until the garbage collector runs.
+    pub fn buffer(&mut self, bytes: u64) -> u64 {
+        self.call(at::NEW_STRING, &[bytes.div_ceil(2)]) + 0x14
     }
 
     fn string(&mut self, s: &str) -> u64 {
@@ -346,8 +353,13 @@ impl Game<'_> {
 /// `games::GameHooks::guest`: each call stands in place of `mov x1, xzr`.
 pub fn guest(c: &mut Cpu, hook: u16) {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*OFF.get_or_init(|| std::env::var("GOODJOB_NO_GAME_OPTIONS").is_ok_and(|v| v != "0")) {
+    if let 4 | 5 = hook {
+        pictures::seen(c, hook == 4);
+    } else if !*OFF.get_or_init(|| std::env::var("GOODJOB_NO_GAME_OPTIONS").is_ok_and(|v| v != "0")) {
         run(c, hook);
+    }
+    if hook == 1 && let Some(base) = c.process().module_base("main") {
+        pictures::frame(c, base);
     }
     c.x[1] = 0;
 }
