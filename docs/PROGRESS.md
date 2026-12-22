@@ -352,5 +352,8 @@ First play test: the user's controller (8BitDo Ultimate 2 over Bluetooth, 2DC8:6
 - `patches/kirikae/goodjob.patch` applies to a clean checkout of the pinned commit; a full build from it (own
   cargo target, 6 min) plays with 0 interpreted calls.
 - `setup.ps1` fetches hactool only when it has an NSP to unpack.
-- Not repeated: unpacking an NSP (the keys are no longer on this PC) and the downloads of the portable tools.
+- Not repeated: unpacking an NSP (the keys are no longer on this PC) and the downloads of the portable tools.- Linux (WSL, software Vulkan): fresh clone, clean pinned Kirikae, `tools/setup.sh` without an NSP: builds; headless
+  run reaches the Reception hub with PlayStation pictures. `tools/setup.sh` was stored without its executable bit,
+  so the README's `tools/setup.sh ...` failed with "Permission denied": fixed (also `tools/linux/smoke.sh`).
+  Runtime tests 225/225 on Linux.
 
