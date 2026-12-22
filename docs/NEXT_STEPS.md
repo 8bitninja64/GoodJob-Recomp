@@ -1,6 +1,9 @@
 # Next steps
 
-1. **Finish a level end to end** (101 "Set up the projector" or any) and confirm the results screen, rewards and save. Blind agent navigation was too slow (session 2026-12-11); a human play-through is fastest.
+0. **Done 2026-12-22:** clean-copy builds on Windows and Linux (WSL) checked; fixed the missing shipped profile
+   and the non-executable `tools/setup.sh`. Still untested there: unpacking an NSP (keys not on this PC) and the
+   portable-tool downloads.
+1. **Finish a level end to end** (101 "Set up the projector" or any) and confirm the results screen, rewards and save. Blind agent navigation was too slow (session 2026-12-11); a human play-through is fastest. Tried 2026-12-22 to trigger the game's own "all objectives completed" handler from a test build: the rebuilt name table maps `ObjectiveService` methods onto invoker stubs there, so the real addresses are not known yet.
 2. **Physical controller test**: two XInput pads for co-op (players 2-4 are only scripted so far) and rumble feel (curve `(a+√a)/2`, `KIRIKAE_RUMBLE_GAIN`).
 3. **Portable-MSVC path of `tools/setup.ps1`** on a PC without Visual Studio (needs accepting Microsoft's Build Tools licence).
 4. **Real Linux GPU** (desktop or Steam Deck): performance, gamepads via gilrs; Linux rumble via gilrs force feedback is untested on hardware.
