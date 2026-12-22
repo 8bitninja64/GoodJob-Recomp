@@ -8,8 +8,9 @@ reimplements the Switch system services and GPU on the PC (Vulkan).
 **Bring your own game.** This repository contains no game code, assets, keys or firmware. The game is
 recompiled on your own PC from a dump of a copy you own.
 
-Status: early bring-up. Boots, title screen, main menu, intro cutscene and the first level load and
-render correctly at the game's own 30 fps (Windows). See `docs/PROGRESS.md`.
+Status: playable on Windows. Every floor and all 32 levels load and play at a steady 60 fps (fps = 60), with
+co-op, rumble, controller-matching button pictures and the settings in the game's own menus. Not yet seen
+end to end: a whole level through to its results screen. See `docs/PROGRESS.md`.
 
 ## Build
 

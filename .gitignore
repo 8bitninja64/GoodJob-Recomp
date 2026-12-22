@@ -24,6 +24,8 @@ __pycache__/
 *.pdb
 *.ilk
 *.profile
+# shipped: addresses the build compiles that only show up while the game runs
+!profiles/goodjob.profile
 *.profile.guest
 *.coverage.json
 target/

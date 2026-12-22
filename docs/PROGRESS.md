@@ -343,3 +343,14 @@ First play test: the user's controller (8BitDo Ultimate 2 over Bluetooth, 2DC8:6
 - Checked in headless runs with each kind: title, main menu, Settings, Exit Game, floor select, elevator and
   pick-up prompts, pause menu, intro "Hold to skip", changing the setting in the game, `original`. Not seen in a
   run yet: the hold-to-use ring and the shoulder-button prompt; real PlayStation/Nintendo pads.
+
+### Clean-copy build check (2026-12-22)
+- A fresh clone built the way `setup.ps1` does (game already unpacked, PC's own tools, no Zig): 2¼ min, plays
+  9th floor at 60 fps. It showed that `profiles/goodjob.profile` had never been committed (`*.profile` in
+  .gitignore), so player builds ran part of the game in the interpreter (145 M interpreted calls in 2 min).
+  Now shipped (470 addresses): 0 interpreted, same as the dev build.
+- `patches/kirikae/goodjob.patch` applies to a clean checkout of the pinned commit; a full build from it (own
+  cargo target, 6 min) plays with 0 interpreted calls.
+- `setup.ps1` fetches hactool only when it has an NSP to unpack.
+- Not repeated: unpacking an NSP (the keys are no longer on this PC) and the downloads of the portable tools.
+

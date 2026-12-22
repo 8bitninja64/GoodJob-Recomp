@@ -47,7 +47,7 @@ if (!(Test-Path -LiteralPath (Join-Path $game 'exefs\main'))) {
 
 try {
     Step 'Build tools'
-    Initialize-Toolchain -Portable:$PortableTools -AcceptMsvcLicense:$AcceptMsvcLicense
+    Initialize-Toolchain -Portable:$PortableTools -AcceptMsvcLicense:$AcceptMsvcLicense -Hactool:([bool]$Nsp)
 
     if ($Nsp) {
         Step 'Unpacking your NSP'

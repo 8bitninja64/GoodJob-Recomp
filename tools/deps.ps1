@@ -77,7 +77,7 @@ function Invoke-Python {
 }
 
 function Initialize-Toolchain {
-    param([switch]$Portable, [switch]$AcceptMsvcLicense)
+    param([switch]$Portable, [switch]$AcceptMsvcLicense, [switch]$Hactool)
     $script:ToolchainDir = Rooted 'private/toolchain'
 
     if ($Portable -or !(Get-Command git -ErrorAction SilentlyContinue)) {
@@ -94,8 +94,11 @@ function Initialize-Toolchain {
         Write-Host 'Python: portable Python 3.14.10'
     } else { Write-Host "Python: $($script:Python -join ' ')" }
 
-    $script:Hactool = Join-Path (Get-ToolchainArchive 'hactool' 'https://github.com/SciresM/hactool/releases/download/1.4.0/hactool-1.4.0-win.zip' '36E9A221C8A7949C86ADA9388EB703C90663AEDFE9F65B6032429614C5E1ABE8' 'hactool.exe') 'hactool.exe'
-    Write-Host 'hactool: 1.4.0'
+    # Only to unpack an NSP: a game unpacked before needs no download.
+    if ($Hactool) {
+        $script:Hactool = Join-Path (Get-ToolchainArchive 'hactool' 'https://github.com/SciresM/hactool/releases/download/1.4.0/hactool-1.4.0-win.zip' '36E9A221C8A7949C86ADA9388EB703C90663AEDFE9F65B6032429614C5E1ABE8' 'hactool.exe') 'hactool.exe'
+        Write-Host 'hactool: 1.4.0'
+    }
 
     # A C/C++ compiler and linker: Rust links with Microsoft's linker, and a few crates compile C.
     $vs = if ($Portable) { $null } else { Find-VisualStudio }
