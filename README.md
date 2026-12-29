@@ -9,8 +9,8 @@ reimplements the Switch system services and GPU on the PC (Vulkan).
 recompiled on your own PC from a dump of a copy you own.
 
 Status: playable on Windows. Every floor and all 32 levels load and play at a steady 60 fps (fps = 60), with
-co-op, rumble, controller-matching button pictures and the settings in the game's own menus. Not yet seen
-end to end: a whole level through to its results screen. See `docs/PROGRESS.md`.
+co-op, rumble, controller-matching button pictures and the settings in the game's own menus. The owner has played
+several levels through to the results screen. See `docs/PROGRESS.md`.
 
 ## Build
 
