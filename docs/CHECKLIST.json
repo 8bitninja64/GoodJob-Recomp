@@ -1,0 +1,2359 @@
+{
+  "schema": 1,
+  "skill_version": "4.2.0",
+  "created": "2026-12-30",
+  "adopted": true,
+  "project": {
+    "game": "Good Job!",
+    "region": "",
+    "build_id": "",
+    "console": "",
+    "cpu": "",
+    "executable_format": "",
+    "engine": "",
+    "middleware": "",
+    "graphics": "",
+    "audio": "",
+    "asset_formats": "",
+    "symbols": "",
+    "framework": "",
+    "method": "",
+    "targets": [
+      "windows",
+      "linux",
+      "steamos"
+    ],
+    "test_hardware": "",
+    "multiplayer": ""
+  },
+  "files": {
+    "status": "RECOMP_STATUS.md",
+    "next": "NEXT_STEPS.md",
+    "platforms": "PLATFORM_STATUS.md",
+    "blockers": "BLOCKERS.md",
+    "tests": "TEST_PLAN.md"
+  },
+  "phases": {
+    "1": {
+      "title": "Discovery and foundation",
+      "gates": [
+        "G0",
+        "G1",
+        "G2"
+      ],
+      "exit": "Method documented, tools build, game files identified, next tasks known."
+    },
+    "2": {
+      "title": "Native boot and runtime",
+      "gates": [
+        "G3",
+        "G4"
+      ],
+      "exit": "Title screen and real gameplay, natively. A successful build is not enough."
+    },
+    "3": {
+      "title": "Original game parity",
+      "gates": [
+        "G5",
+        "G6",
+        "G7"
+      ],
+      "exit": "The whole game is playable within the declared scope with no known progression blocker."
+    },
+    "4": {
+      "title": "Modern PC features",
+      "gates": [
+        "G5"
+      ],
+      "exit": "Each chosen feature proven alone; the original baseline still passes with every feature off and on."
+    },
+    "5": {
+      "title": "In-game Recomp Settings",
+      "gates": [],
+      "exit": "Every implemented feature can be changed in a menu that looks like the game's."
+    },
+    "6": {
+      "title": "Mods",
+      "gates": [],
+      "exit": "Mods install, switch and uninstall with the original data untouched; unsupported types documented."
+    },
+    "7": {
+      "title": "Recomp Hub",
+      "gates": [],
+      "exit": "A player can install, prepare, configure and play through Recomp Hub on Windows and native Linux."
+    },
+    "8": {
+      "title": "Game-specific extras",
+      "gates": [],
+      "exit": "Optional; never blocks a release. Each chosen extra works and can be switched off."
+    },
+    "9": {
+      "title": "Platforms and release",
+      "gates": [
+        "G8",
+        "G9"
+      ],
+      "exit": "Ordinary players can install and play on every advertised system; untested systems labelled experimental."
+    }
+  },
+  "tasks": [
+    {
+      "id": "P1-IDENTITY",
+      "phase": 1,
+      "order": 0,
+      "kind": "core",
+      "title": "Exact game, region, build ID and SHA-256 of every original input; inputs kept out of Git",
+      "accept": "Hashes and build ID in docs/PROJECT_ASSESSMENT.md; git ls-files shows no game data",
+      "needs": [],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G0",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P1-GIT",
+      "phase": 1,
+      "order": 1,
+      "kind": "core",
+      "title": "Git, .gitignore, CLAUDE.md and the privacy audit of staged files",
+      "accept": "First commit reviewed with git diff --cached; ignore rules cover every original input",
+      "needs": [],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G0",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P1-CI",
+      "phase": 1,
+      "order": 2,
+      "kind": "core",
+      "title": "GitHub Actions CI manual-only (workflow_dispatch); no automatic builds on commits or pull requests",
+      "accept": "Every .github/workflows file is workflow_dispatch-only (from templates/github-ci-manual.yml) or none exist; project_audit.py shows CI_MANUAL_ONLY or CI none, no CI_AUTO_TRIGGER",
+      "needs": [
+        "P1-GIT"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G0",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P1-LEGAL",
+      "phase": 1,
+      "order": 3,
+      "kind": "core",
+      "title": "What the player must supply, what is never distributed, licences of every tool used",
+      "accept": "Written in docs/PROJECT_ASSESSMENT.md",
+      "needs": [
+        "P1-IDENTITY"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G0",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P1-HARDWARE",
+      "phase": 1,
+      "order": 4,
+      "kind": "core",
+      "title": "CPU, coprocessors, executable format, ABI and memory map",
+      "accept": "docs/ARCHITECTURE.md and docs/MEMORY_MAP.md filled from the real binary",
+      "needs": [
+        "P1-IDENTITY"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G0",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P1-ENGINE",
+      "phase": 1,
+      "order": 5,
+      "kind": "core",
+      "title": "Engine, middleware, graphics, audio, input and filesystem APIs, asset formats",
+      "accept": "Listed with the evidence that identified each",
+      "needs": [
+        "P1-IDENTITY"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G0",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P1-SYMBOLS",
+      "phase": 1,
+      "order": 6,
+      "kind": "core",
+      "title": "Symbols, map files, debug or development builds",
+      "accept": "Found sources listed, or 'none found' with where it was searched",
+      "needs": [
+        "P1-IDENTITY"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "low",
+      "who": "claude",
+      "gate": "G0",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P1-PRIOR-WORK",
+      "phase": 1,
+      "order": 7,
+      "kind": "core",
+      "title": "Existing ports, recompilers, decompilations and reusable related-game code; shared knowledge base checked",
+      "accept": "Listed with links, dates, licences and what each is (recomp, source, emulation, hybrid)",
+      "needs": [
+        "P1-IDENTITY"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G0",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P1-REFERENCE",
+      "phase": 1,
+      "order": 8,
+      "kind": "core",
+      "title": "Original reference run with repeatable captures of boot, menu and gameplay",
+      "accept": "Captures or traces stored outside Git and described in docs/TEST_PLAN.md, or the absence documented",
+      "needs": [
+        "P1-IDENTITY"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G1",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P1-FRAMEWORK",
+      "phase": 1,
+      "order": 9,
+      "kind": "core",
+      "title": "Framework evaluation of 2-3 candidates with real probes on this binary",
+      "accept": "docs/FRAMEWORK_EVALUATION.md with commands and outputs",
+      "needs": [
+        "P1-HARDWARE",
+        "P1-PRIOR-WORK"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G2",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P1-METHOD",
+      "phase": 1,
+      "order": 10,
+      "kind": "core",
+      "title": "Method chosen and justified (static recomp, source reconstruction, compatibility port, hybrid)",
+      "accept": "Decision and rejected options in docs/PROJECT_ASSESSMENT.md",
+      "needs": [
+        "P1-FRAMEWORK"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G2",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P1-BUILD",
+      "phase": 1,
+      "order": 11,
+      "kind": "core",
+      "title": "Toolchain builds from documented commands",
+      "accept": "docs/TOOLCHAIN.md commands run cleanly",
+      "needs": [
+        "P1-METHOD"
+      ],
+      "proof": {
+        "windows": "builds"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G2",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P1-TARGETS",
+      "phase": 1,
+      "order": 12,
+      "kind": "core",
+      "title": "Target systems, test hardware available, Linux plan",
+      "accept": "docs/PLATFORM_STATUS.md lists targets and the hardware the owner has",
+      "needs": [],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "low",
+      "who": "claude",
+      "gate": "G2",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P1-INVENTORY",
+      "phase": 1,
+      "order": 13,
+      "kind": "core",
+      "title": "Test matrix of every level, mode and system to verify",
+      "accept": "docs/TEST_PLAN.md has one row per level/mission and per system",
+      "needs": [
+        "P1-ENGINE"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G1",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P1-DIAG",
+      "phase": 1,
+      "order": 14,
+      "kind": "core",
+      "title": "First tests and diagnostics; unknown instructions and missing APIs fail loudly",
+      "accept": "A test command runs and fails on a deliberately unknown case",
+      "needs": [
+        "P1-BUILD"
+      ],
+      "proof": {
+        "windows": "tests-pass"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G2",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P1-CHECKLIST",
+      "phase": 1,
+      "order": 15,
+      "kind": "core",
+      "title": "Project checklist adapted: facts filled, tasks added, inapplicable tasks marked na",
+      "accept": "checklist.py check passes; facts in CHECKLIST.json",
+      "needs": [
+        "P1-ENGINE",
+        "P1-METHOD"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "low",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "HUB-CONTRACT",
+      "phase": 1,
+      "order": 16,
+      "kind": "core",
+      "title": "Recomp Hub contract: game id, program names, data, saves, logs and mods folders, settings file, required player files with hashes",
+      "accept": "Written in docs/ARCHITECTURE.md (see references/recomp-hub-integration.md)",
+      "needs": [
+        "P1-IDENTITY"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "low",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P2-DATA",
+      "phase": 2,
+      "order": 17,
+      "kind": "core",
+      "title": "Extract and validate the player's data; a wrong file is reported clearly",
+      "accept": "Good input accepted, wrong input refused with a message",
+      "needs": [
+        "P1-LEGAL"
+      ],
+      "proof": {
+        "windows": "tests-pass"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G4",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P2-DISCOVERY",
+      "phase": 2,
+      "order": 18,
+      "kind": "core",
+      "title": "Entry points, functions, control flow, indirect branches and jump tables",
+      "accept": "Counts with denominators; unresolved targets listed",
+      "needs": [
+        "P1-METHOD"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G3",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P2-CODEGEN",
+      "phase": 2,
+      "order": 19,
+      "kind": "core",
+      "title": "Generated or rebuilt native code compiles; unknown instructions fail loudly",
+      "accept": "Clean build log; instruction tests against an oracle where possible",
+      "needs": [
+        "P2-DISCOVERY"
+      ],
+      "proof": {
+        "windows": "builds",
+        "linux": "builds",
+        "steamos": "builds"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G3",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P2-RUNTIME",
+      "phase": 2,
+      "order": 20,
+      "kind": "core",
+      "title": "Memory, OS services, threads, synchronization, files and timing",
+      "accept": "Runtime tests pass; no silent stubs (listed if any remain)",
+      "needs": [
+        "P2-CODEGEN"
+      ],
+      "proof": {
+        "windows": "tests-pass"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G4",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P2-DEVICES",
+      "phase": 2,
+      "order": 21,
+      "kind": "core",
+      "title": "Graphics, audio and input start",
+      "accept": "Seen in the running program with logs",
+      "needs": [
+        "P2-RUNTIME"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G4",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P2-ASSETS",
+      "phase": 2,
+      "order": 22,
+      "kind": "core",
+      "title": "Original assets load from the player's data",
+      "accept": "Load log without missing files",
+      "needs": [
+        "P2-DATA",
+        "P2-RUNTIME"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G4",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P2-TITLE",
+      "phase": 2,
+      "order": 23,
+      "kind": "core",
+      "title": "Title screen reached natively",
+      "accept": "Screenshot and log of the native build",
+      "needs": [
+        "P2-DEVICES",
+        "P2-ASSETS"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G4",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P2-GAMEPLAY",
+      "phase": 2,
+      "order": 24,
+      "kind": "core",
+      "title": "Real gameplay entered",
+      "accept": "Recorded run from boot into controllable gameplay",
+      "needs": [
+        "P2-TITLE"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G4",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P2-LOGS",
+      "phase": 2,
+      "order": 25,
+      "kind": "core",
+      "title": "Crash reports and runtime logs",
+      "accept": "A forced crash leaves a usable report",
+      "needs": [
+        "P2-RUNTIME"
+      ],
+      "proof": {
+        "windows": "tests-pass"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G4",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P2-NATIVE",
+      "phase": 2,
+      "order": 26,
+      "kind": "core",
+      "title": "No emulator secretly doing the work",
+      "accept": "Documented: which code runs translated, which is reimplemented",
+      "needs": [
+        "P2-GAMEPLAY"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G4",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P2-REPRO-BUILD",
+      "phase": 2,
+      "order": 27,
+      "kind": "core",
+      "title": "Reproducible clean build on every target",
+      "accept": "Clean checkout builds with the documented commands",
+      "needs": [
+        "P2-CODEGEN"
+      ],
+      "proof": {
+        "windows": "builds",
+        "linux": "builds",
+        "steamos": "builds"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G4",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "HUB-CLI",
+      "phase": 2,
+      "order": 28,
+      "kind": "core",
+      "title": "Game starts from arguments alone; --version prints and exits; works from any folder and paths with spaces",
+      "accept": "Run from a second folder with a path containing spaces",
+      "needs": [
+        "HUB-CONTRACT",
+        "P2-TITLE"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "low",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "HUB-PREPARE",
+      "phase": 2,
+      "order": 29,
+      "kind": "core",
+      "title": "Player-PC preparation step: progress lines, wrong-input lines, result file written last, exit 0 only on success, cancel and rerun safe",
+      "accept": "Good file, wrong file and cancel all tried; na if nothing is built on the player's PC",
+      "needs": [
+        "HUB-CONTRACT",
+        "P2-DATA"
+      ],
+      "proof": {
+        "windows": "tests-pass"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "HUB-MANIFEST",
+      "phase": 2,
+      "order": 30,
+      "kind": "core",
+      "title": "First recomp-hub.toml: game, launch, paths, inputs, prepare",
+      "accept": "recomp-hub --game <folder> opens it without errors and Play starts the game",
+      "needs": [
+        "HUB-CLI",
+        "HUB-PREPARE"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "low",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P3-MENUS",
+      "phase": 3,
+      "order": 31,
+      "kind": "core",
+      "title": "All original menus work",
+      "accept": "Each menu in docs/TEST_PLAN.md visited",
+      "needs": [
+        "P2-GAMEPLAY"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G6",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P3-CONTROLS",
+      "phase": 3,
+      "order": 32,
+      "kind": "core",
+      "title": "Controls, movement, character handling and original camera",
+      "accept": "Compared with the reference using recorded input",
+      "needs": [
+        "P2-GAMEPLAY"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G6",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P3-WORLD",
+      "phase": 3,
+      "order": 33,
+      "kind": "core",
+      "title": "Collision and physics",
+      "accept": "Reference comparison on chosen scenes; same input gives same state",
+      "needs": [
+        "P2-GAMEPLAY"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G6",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P3-AI",
+      "phase": 3,
+      "order": 34,
+      "kind": "core",
+      "title": "AI behaviour",
+      "accept": "Reference comparison on chosen encounters",
+      "needs": [
+        "P2-GAMEPLAY"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G6",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P3-ANIM",
+      "phase": 3,
+      "order": 35,
+      "kind": "core",
+      "title": "Animation, combat and gameplay interactions",
+      "accept": "Reference comparison",
+      "needs": [
+        "P2-GAMEPLAY"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G6",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P3-SCRIPT",
+      "phase": 3,
+      "order": 36,
+      "kind": "core",
+      "title": "Game scripting and events",
+      "accept": "Scripted sequences in the test matrix complete",
+      "needs": [
+        "P2-GAMEPLAY"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G6",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P3-RENDER",
+      "phase": 3,
+      "order": 37,
+      "kind": "core",
+      "title": "Rendering, materials, lighting, effects, textures and models",
+      "accept": "Captures match the reference within tolerance on the test scenes",
+      "needs": [
+        "P2-GAMEPLAY"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G5",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P3-AUDIO",
+      "phase": 3,
+      "order": 38,
+      "kind": "core",
+      "title": "Sound effects, music and audio sync",
+      "accept": "Checked against the reference; owner listening check",
+      "needs": [
+        "P2-GAMEPLAY"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G5",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P3-CUTSCENES",
+      "phase": 3,
+      "order": 39,
+      "kind": "core",
+      "title": "Cutscenes and loading transitions",
+      "accept": "Every cutscene type and transition plays",
+      "needs": [
+        "P2-GAMEPLAY"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G5",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P3-SAVE",
+      "phase": 3,
+      "order": 40,
+      "kind": "core",
+      "title": "Save creation, loading and persistent progression",
+      "accept": "Save, quit, load and continue; no damage to existing saves",
+      "needs": [
+        "P2-GAMEPLAY"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G6",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P3-MULTI",
+      "phase": 3,
+      "order": 41,
+      "kind": "core",
+      "title": "Original multiplayer, if the game had it and it is in scope",
+      "accept": "Session played; na with reason otherwise",
+      "needs": [
+        "P2-GAMEPLAY"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G6",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P3-LEVELS",
+      "phase": 3,
+      "order": 42,
+      "kind": "core",
+      "title": "Every level, mission or stage in the test matrix",
+      "accept": "Each row of docs/TEST_PLAN.md has evidence",
+      "needs": [
+        "P3-SCRIPT",
+        "P3-SAVE"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G6",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P3-STABILITY",
+      "phase": 3,
+      "order": 43,
+      "kind": "core",
+      "title": "No known crash, softlock or critical rendering error",
+      "accept": "Open defects list in docs/BLOCKERS.md is empty of critical items",
+      "needs": [
+        "P3-LEVELS"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G6",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P3-FULLRUN",
+      "phase": 3,
+      "order": 44,
+      "kind": "core",
+      "title": "Full-game progression from new game to the end",
+      "accept": "Owner playthrough or recorded equivalent run",
+      "needs": [
+        "P3-LEVELS",
+        "P3-STABILITY"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "high",
+      "who": "owner",
+      "gate": "G7",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P3-DIFFS",
+      "phase": 3,
+      "order": 45,
+      "kind": "core",
+      "title": "Known differences from the original documented with consequences",
+      "accept": "Listed in docs/RECOMP_STATUS.md",
+      "needs": [
+        "P3-FULLRUN"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "low",
+      "who": "claude",
+      "gate": "G7",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P4-EVALUATE",
+      "phase": 4,
+      "order": 46,
+      "kind": "core",
+      "title": "Evaluate modern features; owner chooses; the rest become declined or na",
+      "accept": "Short list with effort and risk presented; every optional task in this phase decided",
+      "needs": [
+        "P3-RENDER"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "low",
+      "who": "owner",
+      "gate": "G5",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P4-ORIGINAL-MODE",
+      "phase": 4,
+      "order": 47,
+      "kind": "core",
+      "title": "Original mode: --original argument and menu switch turn off mods, cheats, gameplay changes and experiments",
+      "accept": "Regression tests run in original mode; anything that cannot be switched off documented",
+      "needs": [
+        "P3-RENDER"
+      ],
+      "proof": {
+        "windows": "tests-pass",
+        "linux": "tests-pass",
+        "steamos": "tests-pass"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G5",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P4-DISPLAY",
+      "phase": 4,
+      "order": 48,
+      "kind": "baseline",
+      "title": "Desktop resolutions up to 4K; windowed, borderless and fullscreen",
+      "accept": "Each mode switched in the running game",
+      "needs": [
+        "P4-ORIGINAL-MODE"
+      ],
+      "proof": {
+        "windows": "runtime",
+        "linux": "runtime",
+        "steamos": "runtime"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G5",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P4-PACING",
+      "phase": 4,
+      "order": 49,
+      "kind": "baseline",
+      "title": "V-Sync, frame limit, stable pacing, simulation separate from rendering",
+      "accept": "Frame-time capture; same input gives same state at different frame rates",
+      "needs": [
+        "P4-ORIGINAL-MODE"
+      ],
+      "proof": {
+        "windows": "runtime",
+        "linux": "runtime",
+        "steamos": "runtime"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G5",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P4-PADS",
+      "phase": 4,
+      "order": 50,
+      "kind": "baseline",
+      "title": "Xbox, PlayStation and Nintendo-style pads, Steam Input, hotplug",
+      "accept": "Owner tests with real pads",
+      "needs": [
+        "P2-GAMEPLAY"
+      ],
+      "proof": {
+        "windows": "hardware",
+        "linux": "hardware",
+        "steamos": "hardware"
+      },
+      "risk": "medium",
+      "who": "owner",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P4-REMAP",
+      "phase": 4,
+      "order": 51,
+      "kind": "baseline",
+      "title": "Button remapping and dead zones",
+      "accept": "Remapped binding used in game",
+      "needs": [
+        "P4-PADS"
+      ],
+      "proof": {
+        "windows": "runtime",
+        "linux": "runtime",
+        "steamos": "runtime"
+      },
+      "risk": "low",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P4-SHADER-CACHE",
+      "phase": 4,
+      "order": 52,
+      "kind": "baseline",
+      "title": "Shader and pipeline cache",
+      "accept": "Second run loads from the cache; na if the renderer has none",
+      "needs": [
+        "P3-RENDER"
+      ],
+      "proof": {
+        "windows": "runtime",
+        "linux": "runtime",
+        "steamos": "runtime"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P4-ULTRAWIDE",
+      "phase": 4,
+      "order": 53,
+      "kind": "optional",
+      "title": "Ultrawide with correct field of view, menus and HUD",
+      "accept": "Captures at 21:9 and 32:9",
+      "needs": [
+        "P4-DISPLAY"
+      ],
+      "proof": {
+        "windows": "runtime",
+        "linux": "runtime",
+        "steamos": "runtime"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G9",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P4-HIGH-FPS",
+      "phase": 4,
+      "order": 54,
+      "kind": "optional",
+      "title": "High or uncapped frame rate, refresh-rate choice",
+      "accept": "Simulation unchanged at the higher rate",
+      "needs": [
+        "P4-PACING"
+      ],
+      "proof": {
+        "windows": "runtime",
+        "linux": "runtime",
+        "steamos": "runtime"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G9",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P4-RES-AA",
+      "phase": 4,
+      "order": 55,
+      "kind": "optional",
+      "title": "Internal resolution, antialiasing, texture filtering",
+      "accept": "Captures per setting; original setting matches reference",
+      "needs": [
+        "P4-ORIGINAL-MODE"
+      ],
+      "proof": {
+        "windows": "runtime",
+        "linux": "runtime",
+        "steamos": "runtime"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G9",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P4-HD-TEXTURES",
+      "phase": 4,
+      "order": 56,
+      "kind": "optional",
+      "title": "HD texture replacement",
+      "accept": "Pack loads and switches off",
+      "needs": [
+        "P4-ORIGINAL-MODE"
+      ],
+      "proof": {
+        "windows": "runtime",
+        "linux": "runtime",
+        "steamos": "runtime"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G9",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P4-LIGHTING",
+      "phase": 4,
+      "order": 57,
+      "kind": "optional",
+      "title": "Ambient occlusion, shadows, lighting, HDR",
+      "accept": "Captures per setting; off matches reference",
+      "needs": [
+        "P4-ORIGINAL-MODE"
+      ],
+      "proof": {
+        "windows": "runtime",
+        "linux": "runtime",
+        "steamos": "runtime"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G9",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P4-UPSCALERS",
+      "phase": 4,
+      "order": 58,
+      "kind": "optional",
+      "title": "FSR, DLSS, XeSS, frame generation where the renderer supports it",
+      "accept": "Feature visibly active, not just the SDK linked",
+      "needs": [
+        "P4-RES-AA"
+      ],
+      "proof": {
+        "windows": "runtime",
+        "linux": "runtime",
+        "steamos": "runtime"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G9",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P4-DRAW-DISTANCE",
+      "phase": 4,
+      "order": 59,
+      "kind": "optional",
+      "title": "Draw distance and render culling (separate from AI activation)",
+      "accept": "AI and detection unchanged (references/visibility-culling.md)",
+      "needs": [
+        "P4-ORIGINAL-MODE"
+      ],
+      "proof": {
+        "windows": "runtime",
+        "linux": "runtime",
+        "steamos": "runtime"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G9",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P4-INPUT-EXTRA",
+      "phase": 4,
+      "order": 60,
+      "kind": "optional",
+      "title": "Keyboard and mouse, modern camera, sensitivity, triggers, vibration, gyro",
+      "accept": "references/modern-controls.md checks pass",
+      "needs": [
+        "P4-PADS"
+      ],
+      "proof": {
+        "windows": "runtime",
+        "linux": "runtime",
+        "steamos": "runtime"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G9",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P4-QOL",
+      "phase": 4,
+      "order": 61,
+      "kind": "optional",
+      "title": "Loading, accessibility, UI scale, subtitles, save management, presets",
+      "accept": "Each chosen item proven alone",
+      "needs": [
+        "P4-ORIGINAL-MODE"
+      ],
+      "proof": {
+        "windows": "runtime",
+        "linux": "runtime",
+        "steamos": "runtime"
+      },
+      "risk": "low",
+      "who": "claude",
+      "gate": "G9",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "HUB-SHADERS",
+      "phase": 4,
+      "order": 62,
+      "kind": "core",
+      "title": "Shader step that fills the cache and exits, plus [shaders]",
+      "accept": "A cleared cache is filled again; na if no shader compiling while playing",
+      "needs": [
+        "P4-SHADER-CACHE",
+        "HUB-MANIFEST"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "low",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "HUB-PRESETS",
+      "phase": 4,
+      "order": 63,
+      "kind": "core",
+      "title": "Graphics presets that only set implemented keys",
+      "accept": "Each preset read by the game",
+      "needs": [
+        "P4-EVALUATE",
+        "HUB-MANIFEST"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "low",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P5-MENU-STUDY",
+      "phase": 5,
+      "order": 64,
+      "kind": "core",
+      "title": "Original Options menu studied: construction, focus, widgets, fonts, sounds, controller behaviour",
+      "accept": "Hook points documented in docs/ARCHITECTURE.md",
+      "needs": [
+        "P3-MENUS"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P5-ENTRY",
+      "phase": 5,
+      "order": 65,
+      "kind": "core",
+      "title": "Recomp Settings entry in the game's own style, keyboard and controller, main and pause menus",
+      "accept": "Screenshots beside the original menu; both menus tried",
+      "needs": [
+        "P5-MENU-STUDY"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P5-SETTINGS",
+      "phase": 5,
+      "order": 66,
+      "kind": "core",
+      "title": "Only implemented settings shown; saved, applied safely, restart-needed marked, defaults restorable",
+      "accept": "Each setting changed and read back after restart",
+      "needs": [
+        "P5-ENTRY"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P5-ORIGINAL-OPTIONS",
+      "phase": 5,
+      "order": 67,
+      "kind": "core",
+      "title": "Original Options unchanged",
+      "accept": "Every original option still works",
+      "needs": [
+        "P5-ENTRY"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P5-SHARED-FILE",
+      "phase": 5,
+      "order": 68,
+      "kind": "core",
+      "title": "One settings file, same keys and values for menu, command line and Recomp Hub",
+      "accept": "Key list in docs/ARCHITECTURE.md",
+      "needs": [
+        "P5-SETTINGS"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "low",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "HUB-OPTIONS",
+      "phase": 5,
+      "order": 69,
+      "kind": "core",
+      "title": "Recomp Hub option pages (Display, Graphics, Sound, Controls, Game as they apply)",
+      "accept": "A change in either place shows in the other after a restart",
+      "needs": [
+        "P5-SHARED-FILE",
+        "HUB-MANIFEST"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "low",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "HUB-CHEATS",
+      "phase": 5,
+      "order": 70,
+      "kind": "core",
+      "title": "Cheats readable from the settings file; off by default and in original mode",
+      "accept": "Cheat seen working when set by the launcher; na if the game has none",
+      "needs": [
+        "P5-SHARED-FILE"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "low",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "HUB-RETURN",
+      "phase": 5,
+      "order": 71,
+      "kind": "core",
+      "title": "Open Launcher entry in the game's menu (RECOMP_HUB_RETURN, else --show-hub, else hidden)",
+      "accept": "Both ways back tried, also with Skip the launcher on",
+      "needs": [
+        "P5-ENTRY",
+        "HUB-MANIFEST"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "low",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P6-LOADING",
+      "phase": 6,
+      "order": 72,
+      "kind": "core",
+      "title": "Asset loading architecture understood",
+      "accept": "Documented in docs/ARCHITECTURE.md",
+      "needs": [
+        "P2-ASSETS"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P6-OVERRIDES",
+      "phase": 6,
+      "order": 73,
+      "kind": "core",
+      "title": "File overrides from documented folders and ZIP mods, original files untouched",
+      "accept": "Original data hashes unchanged after use",
+      "needs": [
+        "P6-LOADING"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P6-MANAGE",
+      "phase": 6,
+      "order": 74,
+      "kind": "core",
+      "title": "Per-mod switch, load order, conflicts, dependencies if needed, clear errors",
+      "accept": "Conflict and broken-mod cases tried",
+      "needs": [
+        "P6-OVERRIDES"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P6-TYPES",
+      "phase": 6,
+      "order": 75,
+      "kind": "core",
+      "title": "Texture, model, animation and sound replacement where feasible; gameplay hooks investigated",
+      "accept": "One mod of each supported type; unsupported types documented",
+      "needs": [
+        "P6-OVERRIDES"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P6-SEVERAL",
+      "phase": 6,
+      "order": 76,
+      "kind": "core",
+      "title": "Several mods at once; saves and progression safe",
+      "accept": "Two or more mods together; save loads with them off",
+      "needs": [
+        "P6-MANAGE"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P6-DOCS",
+      "phase": 6,
+      "order": 77,
+      "kind": "core",
+      "title": "Mod authoring guide and tools where justified",
+      "accept": "docs/MODDING.md or equivalent",
+      "needs": [
+        "P6-TYPES"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "low",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "HUB-MODS",
+      "phase": 6,
+      "order": 78,
+      "kind": "core",
+      "title": "[mods] describes the game's own mod folders, switches and order",
+      "accept": "Mod added and switched off in the launcher, checked in the game",
+      "needs": [
+        "P6-MANAGE",
+        "HUB-MANIFEST"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "low",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "HUB-LOOK",
+      "phase": 7,
+      "order": 79,
+      "kind": "core",
+      "title": "Art step makes logo, background and menu font from the player's files; theme like the game's menu",
+      "accept": "Screenshot beside the game's menu; nothing of the game in Git or the package",
+      "needs": [
+        "HUB-MANIFEST",
+        "P5-MENU-STUDY"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "HUB-INSTALL",
+      "phase": 7,
+      "order": 80,
+      "kind": "core",
+      "title": "[install]: the player chooses the install folder",
+      "accept": "Installed copy works; the original folder opens it",
+      "needs": [
+        "HUB-MANIFEST"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "HUB-ONLINE",
+      "phase": 7,
+      "order": 81,
+      "kind": "core",
+      "title": "[online] for the game's multiplayer",
+      "accept": "Values read by the game; na without multiplayer",
+      "needs": [
+        "HUB-MANIFEST"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "low",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "HUB-SAFE",
+      "phase": 7,
+      "order": 82,
+      "kind": "core",
+      "title": "[safe_mode] uses original mode; [diagnostics] with log and crash folders and redact",
+      "accept": "Safe run leaves settings as they were; report checked for secrets",
+      "needs": [
+        "P4-ORIGINAL-MODE",
+        "HUB-MANIFEST"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "HUB-UPDATES",
+      "phase": 7,
+      "order": 83,
+      "kind": "core",
+      "title": "[updates] with exact release file names, preserve, version_args; one updater only",
+      "accept": "Test update and return to the previous version",
+      "needs": [
+        "HUB-MANIFEST",
+        "HUB-CLI"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "HUB-FIRST-RUN",
+      "phase": 7,
+      "order": 84,
+      "kind": "core",
+      "title": "Complete first setup on a clean folder as a player would",
+      "accept": "Done on Windows and native Linux",
+      "needs": [
+        "HUB-INSTALL",
+        "HUB-LOOK"
+      ],
+      "proof": {
+        "windows": "runtime",
+        "linux": "runtime",
+        "steamos": "runtime"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "HUB-PAD",
+      "phase": 7,
+      "order": 85,
+      "kind": "core",
+      "title": "Launcher and game with a real controller; Steam Deck Game Mode if available",
+      "accept": "Owner check",
+      "needs": [
+        "HUB-FIRST-RUN"
+      ],
+      "proof": {
+        "windows": "hardware",
+        "linux": "hardware",
+        "steamos": "hardware"
+      },
+      "risk": "medium",
+      "who": "owner",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P8-IDEAS",
+      "phase": 8,
+      "order": 86,
+      "kind": "extra",
+      "title": "Game-specific extras listed with feasibility; owner picks which become tasks",
+      "accept": "List in docs/PROJECT_ASSESSMENT.md; chosen ones added as P8-* tasks",
+      "needs": [
+        "P3-LEVELS"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "low",
+      "who": "owner",
+      "gate": "",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P9-WINDOWS",
+      "phase": 9,
+      "order": 87,
+      "kind": "core",
+      "title": "Windows release build and gameplay",
+      "accept": "Release build played through the test matrix",
+      "needs": [
+        "P3-FULLRUN"
+      ],
+      "proof": {
+        "windows": "runtime"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G8",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P9-LINUX",
+      "phase": 9,
+      "order": 88,
+      "kind": "core",
+      "title": "Native Linux release build and gameplay (not Proton)",
+      "accept": "Release build played through the test matrix on Linux",
+      "needs": [
+        "P3-FULLRUN"
+      ],
+      "proof": {
+        "linux": "runtime"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G8",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P9-STEAMOS",
+      "phase": 9,
+      "order": 89,
+      "kind": "core",
+      "title": "SteamOS and Steam Deck",
+      "accept": "Owner test on the device; na if not a target",
+      "needs": [
+        "P9-LINUX"
+      ],
+      "proof": {
+        "steamos": "hardware"
+      },
+      "risk": "medium",
+      "who": "owner",
+      "gate": "G8",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P9-PADS-HW",
+      "phase": 9,
+      "order": 90,
+      "kind": "core",
+      "title": "Real controllers on every target",
+      "accept": "Owner test",
+      "needs": [
+        "P9-WINDOWS"
+      ],
+      "proof": {
+        "windows": "hardware",
+        "linux": "hardware",
+        "steamos": "hardware"
+      },
+      "risk": "medium",
+      "who": "owner",
+      "gate": "G8",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P9-OTHER",
+      "phase": 9,
+      "order": 91,
+      "kind": "optional",
+      "title": "Android or macOS, only if in scope",
+      "accept": "Builds and gameplay on the device; otherwise declined or na",
+      "needs": [
+        "P3-FULLRUN"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G8",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P9-RELEASE-VERIFY",
+      "phase": 9,
+      "order": 92,
+      "kind": "core",
+      "title": "Everything above re-verified on the release build",
+      "accept": "checklist.py report --release clean",
+      "needs": [
+        "P9-WINDOWS",
+        "P9-LINUX"
+      ],
+      "proof": {
+        "windows": "runtime",
+        "linux": "runtime",
+        "steamos": "runtime"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G8",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P9-INSTALL-TESTS",
+      "phase": 9,
+      "order": 93,
+      "kind": "core",
+      "title": "Clean install, upgrade, rollback, low disk, missing or damaged files, offline, mod conflicts, crash reports, safe mode",
+      "accept": "Each case tried with its result recorded",
+      "needs": [
+        "P9-RELEASE-VERIFY"
+      ],
+      "proof": {
+        "windows": "runtime",
+        "linux": "runtime",
+        "steamos": "runtime"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G8",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P9-NO-ASSETS",
+      "phase": 9,
+      "order": 94,
+      "kind": "core",
+      "title": "No copyrighted game data, art, audio or fonts in the package",
+      "accept": "Package file list audited",
+      "needs": [
+        "P9-RELEASE-VERIFY"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G8",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P9-DOCS",
+      "phase": 9,
+      "order": 95,
+      "kind": "core",
+      "title": "Install guide, known limitations, checksums, maintenance plan",
+      "accept": "Files in the release; untested systems labelled experimental",
+      "needs": [
+        "P9-RELEASE-VERIFY"
+      ],
+      "proof": {
+        "any": "implemented"
+      },
+      "risk": "low",
+      "who": "claude",
+      "gate": "G8",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P9-RELEASE-AUTO",
+      "phase": 9,
+      "order": 96,
+      "kind": "optional",
+      "title": "Release automation, only if the owner asks: manual-only workflow documented in docs/RELEASE_AUTOMATION.md",
+      "accept": "Owner's request recorded; docs/RELEASE_AUTOMATION.md lists trigger, inputs, secrets, permissions, outputs and how to turn it off; project_audit.py shows no CI_RELEASE_UNDOCUMENTED; one manual run checked, with no game data in its output",
+      "needs": [
+        "P1-CI",
+        "P9-NO-ASSETS"
+      ],
+      "proof": {
+        "any": "tests-pass"
+      },
+      "risk": "high",
+      "who": "claude",
+      "gate": "G8",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "P9-ENHANCED",
+      "phase": 9,
+      "order": 97,
+      "kind": "core",
+      "title": "Shipped enhancements toggle independently with an original-equivalent fallback",
+      "accept": "Original mode matches reference captures; na if no enhancements ship",
+      "needs": [
+        "P4-EVALUATE",
+        "P9-RELEASE-VERIFY"
+      ],
+      "proof": {
+        "windows": "runtime",
+        "linux": "runtime",
+        "steamos": "runtime"
+      },
+      "risk": "medium",
+      "who": "claude",
+      "gate": "G9",
+      "state": "todo",
+      "reason": "",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    },
+    {
+      "id": "HUB-PACKAGE",
+      "phase": 9,
+      "order": 98,
+      "kind": "core",
+      "title": "Launcher, manifest, licence and notices in the release package",
+      "accept": "Licence decision recorded; package starts the launcher on a clean machine",
+      "needs": [
+        "HUB-FIRST-RUN",
+        "P9-RELEASE-VERIFY"
+      ],
+      "proof": {
+        "windows": "runtime",
+        "linux": "runtime",
+        "steamos": "runtime"
+      },
+      "risk": "medium",
+      "who": "owner",
+      "gate": "",
+      "state": "blocked",
+      "reason": "Recomp Hub is private with no release and is GPL-3.0-or-later: the owner must decide how its source is provided before it ships publicly",
+      "branch": "",
+      "recheck": false,
+      "evidence": []
+    }
+  ],
+  "adopt_sources": [
+    "docs/ARCHITECTURE.md",
+    "docs/BLOCKERS.md",
+    "docs/FRAMEWORK_EVALUATION.md",
+    "docs/FUNCTION_INVENTORY.csv",
+    "docs/LESSONS_LEARNED.md",
+    "docs/MEMORY_MAP.md",
+    "docs/NEXT_STEPS.md",
+    "docs/PLATFORM_STATUS.md",
+    "docs/PROGRESS.md",
+    "docs/RECOMP_STATUS.md",
+    "docs/TEST_PLAN.md",
+    "docs/TOOLCHAIN.md",
+    "CLAUDE.md",
+    "README.md"
+  ]
+}

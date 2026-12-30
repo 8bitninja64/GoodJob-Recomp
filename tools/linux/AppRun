@@ -1,0 +1,63 @@
+#!/bin/sh
+# Start of the Good Job! AppImage. An AppImage is read-only, but the setup, the saves and the launcher's updates write
+# beside the program. So the image keeps the program in a folder of the player and starts it there:
+#   ${XDG_DATA_HOME:-~/.local/share}/GoodJob     (or $GOODJOB_HOME)
+# A newer image updates that folder; an older one leaves it alone, as the launcher may have updated it since.
+# goodjob.cfg, user/ (saves, game code), logs/ and the launcher's data are never touched.
+here=$(dirname "$(readlink -f "$0")")
+image="$here/usr/share/GoodJob"
+home=${GOODJOB_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/GoodJob}
+
+fail() {
+  echo "Good Job!: $1" >&2
+  if [ -n "$DISPLAY$WAYLAND_DISPLAY" ] && [ ! -t 2 ]; then
+    if command -v zenity >/dev/null; then zenity --error --no-markup --title="Good Job!" --text="$1"
+    elif command -v kdialog >/dev/null; then kdialog --title "Good Job!" --error "$1"
+    elif command -v notify-send >/dev/null; then notify-send "Good Job!" "$1"
+    fi 2>/dev/null
+  fi
+  exit 1
+}
+
+version() { "$1/GoodJob" --version 2>/dev/null | sed -n 's/^Good Job! \([0-9][0-9.]*\).*/\1/p'; }
+
+new=$(version "$image")
+[ -n "$new" ] || fail "This system is too old for the game: it needs glibc 2.31 or newer (for example Ubuntu 20.04 or Debian 11)."
+[ "$1" = --version ] && exec "$image/GoodJob" --version
+
+# True when the folder needs this image's files.
+wanted() {
+  [ -f "$home/.appimage" ] || return 0  # nothing there, or an installation that was cut off
+  cmp -s "$image/.appimage" "$home/.appimage" && return 1
+  old=$(version "$home")
+  [ -n "$old" ] || return 0
+  [ "$(printf '%s\n%s\n' "$old" "$new" | sort -V | tail -n 1)" = "$new" ]
+}
+
+install_files() {
+  next="$home/.appimage-new"
+  rm -rf "$next"
+  mkdir -p "$next" && cp -R "$image/." "$next/" || { rm -rf "$next"; return 1; }
+  rm -f "$home/.appimage"  # comes back last: without it the next start installs again
+  for item in "$next"/*; do
+    name=${item##*/}
+    [ -d "$item" ] && rm -rf "${home:?}/$name"
+    mv -f "$item" "$home/$name" || return 1
+  done
+  mv -f "$next/.appimage" "$home/.appimage" && rm -rf "$next"
+}
+
+if wanted; then
+  mkdir -p "$home" || fail "The folder $home cannot be made."
+  # Two starts at once: the second waits, then finds the work done.
+  if command -v flock >/dev/null; then exec 9>"$home/.appimage-lock"; flock 9; fi
+  if wanted; then
+    echo "Good Job! $new: installing to $home"
+    install_files || fail "The game could not be installed to $home. Is there about 500 MB of free space?"
+  fi
+  exec 9>&-
+fi
+
+# The launcher would look beside the image file otherwise.
+unset APPIMAGE APPDIR ARGV0 OWD
+exec "$home/GoodJob" "$@"

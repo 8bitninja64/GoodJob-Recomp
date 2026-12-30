@@ -8,6 +8,10 @@ reimplements the Switch system services and GPU on the PC (Vulkan).
 **Bring your own game.** This repository contains no game code, assets, keys or firmware. The game is
 recompiled on your own PC from a dump of a copy you own.
 
+There are two ways to play: a packaged program with the **Good Job! Launcher**, which sets the game up from your copy
+(`docs/README_PLAYERS.md`; how it works: `docs/LAUNCHER.md`; making the packages: `docs/RELEASE.md`), and building
+`game.exe` from this repository, below.
+
 Status: playable on Windows. Every floor and all 32 levels load and play at a steady 60 fps (fps = 60), with
 co-op, rumble, controller-matching button pictures and the settings in the game's own menus. The owner has played
 several levels through to the results screen. See `docs/PROGRESS.md`.
@@ -75,12 +79,12 @@ tools/setup.sh --nsp "path/to/Good Job.nsp" --keys path/to/prod.keys
 
 Choose **Recomp Options** at the end of the game's own Settings screen (main menu or pause menu), or press
 **F1**, **Home/Guide**, or **both sticks in** at any time. Both have the same settings, work with a controller or
-the keyboard, change the running game and save to `goodjob.cfg` next to `game.exe`. **F11** or **Alt+Enter**
+the keyboard, change the running game and save to `goodjob.cfg` next to the program. The launcher changes the same file. **F11** or **Alt+Enter**
 switches full screen.
 
 **Exit Game**, below Recomp Options and in the F1 menu, closes the game after asking once more.
 
-`goodjob.cfg` holds one `key = value` per line; `#` starts a comment:
+`goodjob.cfg` holds one `key=value` per line; `#` starts a comment:
 
 | Setting | Values | Effect |
 |---|---|---|
@@ -99,7 +103,8 @@ switches full screen.
 | `button_pictures` | `auto` (default), `xbox`, `playstation`, `nintendo`, `keyboard`, `original` | On-screen buttons. `auto` follows the controller or keyboard you use last and changes as soon as you switch; `original` keeps the game's neutral pictures. |
 | `swap_ab` | 0 (default) or 1 | Swaps A with B and X with Y, for controllers with Xbox-style labels. |
 | `dead_zone` | 0 to 60 | Percent of stick travel that is ignored, 20 is the default. |
-| `buttons` | `a:l l:a` | Game button : controller button, as set in the menu. |
+| `pad_a`, `pad_l`, ... | a button | What presses that game button on the controller, by its place on a Nintendo controller. |
+| `key_a`, `key_move_up`, ... | a key | The same for the keyboard, with American key names. |
 | `one_thread_per_core` | 0 (default) or 1 | Runs the game on one logical processor per physical CPU core. |
 
 On the test laptop (Core i7-10750H, RTX 3070) all levels hold or nearly hold 60 fps. At the full CPU clock the

@@ -16,6 +16,8 @@ Optional: Zig 0.17 (for the Clang in it), on PATH or as ../_Tools/zig-*/zig.exe.
 functions then go through Clang: about 9 % faster, 1.5 minutes more to build. Without it, or with
 --no-clang, everything goes through Cranelift.
 """
+from __future__ import annotations
+
 import argparse
 import hashlib
 import os

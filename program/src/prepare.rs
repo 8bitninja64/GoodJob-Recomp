@@ -86,10 +86,10 @@ pub fn check_ready() -> Result<(), String> {
     let ready = std::fs::read_to_string(paths::ready()).ok();
     let complete = paths::code_file().is_file() && paths::game().join("game.bin").is_file() && paths::game().join("romfs.bin").is_file();
     let Some(ready) = ready.filter(|_| complete) else {
-        return Err("The game is not set up yet. Open the launcher and choose your copy of the game.".into());
+        return Err("The game is not set up yet. Open the launcher and choose your copy of the game, or run: GoodJob --prepare --game=<folder with exefs and romfs>".into());
     };
     if ready != made_with()? {
-        return Err("The game code was made by another version of this program, or on another PC. Open the launcher to set it up again.".into());
+        return Err("The game code was made by another version of this program, or on another PC. Set it up again with the launcher, or run: GoodJob --prepare --game=<folder with exefs and romfs>".into());
     }
     Ok(())
 }

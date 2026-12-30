@@ -6,9 +6,12 @@
 Result: <out>/GoodJob(.exe) and <out>/setup with what `GoodJob --prepare` needs (docs/LAUNCHER.md). The packaging
 scripts (tools/package.ps1, tools/package_linux.sh) add the rest. Needs what tools/build.py needs, and Zig 0.17.1.
 """
+from __future__ import annotations
+
 import argparse
 import hashlib
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -19,6 +22,39 @@ from build import ROOT, find_zig, kirikae_source, prepare_kirikae, run, toolchai
 WINDOWS = os.name == "nt"
 # Of Zig, the setup uses the compiler for LLVM's language and the linker. Those need only these files.
 ZIG_FILES = ("LICENSE", "lib/std/std.zig")
+
+
+TARGET = "x86_64-pc-windows-msvc" if WINDOWS else "x86_64-unknown-linux-gnu"
+
+RESOURCES = """1 ICON "{icon}"
+1 VERSIONINFO
+FILEVERSION {numbers}
+PRODUCTVERSION {numbers}
+FILEOS 0x40004
+FILETYPE 1
+{{
+  BLOCK "StringFileInfo"
+  {{
+    BLOCK "040904b0"
+    {{
+      VALUE "FileDescription", "Good Job!"
+      VALUE "ProductName", "Good Job! (unofficial PC port)"
+      VALUE "FileVersion", "{version}"
+      VALUE "ProductVersion", "{version}"
+      VALUE "OriginalFilename", "GoodJob.exe"
+    }}
+  }}
+  BLOCK "VarFileInfo"
+  {{
+    VALUE "Translation", 0x409, 1200
+  }}
+}}
+"""
+
+
+def version() -> str:
+    text = (ROOT / "program" / "Cargo.toml.in").read_text(encoding="utf-8")
+    return re.search(r'^version = "([\d.]+)"', text, re.M).group(1)
 
 
 def as_toml(p: Path) -> str:
@@ -71,10 +107,24 @@ def main() -> int:
         run(["cargo", "test", "--release", "--manifest-path", manifest, "-p", "goodjob", "-p", "goodjob-plugin"], env=env)
         return 0
 
-    run(["cargo", "build", "--release", "--manifest-path", manifest], env=env)
-    shutil.copyfile(manifest.with_name("Cargo.lock"), lock)
+    # No folder names of this PC in the program, and on Windows no Visual C++ runtime to install.
+    places = {Path(env["CARGO_TARGET_DIR"]): "target", ROOT: "goodjob", src: "kirikae", Path(env.get("CARGO_HOME", Path.home() / ".cargo")): "cargo", out: "build"}
+    flags = [f"--remap-path-prefix={path}={name}" for path, name in places.items()]
+    if WINDOWS:
+        flags += ["-C", "target-feature=+crt-static"]
+        rc = out / "goodjob.rc"
+        rc.write_text(RESOURCES.format(icon=as_toml(ROOT / "assets" / "icon" / "goodjob.ico"), version=version(),
+                                       numbers=version().replace(".", ",") + ",0"), encoding="utf-8")
+        run([zig, "rc", "/:auto-includes", "none", "/:no-preprocess", rc, out / "goodjob.res"], env=env)
+        env["GOODJOB_RESOURCES"] = str(out / "goodjob.res")
+    env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(flags)
+    # A target of its own also keeps the flags away from the developer builds' cache.
+    run(["cargo", "build", "--release", "--target", TARGET, "--manifest-path", manifest], env=env)
+    made = manifest.with_name("Cargo.lock")
+    if not lock.exists() or lock.read_bytes() != made.read_bytes():
+        shutil.copyfile(made, lock)
     name = "GoodJob.exe" if WINDOWS else "GoodJob"
-    shutil.copy2(Path(env["CARGO_TARGET_DIR"]) / "release" / name, out / name)
+    shutil.copy2(Path(env["CARGO_TARGET_DIR"]) / TARGET / "release" / name, out / name)
 
     setup = out / "setup"
     setup.mkdir(parents=True, exist_ok=True)
@@ -90,7 +140,7 @@ def main() -> int:
         if not (setup / "zig" / part).exists():
             shutil.copy2(zig.parent / part, setup / "zig" / part)
     ident = setup_id(crates, parts + [ROOT / "setup" / "glue.c", ROOT / "program" / "src" / "prepare.rs"])
-    (setup / "setup-id.txt").write_text(f"recompiler {ident}\nzig 0.17.1\n", encoding="utf-8", newline="\n")
+    (setup / "setup-id.txt").write_bytes(f"recompiler {ident}\nzig 0.17.1\n".encode())
     print(out / name)
     return 0
 
