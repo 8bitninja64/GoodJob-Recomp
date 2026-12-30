@@ -916,7 +916,7 @@ index e9e60b7..b928d42 100644
 +    validate(&shader.spirv);
 +}
 diff --git a/crates/recomp/src/clif.rs b/crates/recomp/src/clif.rs
-index 75d28d6..552effc 100644
+index 75d28d6..cf26f3a 100644
 --- a/crates/recomp/src/clif.rs
 +++ b/crates/recomp/src/clif.rs
 @@ -1,4 +1,4 @@
@@ -2837,7 +2837,7 @@ index 75d28d6..552effc 100644
  }
  
  fn entries_object(isa: OwnedTargetIsa, entries: &BTreeSet<u64>) -> Result<Vec<u8>, String> {
-@@ -1368,6 +2666,50 @@ fn entries_object(isa: OwnedTargetIsa, entries: &BTreeSet<u64>) -> Result<Vec<u8
+@@ -1368,6 +2666,55 @@ fn entries_object(isa: OwnedTargetIsa, entries: &BTreeSet<u64>) -> Result<Vec<u8
      c.module.finish().emit().map_err(|e| e.to_string())
  }
  
@@ -2867,6 +2867,11 @@ index 75d28d6..552effc 100644
 +                Ok(())
 +            });
 +        }
++        // That reaches only `zig cc`, not the compiler it starts. A caller that must be able to end all of them gives the
++        // process group they join.
++        if let Some(group) = std::env::var("KIRIKAE_COMPILER_GROUP").ok().and_then(|g| g.parse().ok()) {
++            command.process_group(group);
++        }
 +    }
 +    let out = command
 +        .args(["cc", "-c", "-O3", "-mllvm", "-inline-threshold=1500", "-target", target, "-mcpu=native", "-Wno-override-module", "-fno-function-sections"])
@@ -2888,7 +2893,7 @@ index 75d28d6..552effc 100644
  pub struct CompileReport {
      pub objects: Vec<PathBuf>,
      pub functions: usize,
-@@ -1377,20 +2719,32 @@ pub struct CompileReport {
+@@ -1377,20 +2724,32 @@ pub struct CompileReport {
  pub fn compile_program(
      space: &CodeSpace,
      entries: &BTreeSet<u64>,
@@ -2922,7 +2927,7 @@ index 75d28d6..552effc 100644
      let obj_path = |i: usize| dir.join(format!("chunk{i:05}.obj"));
  
      std::thread::scope(|scope| {
-@@ -1404,11 +2758,29 @@ pub fn compile_program(
+@@ -1404,11 +2763,29 @@ pub fn compile_program(
                      let result = (|| -> Result<(), String> {
                          let mut c = object_compiler(isa.clone(), &format!("chunk{i}"))?;
                          c.set_fast_regs(fast_regs);

@@ -56,7 +56,8 @@ user/saves/  user/cache/ (shader pipelines)
 
 `setup-id.txt` names the recompiler's sources, the patches and Zig (`tools/build_program.py`): an update that changes
 only menus keeps the game's code. Work happens in `user/code/work`, which is deleted at the end and at the next start. When
-the setup is cancelled the compilers end with it: a job object on Windows, the parent-death signal on Linux.
+the setup is cancelled the compilers end with it: a job object on Windows, on Linux a guard process
+   that ends their process group.
 
 The library has no imports. `setup/glue.c` holds a jump for each runtime function and a list of the game's functions;
 `kirikae_bind` fills in the first and returns the second (`program/src/module.rs`). It is compiled when the release is
@@ -79,10 +80,14 @@ SHA-256 in `tools/package.py`. Everything about this game is in `recomp-hub.toml
   together. The Discord and coffee buttons show the address and a QR code first.
 - **No** cheats, mods or online play: the game has none, so the manifest does not offer them. No setting depends on the system.
 
+- **After an update** the launcher asks for the setup once, because `GoodJob.exe` changed. When `setup-id.txt` is the same,
+  the setup returns in under a second and the game's code stays.
+
 ## Linux
 
 - `tools/package_linux.sh` builds in Valve's Steam Runtime 3 (glibc 2.31), so the game runs on systems since 2020. The
-  launcher needs a newer one; see "Tested" in `docs/PLATFORM_STATUS.md`.
+  launcher needs glibc 2.35, OpenGL and fontconfig. Without them it ends at once, without OpenGL even with success; the
+  program reads that from the launcher's log and starts the game itself (`plugin/src/launcher.rs`).
 - `tools/package_appimage.sh` packs the same folder as an AppImage. The launcher, the setup and updates need a folder that can be
   written, and the launcher looks beside the image file, never inside. So `tools/linux/AppRun` installs the files to
   `~/.local/share/GoodJob` (`GOODJOB_HOME` changes it) and starts them there. It installs again after a cut-off

@@ -104,7 +104,7 @@ switches full screen.
 | `swap_ab` | 0 (default) or 1 | Swaps A with B and X with Y, for controllers with Xbox-style labels. |
 | `dead_zone` | 0 to 60 | Percent of stick travel that is ignored, 20 is the default. |
 | `pad_a`, `pad_l`, ... | a button | What presses that game button on the controller, by its place on a Nintendo controller. |
-| `key_a`, `key_move_up`, ... | a key | The same for the keyboard, with American key names. |
+| `key_a`, `key_up`, ... | a key | The same for the keyboard, with American key names. |
 | `one_thread_per_core` | 0 (default) or 1 | Runs the game on one logical processor per physical CPU core. |
 
 On the test laptop (Core i7-10750H, RTX 3070) all levels hold or nearly hold 60 fps. At the full CPU clock the

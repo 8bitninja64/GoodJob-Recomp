@@ -14,7 +14,8 @@ the game are in this download: the first setup makes them from your copy, on you
 | Memory | 8 GB |
 | Disk | 1 GB, and 1 GB more during the first setup |
 
-On Linux the launcher needs a newer system than the game does; without it, set up as under "Without the launcher".
+On Linux the game needs ALSA (`libasound.so.2`). The launcher needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12), OpenGL and
+fontconfig, as on every desktop; without it, set up as under "Without the launcher".
 
 ## Install
 

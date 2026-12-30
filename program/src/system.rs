@@ -120,7 +120,8 @@ mod sys {
     }
 
     pub fn message(title: &str, text: &str) {
-        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        let set = |name| std::env::var_os(name).is_some();
+        if set("KIRIKAE_HEADLESS") || !(set("DISPLAY") || set("WAYLAND_DISPLAY")) {
             return;
         }
         let tries: [(&str, Vec<&str>); 3] = [
@@ -149,8 +150,40 @@ mod sys {
         if f.is_null() { Err("it is not a game code file".into()) } else { Ok(f) }
     }
 
-    /// Compilers started from here on get their own order to end (`kirikae_recomp::clif::run_clang`, `command`).
-    pub fn end_children_with_us() {}
+    const GROUP: &str = "KIRIKAE_COMPILER_GROUP";
+
+    /// However this process ends, the compilers it started end too, and what they started. A second process leads the
+    /// group that the compilers join (`kirikae_recomp::clif::run_clang`, `command`) and waits for a pipe to close: the
+    /// kernel closes our end, whatever ends us. Call it while there is one thread.
+    pub fn end_children_with_us() {
+        let mut pipe = [0i32; 2];
+        // SAFETY: the new process only makes system calls. Compilers do not inherit the pipe (O_CLOEXEC).
+        unsafe {
+            if libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+                return;
+            }
+            match libc::fork() {
+                -1 => {}
+                0 => {
+                    libc::setpgid(0, 0);
+                    libc::close(pipe[1]);
+                    // The launcher waits for the end of our output.
+                    for stream in 0..3 {
+                        libc::close(stream);
+                    }
+                    let mut byte = 0u8;
+                    while libc::read(pipe[0], (&raw mut byte).cast(), 1) < 0 && *libc::__errno_location() == libc::EINTR {}
+                    libc::kill(0, libc::SIGKILL);
+                    libc::_exit(0);
+                }
+                guard => {
+                    libc::setpgid(guard, guard);
+                    libc::close(pipe[0]);
+                    std::env::set_var(GROUP, guard.to_string());
+                }
+            }
+        }
+    }
 
     pub fn command(program: &Path) -> std::process::Command {
         use std::os::unix::process::CommandExt;
@@ -161,6 +194,9 @@ mod sys {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
                 Ok(())
             });
+        }
+        if let Some(group) = std::env::var(GROUP).ok().and_then(|g| g.parse().ok()) {
+            c.process_group(group);
         }
         c
     }

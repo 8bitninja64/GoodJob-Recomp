@@ -16,6 +16,17 @@ fn program() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.with_file_name(name)).filter(|p| p.is_file())
 }
 
+/// True when a launcher that ended with success could not open its window: it says so only in its log. (With success it also
+/// ends when it has brought a running launcher to the front.)
+fn no_window(program: &std::path::Path) -> bool {
+    let log = std::fs::read(program.with_file_name("recomp-hub-data").join("recomp-hub.log")).unwrap_or_default();
+    ends_without_window(&String::from_utf8_lossy(&log))
+}
+
+fn ends_without_window(log: &str) -> bool {
+    log.lines().rev().take(3).any(|line| line.contains("] event loop: "))
+}
+
 fn start(program: PathBuf, arg: Option<&str>) -> bool {
     let mut c = Command::new(&program);
     c.args(arg).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -29,14 +40,12 @@ fn start(program: PathBuf, arg: Option<&str>) -> bool {
         c.process_group(0);
     }
     let Ok(mut child) = c.spawn() else { return false };
-    // A system without one of the launcher's libraries ends it at once.
-    if cfg!(unix) {
-        for _ in 0..25 {
-            if let Ok(Some(status)) = child.try_wait() {
-                return status.success();
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+    // A system without one of the launcher's libraries, or without OpenGL, ends it at once.
+    for _ in 0..40 {
+        if let Ok(Some(status)) = child.try_wait() {
+            return status.success() && !no_window(&program);
         }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
     true
 }
@@ -81,4 +90,15 @@ pub fn browse(url: &str) {
     }
     #[cfg(unix)]
     let _ = Command::new("xdg-open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_launcher_without_a_window_is_noticed() {
+        let start = "[1] Recomp Hub 0.4.0 starting (linux x86_64)\n[1] game: Good Job! (/g)\n";
+        assert!(super::ends_without_window(&format!("{start}[1] event loop: Error creating OpenGL display\n[1] Recomp Hub closed\n")));
+        assert!(!super::ends_without_window(&format!("[1] event loop: Error\n[1] Recomp Hub closed\n{start}[1] Recomp Hub closed\n")));
+        assert!(!super::ends_without_window(""));
+    }
 }
