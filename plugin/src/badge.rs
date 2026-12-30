@@ -47,11 +47,37 @@ pub struct Badge {
     color: u32,
 }
 
+/// What is printed on a key.
+fn key_mark(name: &'static str) -> &'static str {
+    match name {
+        "LeftShift" | "RightShift" => "Shift",
+        "LeftCtrl" | "RightCtrl" => "Ctrl",
+        "Backspace" => "Back",
+        "CapsLock" => "Caps",
+        "Insert" => "Ins",
+        "Delete" => "Del",
+        "PageUp" => "PgUp",
+        "PageDown" => "PgDn",
+        "Comma" => ",",
+        "Period" => ".",
+        "Slash" => "/",
+        "Semicolon" => ";",
+        "Quote" => "'",
+        "Backquote" => "`",
+        _ => name,
+    }
+}
+
+/// The keys to move with: up, left, down, right.
+pub fn movement() -> [&'static str; 4] {
+    [0, 2, 1, 3].map(|i| key_mark(input::key_of(i)))
+}
+
 /// The picture of what presses `MAPPABLE[button]` of the game, with the player's button choices.
 pub fn badge(family: Family, button: usize) -> Badge {
-    let key = ["Z", "X", "C", "V", "E", "U", "Q", "O", "+", "–", "Shift", "M"];
     if family == Family::Keyboard {
-        return Badge { shape: Shape::Key, mark: Mark::Text(key[button]), color: INK };
+        // The first uses of the keyboard are the four directions, then the buttons in this order.
+        return Badge { shape: Shape::Key, mark: Mark::Text(key_mark(input::key_of(button + 4))), color: INK };
     }
     let from = input::source(button);
     let color = match (family, from) {
@@ -235,9 +261,9 @@ impl Image {
 }
 
 /// The movement keys, in the shape they have on the keyboard.
-pub fn movement_keys() -> Image {
+pub fn movement_keys(keys: [&'static str; 4]) -> Image {
     let mut i = Image::new(216, 192);
-    for (t, x, y) in [("W", 108.0, 54.0), ("A", 37.0, 126.0), ("S", 108.0, 126.0), ("D", 179.0, 126.0)] {
+    for (t, (x, y)) in keys.into_iter().zip([(108.0, 54.0), (37.0, 126.0), (108.0, 126.0), (179.0, 126.0)]) {
         i.badge(Badge { shape: Shape::Key, mark: Mark::Text(t), color: INK }, x, y, 72.0);
     }
     i

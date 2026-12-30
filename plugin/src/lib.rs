@@ -41,6 +41,8 @@ use kirikae_rt::settings;
 
 mod badge;
 mod config;
+pub mod launcher;
+mod look;
 mod menu;
 mod native;
 mod pictures;
@@ -51,6 +53,9 @@ static PICTURE: AtomicU32 = AtomicU32::new(0);
 /// The shape the game was started with.
 static STARTED_PICTURE: AtomicU32 = AtomicU32::new(0);
 static SHOW_FPS: AtomicBool = AtomicBool::new(false);
+/// The game keeps to one thread of each processor core: chosen, and as it was started.
+static ONE_PER_CORE: AtomicBool = AtomicBool::new(false);
+static STARTED_ONE_PER_CORE: AtomicBool = AtomicBool::new(false);
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn fps() -> u32 {
@@ -86,6 +91,18 @@ pub(crate) fn show_fps() -> bool {
 
 pub(crate) fn set_show_fps(on: bool) {
     SHOW_FPS.store(on, Relaxed);
+}
+
+pub(crate) fn one_per_core() -> bool {
+    ONE_PER_CORE.load(Relaxed)
+}
+
+pub(crate) fn set_one_per_core(on: bool) {
+    ONE_PER_CORE.store(on, Relaxed);
+}
+
+pub(crate) fn started_one_per_core() -> bool {
+    STARTED_ONE_PER_CORE.load(Relaxed)
 }
 
 fn pace_interval(_p: &Process, asked: u32) -> u32 {
@@ -129,7 +146,7 @@ fn overlays(width: u32, height: u32) -> Vec<Arc<Overlay>> {
     let mut out = Vec::new();
     if !words.is_empty() {
         if !matches!(&c.drawn, Some((t, w, h, _)) if *t == words && (*w, *h) == (width, height)) {
-            c.drawn = Some((words.clone(), width, height, Arc::new(menu::label_overlay(&words, width, height))));
+            c.drawn = Some((words.clone(), width, height, Arc::new(look::label_overlay(&words, width, height))));
         }
         out.extend(c.drawn.as_ref().map(|d| d.3.clone()));
     }
@@ -148,7 +165,8 @@ fn setting(key: &str, var: &str, default: Option<&str>) {
     }
 }
 
-pub fn install() {
+/// Takes the settings from `goodjob.cfg` and the environment.
+fn load() {
     setting("resolution_scale", "KIRIKAE_RES_SCALE", None);
     setting("anisotropy", "KIRIKAE_ANISOTROPY", None);
     setting("shadows", "KIRIKAE_SHADOW_SCALE", None);
@@ -161,9 +179,8 @@ pub fn install() {
     setting("rumble", "KIRIKAE_RUMBLE", None);
     setting("swap_ab", "KIRIKAE_SWAP_AB", None);
     setting("dead_zone", "KIRIKAE_DEAD_ZONE", None);
-    if let Some(b) = config::value("buttons") {
-        menu::load_mapping(&b);
-    }
+    menu::load_mapping(config::value);
+    set_one_per_core(std::env::var("KIRIKAE_ONE_THREAD_PER_CORE").is_ok_and(|v| v == "1"));
     if let Some(v) = config::value("button_pictures") {
         match pictures::CHOICES.iter().position(|(name, _)| *name == v) {
             Some(i) => pictures::set_choice(i),
@@ -176,19 +193,30 @@ pub fn install() {
             None => eprintln!("goodjob: picture: {v:?} ignored"),
         }
     }
+    let number = |v: Option<String>| v.and_then(|v| v.trim().parse::<u32>().ok());
+    set_fps(number(std::env::var("GOODJOB_FPS").ok().or_else(|| config::value("fps"))).unwrap_or(30));
+    set_show_fps(number(config::value("show_fps")).is_some_and(|v| v != 0));
+}
+
+/// For the setup: puts every setting into `goodjob.cfg` that is not there yet, so the launcher shows them all.
+pub fn complete_settings() {
+    load();
+    menu::complete_settings();
+}
+
+pub fn install() {
+    load();
+    STARTED_ONE_PER_CORE.store(one_per_core(), Relaxed);
     STARTED_PICTURE.store(picture() as u32, Relaxed);
     if picture() != 0 && std::env::var_os("KIRIKAE_DISPLAY_RES").is_none() {
         // As in `setting`: no thread runs yet.
         unsafe { std::env::set_var("KIRIKAE_DISPLAY_RES", format!("{}x1080", PICTURES[picture()].1)) };
     }
-    let number = |v: Option<String>| v.and_then(|v| v.trim().parse::<u32>().ok());
-    set_fps(number(std::env::var("GOODJOB_FPS").ok().or_else(|| config::value("fps"))).unwrap_or(30));
-    set_show_fps(number(config::value("show_fps")).is_some_and(|v| v != 0));
     if let Ok(s) = std::env::var("KIRIKAE_RES_SCALE") && s.trim() != "1" {
         eprintln!("goodjob: resolution scale {}", s.trim());
     }
     if fps() >= 60 {
         eprintln!("goodjob: {} fps mode", fps());
     }
-    install_hooks(GameHooks { pace_interval, presented, controls: menu::controls, key: menu::key, overlays, guest: native::guest });
+    install_hooks(GameHooks { pace_interval, presented, controls: menu::controls, key: menu::key, mouse: menu::mouse, overlays, guest: native::guest });
 }

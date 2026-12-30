@@ -1,0 +1,641 @@
+# The manifest of the "Good Job! Launcher": a release ships Recomp Hub unmodified as launcher.exe (launcher on
+# Linux) with this file beside it (tools/package.ps1, tools/package_linux.sh, docs/LAUNCHER.md). It uses only what
+# the game offers, so the game still starts on its own:
+#   GoodJob.exe --prepare --game=<copy>     makes everything the game needs from the player's copy, once
+#   GoodJob.exe                             starts the game
+#   goodjob.cfg beside the program          the settings that F1 and the game's own Settings also change
+
+schema = 1
+
+[game]
+id = "good-job"
+name = "Good Job!"
+platform = "Nintendo Switch"
+developer = "8bitninja64"
+description = "Native PC port of Good Job! by static recompilation. Bring your own copy: no game data is included or downloaded."
+
+[launch]
+args = []
+supports_direct_launch = true
+env = { RECOMPLAUNCHER = "1" }
+
+[launch.windows]
+program = ["GoodJob.exe"]
+
+[launch.linux]
+program = ["GoodJob"]
+
+[paths]
+config = "{game_dir}/goodjob.cfg"
+config_style = "flat"
+saves = "{data}/saves"
+logs = "{game_dir}/logs"
+cache = "{data}/cache"
+
+[[inputs]]
+id = "game"
+label = "Your unpacked copy of Good Job! 1.0.0"
+help = "Choose the folder that holds the game's exefs and romfs folders (see the README). The first setup turns the game's code into PC code once; nothing is downloaded, and your copy is not changed."
+kinds = ["folder"]
+
+[install]
+folder = "Good Job!"
+
+[prepare]
+label = "Getting the game ready from your copy (once, several minutes)"
+progress = "lines"
+space_mb = 1800
+
+[[prepare.steps]]
+id = "code"
+label = "Making the game code"
+args = ["--prepare", "--game={input:game}"]
+done = ["{data}/code/ready.txt"]
+# Again after an update that brings other setup files; it returns at once when nothing changed.
+stamp = ["{game_dir}/setup/setup-id.txt"]
+
+# Made in the setup above from the title screen in the player's own copy (program/src/art.rs).
+[artwork.prepared]
+background = "{data}/launcher/background.png"
+logo = "{data}/launcher/logo.png"
+
+# The title screen's blue at night, with the yellow of the office lights. plugin/src/look.rs has the colors that
+# the launcher makes from these.
+[theme]
+primary = "#1F6FB5"
+accent = "#FFB02E"
+background = "#0A2236"
+
+[features]
+first_time_setup = true
+updates = true
+graphics_presets = true
+diagnostics = true
+
+[updates]
+provider = "github"
+repository = "8bitninja64/GoodJob-Recomp"
+assets.windows = ["GoodJob-windows-x64.zip"]
+assets.linux = ["GoodJob-linux-x64.tar.xz"]
+channels = ["stable", "experimental"]
+# Made by the game or the player, never part of a release.
+preserve = ["goodjob.cfg", "user", "logs"]
+version_args = ["--version"]
+
+[safe_mode]
+description = "Starts the game once in a window with the original picture and frame rate. Your settings are restored afterwards."
+config = { fullscreen = "0", fps = "30", resolution_scale = "1", picture = "16:9", anisotropy = "0", shadows = "1", contact_shading = "0", frame_queue = "1", one_thread_per_core = "0" }
+
+[diagnostics]
+issues_url = "https://github.com/8bitninja64/GoodJob-Recomp/issues"
+logs = ["{game_dir}/logs"]
+
+[graphics]
+format = "ini"
+
+[[graphics.presets]]
+id = "original"
+label = "Original"
+description = "As on the Switch: 1080p, 30 frames per second."
+set = { fps = "30", resolution_scale = "1", anisotropy = "0", shadows = "1", contact_shading = "0" }
+
+[[graphics.presets]]
+id = "performance"
+label = "Performance"
+description = "For integrated graphics and handhelds: 1080p, 60 frames per second."
+set = { fps = "60", resolution_scale = "1", anisotropy = "4", shadows = "1", contact_shading = "0" }
+
+[[graphics.presets]]
+id = "balanced"
+label = "Balanced"
+description = "1440p and larger screens: 4K picture, 60 frames per second, sharper shadows."
+set = { fps = "60", resolution_scale = "2", anisotropy = "8", shadows = "2", contact_shading = "0" }
+
+[[graphics.presets]]
+id = "quality"
+label = "Quality"
+description = "4K, 60 frames per second, the sharpest shadows and contact shading. Needs a fast graphics card."
+set = { fps = "60", resolution_scale = "2", anisotropy = "16", shadows = "4", contact_shading = "50" }
+
+# The settings of F1 and of Recomp Options in the game (plugin/src/menu.rs), with the defaults of a new
+# goodjob.cfg. A test in that file compares the names, help texts and defaults.
+[options]
+format = "ini"
+reset = true
+# goodjob.cfg names the buttons of a Nintendo controller, the launcher asks by the place on an Xbox controller.
+buttons = { a = "b", b = "a", x = "y", y = "x", lb = "l", rb = "r", lt = "zl", rt = "zr", start = "plus", back = "minus", ls = "lstick", rs = "rstick" }
+
+[[options.categories]]
+id = "display"
+label = "Display"
+help = "Window, frame rate and picture size. F1 in the game changes the same settings."
+
+[[options.categories.rows]]
+id = "fullscreen"
+label = "Fullscreen"
+help = "Off plays in a window. F11 and Alt+Enter also switch."
+default = "0"
+choices = [
+  { id = "0", label = "Off", set = { fullscreen = "0" } },
+  { id = "1", label = "On", set = { fullscreen = "1" } },
+]
+
+[[options.categories.rows]]
+id = "fps"
+label = "Frame rate"
+help = "30 is the Switch's. Higher needs a faster processor."
+default = "30"
+choices = [
+  { id = "30", label = "30 (original)", set = { fps = "30" } },
+  { id = "60", label = "60", set = { fps = "60" } },
+  { id = "90", label = "90", set = { fps = "90" } },
+  { id = "120", label = "120", set = { fps = "120" } },
+]
+
+[[options.categories.rows]]
+id = "resolution_scale"
+label = "Resolution"
+help = "Higher is sharper and needs a faster graphics card."
+default = "1"
+choices = [
+  { id = "1", label = "1080p (original)", set = { resolution_scale = "1" } },
+  { id = "2", label = "4K (2x)", set = { resolution_scale = "2" } },
+  { id = "3", label = "3240p (3x)", set = { resolution_scale = "3" } },
+  { id = "4", label = "4320p (4x)", set = { resolution_scale = "4" } },
+]
+
+[[options.categories.rows]]
+id = "picture"
+label = "Picture shape"
+help = "21:9 and 32:9 show more at the sides. Applies at the next start."
+restart = true
+default = "16_9"
+choices = [
+  { id = "16_9", label = "16:9", set = { picture = "16:9" } },
+  { id = "21_9", label = "21:9", set = { picture = "21:9" } },
+  { id = "32_9", label = "32:9", set = { picture = "32:9" } },
+]
+
+[[options.categories.rows]]
+id = "keep_aspect"
+label = "Other window shapes"
+help = "When the window does not have the picture's shape."
+default = "1"
+choices = [
+  { id = "1", label = "Black bars", set = { keep_aspect = "1" } },
+  { id = "0", label = "Stretched", set = { keep_aspect = "0" } },
+]
+
+[[options.categories.rows]]
+id = "frame_queue"
+label = "Motion"
+help = "Smoothest hides short hitches, one frame later."
+default = "1"
+choices = [
+  { id = "1", label = "Smoothest", set = { frame_queue = "1" } },
+  { id = "0", label = "Less delay", set = { frame_queue = "0" } },
+]
+
+[[options.categories.rows]]
+id = "show_fps"
+label = "Show frame rate"
+help = "In the top left corner."
+default = "0"
+choices = [
+  { id = "0", label = "Off", set = { show_fps = "0" } },
+  { id = "1", label = "On", set = { show_fps = "1" } },
+]
+
+[[options.categories]]
+id = "graphics"
+label = "Graphics"
+help = "How the picture is drawn."
+
+[[options.categories.rows]]
+id = "anisotropy"
+label = "Texture sharpness"
+help = "Clearer floors and walls seen at an angle."
+default = "0"
+choices = [
+  { id = "0", label = "Original", set = { anisotropy = "0" } },
+  { id = "2", label = "2x", set = { anisotropy = "2" } },
+  { id = "4", label = "4x", set = { anisotropy = "4" } },
+  { id = "8", label = "8x", set = { anisotropy = "8" } },
+  { id = "16", label = "16x", set = { anisotropy = "16" } },
+]
+
+[[options.categories.rows]]
+id = "shadows"
+label = "Shadows"
+help = "Cleaner shadow edges."
+default = "1"
+choices = [
+  { id = "1", label = "Original", set = { shadows = "1" } },
+  { id = "2", label = "Sharper", set = { shadows = "2" } },
+  { id = "4", label = "Sharpest", set = { shadows = "4" } },
+]
+
+[[options.categories.rows]]
+id = "contact_shading"
+label = "Contact shading"
+help = "Soft darkening in corners and under objects."
+default = "0"
+choices = [
+  { id = "0", label = "Off (original)", set = { contact_shading = "0" } },
+  { id = "50", label = "Soft", set = { contact_shading = "50" } },
+  { id = "100", label = "Strong", set = { contact_shading = "100" } },
+]
+
+[[options.categories]]
+id = "audio"
+label = "Audio"
+help = "Sound."
+
+[[options.categories.rows]]
+id = "volume"
+label = "Volume"
+help = "Of the game's own loudness."
+kind = "slider"
+key = "volume"
+min = 0
+max = 100
+step = 10
+default = "100"
+
+[[options.categories]]
+id = "controls"
+label = "Controls"
+help = "Controller and keyboard. Buttons and keys have pages of their own."
+
+[[options.categories.rows]]
+id = "rumble"
+label = "Rumble strength"
+help = "Strength of the controller's vibration. 0% is off."
+kind = "slider"
+key = "rumble"
+min = 0
+max = 200
+step = 10
+default = "100"
+
+[[options.categories.rows]]
+id = "button_pictures"
+label = "Button pictures"
+help = "Automatic follows the controller or keyboard you use."
+default = "auto"
+choices = [
+  { id = "auto", label = "Automatic", set = { button_pictures = "auto" } },
+  { id = "xbox", label = "Xbox", set = { button_pictures = "xbox" } },
+  { id = "playstation", label = "PlayStation", set = { button_pictures = "playstation" } },
+  { id = "nintendo", label = "Nintendo", set = { button_pictures = "nintendo" } },
+  { id = "keyboard", label = "Keyboard", set = { button_pictures = "keyboard" } },
+  { id = "original", label = "Original", set = { button_pictures = "original" } },
+]
+
+[[options.categories.rows]]
+id = "swap_ab"
+label = "Swap A/B and X/Y"
+help = "On top of the buttons chosen below."
+default = "0"
+choices = [
+  { id = "0", label = "Off", set = { swap_ab = "0" } },
+  { id = "1", label = "On", set = { swap_ab = "1" } },
+]
+
+[[options.categories.rows]]
+id = "dead_zone"
+label = "Stick dead zone"
+help = "Raise it if the character moves on its own."
+kind = "slider"
+key = "dead_zone"
+min = 0
+max = 60
+step = 5
+default = "20"
+
+# Controller buttons: the launcher shows them on a page of their own, as F1 does.
+[[options.categories.rows]]
+id = "pad_a"
+label = "A button"
+kind = "button"
+key = "pad_a"
+default = "b"
+
+[[options.categories.rows]]
+id = "pad_b"
+label = "B button"
+kind = "button"
+key = "pad_b"
+default = "a"
+
+[[options.categories.rows]]
+id = "pad_x"
+label = "X button"
+kind = "button"
+key = "pad_x"
+default = "y"
+
+[[options.categories.rows]]
+id = "pad_y"
+label = "Y button"
+kind = "button"
+key = "pad_y"
+default = "x"
+
+[[options.categories.rows]]
+id = "pad_l"
+label = "L button"
+kind = "button"
+key = "pad_l"
+default = "lb"
+
+[[options.categories.rows]]
+id = "pad_r"
+label = "R button"
+kind = "button"
+key = "pad_r"
+default = "rb"
+
+[[options.categories.rows]]
+id = "pad_zl"
+label = "ZL button"
+kind = "button"
+key = "pad_zl"
+default = "lt"
+
+[[options.categories.rows]]
+id = "pad_zr"
+label = "ZR button"
+kind = "button"
+key = "pad_zr"
+default = "rt"
+
+[[options.categories.rows]]
+id = "pad_plus"
+label = "Plus button"
+kind = "button"
+key = "pad_plus"
+default = "start"
+
+[[options.categories.rows]]
+id = "pad_minus"
+label = "Minus button"
+kind = "button"
+key = "pad_minus"
+default = "back"
+
+[[options.categories.rows]]
+id = "pad_lstick"
+label = "Left stick press"
+kind = "button"
+key = "pad_lstick"
+default = "ls"
+
+[[options.categories.rows]]
+id = "pad_rstick"
+label = "Right stick press"
+kind = "button"
+key = "pad_rstick"
+default = "rs"
+
+[[options.categories]]
+id = "keyboard"
+label = "Keyboard keys"
+help = "Names as on an American keyboard: A to Z, 0 to 9, Up, Down, Left, Right, Space, Enter, Tab, LeftShift, Num0 to Num9. F1 in the game takes the key you press."
+
+[[options.categories.rows]]
+id = "key_up"
+label = "Move up"
+help = "New: W."
+kind = "text"
+key = "key_up"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories.rows]]
+id = "key_down"
+label = "Move down"
+help = "New: S."
+kind = "text"
+key = "key_down"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories.rows]]
+id = "key_left"
+label = "Move left"
+help = "New: A."
+kind = "text"
+key = "key_left"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories.rows]]
+id = "key_right"
+label = "Move right"
+help = "New: D."
+kind = "text"
+key = "key_right"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories.rows]]
+id = "key_a"
+label = "A button"
+help = "New: Z."
+kind = "text"
+key = "key_a"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories.rows]]
+id = "key_b"
+label = "B button"
+help = "New: X."
+kind = "text"
+key = "key_b"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories.rows]]
+id = "key_x"
+label = "X button"
+help = "New: C."
+kind = "text"
+key = "key_x"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories.rows]]
+id = "key_y"
+label = "Y button"
+help = "New: V."
+kind = "text"
+key = "key_y"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories.rows]]
+id = "key_l"
+label = "L button"
+help = "New: E."
+kind = "text"
+key = "key_l"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories.rows]]
+id = "key_r"
+label = "R button"
+help = "New: U."
+kind = "text"
+key = "key_r"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories.rows]]
+id = "key_zl"
+label = "ZL button"
+help = "New: Q."
+kind = "text"
+key = "key_zl"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories.rows]]
+id = "key_zr"
+label = "ZR button"
+help = "New: O."
+kind = "text"
+key = "key_zr"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories.rows]]
+id = "key_plus"
+label = "Plus button"
+help = "New: Enter."
+kind = "text"
+key = "key_plus"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories.rows]]
+id = "key_minus"
+label = "Minus button"
+help = "New: Backspace."
+kind = "text"
+key = "key_minus"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories.rows]]
+id = "key_lstick"
+label = "Left stick press"
+help = "New: LeftShift."
+kind = "text"
+key = "key_lstick"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories.rows]]
+id = "key_rstick"
+label = "Right stick press"
+help = "New: M."
+kind = "text"
+key = "key_rstick"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories.rows]]
+id = "key_rs_up"
+label = "Right stick up"
+help = "New: I."
+kind = "text"
+key = "key_rs_up"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories.rows]]
+id = "key_rs_down"
+label = "Right stick down"
+help = "New: K."
+kind = "text"
+key = "key_rs_down"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories.rows]]
+id = "key_rs_left"
+label = "Right stick left"
+help = "New: J."
+kind = "text"
+key = "key_rs_left"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories.rows]]
+id = "key_rs_right"
+label = "Right stick right"
+help = "New: L."
+kind = "text"
+key = "key_rs_right"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories.rows]]
+id = "key_dpad_up"
+label = "D-pad up"
+help = "New: T."
+kind = "text"
+key = "key_dpad_up"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories.rows]]
+id = "key_dpad_down"
+label = "D-pad down"
+help = "New: G."
+kind = "text"
+key = "key_dpad_down"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories.rows]]
+id = "key_dpad_left"
+label = "D-pad left"
+help = "New: F."
+kind = "text"
+key = "key_dpad_left"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories.rows]]
+id = "key_dpad_right"
+label = "D-pad right"
+help = "New: H."
+kind = "text"
+key = "key_dpad_right"
+max_length = 12
+allowed = "letters digits"
+
+[[options.categories]]
+id = "game"
+label = "Game"
+help = "How the game uses this PC."
+
+[[options.categories.rows]]
+id = "one_thread_per_core"
+label = "Processor cores"
+help = "One thread each can help processors with few cores. Applies at the next start."
+restart = true
+default = "0"
+choices = [
+  { id = "0", label = "All threads", set = { one_thread_per_core = "0" } },
+  { id = "1", label = "One thread each", set = { one_thread_per_core = "1" } },
+]
+
+# The launcher has its own Discord and coffee buttons.
+[[links]]
+label = "Project page"
+url = "https://github.com/8bitninja64/GoodJob-Recomp"

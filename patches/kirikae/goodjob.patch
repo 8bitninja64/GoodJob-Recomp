@@ -916,7 +916,7 @@ index e9e60b7..b928d42 100644
 +    validate(&shader.spirv);
 +}
 diff --git a/crates/recomp/src/clif.rs b/crates/recomp/src/clif.rs
-index 75d28d6..15020b9 100644
+index 75d28d6..552effc 100644
 --- a/crates/recomp/src/clif.rs
 +++ b/crates/recomp/src/clif.rs
 @@ -1,4 +1,4 @@
@@ -2837,7 +2837,7 @@ index 75d28d6..15020b9 100644
  }
  
  fn entries_object(isa: OwnedTargetIsa, entries: &BTreeSet<u64>) -> Result<Vec<u8>, String> {
-@@ -1368,6 +2666,29 @@ fn entries_object(isa: OwnedTargetIsa, entries: &BTreeSet<u64>) -> Result<Vec<u8
+@@ -1368,6 +2666,50 @@ fn entries_object(isa: OwnedTargetIsa, entries: &BTreeSet<u64>) -> Result<Vec<u8
      c.module.finish().emit().map_err(|e| e.to_string())
  }
  
@@ -2847,7 +2847,28 @@ index 75d28d6..15020b9 100644
 +    std::fs::write(&source, text).map_err(|e| format!("{}: {e}", source.display()))?;
 +    let target = if cfg!(windows) { "x86_64-windows-msvc" } else { "x86_64-linux-gnu" };
 +    let extra = std::env::var("KIRIKAE_LLVM_FLAGS").unwrap_or_default();
-+    let out = std::process::Command::new(zig)
++    let mut command = std::process::Command::new(zig);
++    #[cfg(windows)]
++    {
++        use std::os::windows::process::CommandExt;
++        // CREATE_NO_WINDOW: a windowed program must not open a console for every part.
++        command.creation_flags(0x0800_0000);
++    }
++    #[cfg(target_os = "linux")]
++    {
++        use std::os::unix::process::CommandExt;
++        unsafe extern "C" {
++            fn prctl(option: i32, ...) -> i32;
++        }
++        // PR_SET_PDEATHSIG, SIGKILL: the compiler ends with us. Only a system call between fork and exec.
++        unsafe {
++            command.pre_exec(|| {
++                prctl(1, 9usize, 0usize, 0usize, 0usize);
++                Ok(())
++            });
++        }
++    }
++    let out = command
 +        .args(["cc", "-c", "-O3", "-mllvm", "-inline-threshold=1500", "-target", target, "-mcpu=native", "-Wno-override-module", "-fno-function-sections"])
 +        .args(extra.split_whitespace())
 +        .arg(&source)
@@ -2867,7 +2888,7 @@ index 75d28d6..15020b9 100644
  pub struct CompileReport {
      pub objects: Vec<PathBuf>,
      pub functions: usize,
-@@ -1377,20 +2698,32 @@ pub struct CompileReport {
+@@ -1377,20 +2719,32 @@ pub struct CompileReport {
  pub fn compile_program(
      space: &CodeSpace,
      entries: &BTreeSet<u64>,
@@ -2901,7 +2922,7 @@ index 75d28d6..15020b9 100644
      let obj_path = |i: usize| dir.join(format!("chunk{i:05}.obj"));
  
      std::thread::scope(|scope| {
-@@ -1404,11 +2737,29 @@ pub fn compile_program(
+@@ -1404,11 +2758,29 @@ pub fn compile_program(
                      let result = (|| -> Result<(), String> {
                          let mut c = object_compiler(isa.clone(), &format!("chunk{i}"))?;
                          c.set_fast_regs(fast_regs);
@@ -4735,7 +4756,7 @@ index b5abfb6..7f392f8 100644
 +    f
 +}
 diff --git a/crates/recomp/src/project.rs b/crates/recomp/src/project.rs
-index 1a521d1..afb6f9d 100644
+index 1a521d1..ae6299f 100644
 --- a/crates/recomp/src/project.rs
 +++ b/crates/recomp/src/project.rs
 @@ -23,9 +23,15 @@ pub struct BuildOptions {
@@ -4815,13 +4836,14 @@ index 1a521d1..afb6f9d 100644
              write(src.join("main.rs"), CLIF_MAIN.replace("@PLUGINS@", &installs).as_bytes())?;
              (rep.functions, rep.instructions, reachable, space.words())
          }
-@@ -540,3 +564,62 @@ mod tests {
+@@ -540,3 +564,63 @@ mod tests {
          assert_ne!(guest_identity(std::slice::from_ref(&a)), guest_identity(std::slice::from_ref(&renamed)));
      }
  }
 +
 +/// Reads a hot-function list: hex addresses, one per line, `#` comments.
-+fn read_hot(path: &Path) -> Result<Vec<u64>, String> {
++/// The functions of a hot list, in order.
++pub fn read_hot(path: &Path) -> Result<Vec<u64>, String> {
 +    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
 +    let mut out = Vec::new();
 +    for (n, line) in text.lines().enumerate() {
@@ -4837,7 +4859,7 @@ index 1a521d1..afb6f9d 100644
 +
 +/// Applies a patch list to the code that is about to be compiled: one `module offset old new` per line, all in
 +/// hex but the module name, `#` comments. A word that is not `old` means another version of the game: an error.
-+fn apply_patch(text: &str, modules: &mut [kirikae_loader::Module]) -> Result<usize, String> {
++pub fn apply_patch(text: &str, modules: &mut [kirikae_loader::Module]) -> Result<usize, String> {
 +    let mut n = 0;
 +    for (i, line) in text.lines().enumerate() {
 +        let line = line.split('#').next().unwrap_or("").trim();
@@ -6353,10 +6375,23 @@ index 163e36c..9a12a61 100644
 +    }
 +}
 diff --git a/crates/rt/src/display.rs b/crates/rt/src/display.rs
-index 8fdcb21..b1f83f2 100644
+index 8fdcb21..fc1e604 100644
 --- a/crates/rt/src/display.rs
 +++ b/crates/rt/src/display.rs
-@@ -28,11 +28,18 @@ pub fn uncapped_fps(frames: u64, secs: f64, paced: u64) -> f64 {
+@@ -6,10 +6,11 @@ use std::time::Instant;
+ 
+ use winit::application::ApplicationHandler;
+ use winit::dpi::LogicalSize;
+-use winit::event::WindowEvent;
++use winit::event::{MouseButton, MouseScrollDelta, WindowEvent};
+ use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+ use winit::window::{Window, WindowId};
+ 
++use crate::games::Mouse;
+ use crate::process::Process;
+ 
+ pub struct Frame {
+@@ -28,11 +29,18 @@ pub fn uncapped_fps(frames: u64, secs: f64, paced: u64) -> f64 {
  static LONGEST: AtomicU64 = AtomicU64::new(0);
  static LAST_FRAME: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
  
@@ -6377,18 +6412,20 @@ index 8fdcb21..b1f83f2 100644
              let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
              eprintln!("kirikae: hitch: frame {} took {:.0} ms, ending at {:.3}", FRAMES.load(Ordering::Relaxed), (now - last).as_secs_f64() * 1e3, unix.as_secs_f64());
          }
-@@ -46,6 +53,10 @@ pub fn take_longest_frame() -> std::time::Duration {
+@@ -46,6 +54,12 @@ pub fn take_longest_frame() -> std::time::Duration {
  pub enum Shown {
      Frame(Frame),
      Gpu,
 +    /// `settings::FULLSCREEN` changed.
 +    Fullscreen,
++    /// `show_cursor` was called.
++    Cursor,
 +    /// The game asks to end, as the window's close button does.
 +    Close,
  }
  
  static PROXY: OnceLock<Option<Mutex<EventLoopProxy<Shown>>>> = OnceLock::new();
-@@ -110,7 +121,6 @@ fn dumps(next: u64) -> bool {
+@@ -110,7 +124,6 @@ fn dumps(next: u64) -> bool {
  
  pub fn presented(p: &Process, dump: Option<&Frame>) {
      let n = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -6396,7 +6433,7 @@ index 8fdcb21..b1f83f2 100644
      if n == 1 {
          p.warn_once("display: first frame presented (Vulkan swapchain)".to_string());
      }
-@@ -134,6 +144,30 @@ fn write_dump(p: &Process, n: u64, frame: &Frame) {
+@@ -134,6 +147,44 @@ fn write_dump(p: &Process, n: u64, frame: &Frame) {
      }
  }
  
@@ -6406,6 +6443,20 @@ index 8fdcb21..b1f83f2 100644
 +    if let Some(Some(proxy)) = PROXY.get() {
 +        let _ = proxy.lock().unwrap().send_event(Shown::Fullscreen);
 +    }
++}
++
++static CURSOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Shows the mouse pointer also in full screen, for a menu.
++pub fn show_cursor(on: bool) {
++    CURSOR.store(on, Ordering::Relaxed);
++    if let Some(Some(proxy)) = PROXY.get() {
++        let _ = proxy.lock().unwrap().send_event(Shown::Cursor);
++    }
++}
++
++fn apply_cursor(window: &Window) {
++    window.set_cursor_visible(!crate::settings::FULLSCREEN.on() || CURSOR.load(Ordering::Relaxed));
 +}
 +
 +/// Ends the program as the window's close button does.
@@ -6421,13 +6472,13 @@ index 8fdcb21..b1f83f2 100644
 +fn apply_fullscreen(window: &Window) {
 +    let on = crate::settings::FULLSCREEN.on();
 +    window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
-+    window.set_cursor_visible(!on);
++    apply_cursor(window);
 +}
 +
  pub fn start(p: &'static Process, title: String) {
      PROXY.get_or_init(|| {
          if headless() {
-@@ -172,7 +206,6 @@ pub fn start(p: &'static Process, title: String) {
+@@ -172,7 +223,6 @@ pub fn start(p: &'static Process, title: String) {
  
  pub fn present(p: &Process, frame: Frame) {
      let n = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -6435,7 +6486,7 @@ index 8fdcb21..b1f83f2 100644
      if n == 1 {
          p.warn_once(format!("display: first frame presented ({}x{})", frame.width, frame.height));
      }
-@@ -205,12 +238,20 @@ struct App {
+@@ -205,12 +255,20 @@ struct App {
      counted: (u64, u64),
  }
  
@@ -6457,7 +6508,7 @@ index 8fdcb21..b1f83f2 100644
          let window = match el.create_window(attrs) {
              Ok(w) => Rc::new(w),
              Err(e) => {
-@@ -225,12 +266,16 @@ impl ApplicationHandler<Shown> for App {
+@@ -225,12 +283,16 @@ impl ApplicationHandler<Shown> for App {
              }
              None => self.p.warn_once("display: unsupported window system; frames are read back instead".to_string()),
          }
@@ -6475,7 +6526,7 @@ index 8fdcb21..b1f83f2 100644
              Shown::Frame(frame) if !self.gpu => {
                  self.frame = Some(frame);
                  if let Some(w) = &self.window {
-@@ -238,6 +283,11 @@ impl ApplicationHandler<Shown> for App {
+@@ -238,6 +300,16 @@ impl ApplicationHandler<Shown> for App {
                  }
              }
              Shown::Frame(_) => {}
@@ -6484,10 +6535,15 @@ index 8fdcb21..b1f83f2 100644
 +                    apply_fullscreen(w);
 +                }
 +            }
++            Shown::Cursor => {
++                if let Some(w) = &self.window {
++                    apply_cursor(w);
++                }
++            }
              Shown::Gpu => {
                  self.gpu = true;
                  self.frame = None;
-@@ -249,15 +299,15 @@ impl ApplicationHandler<Shown> for App {
+@@ -249,17 +321,26 @@ impl ApplicationHandler<Shown> for App {
  
      fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
          match event {
@@ -6508,8 +6564,30 @@ index 8fdcb21..b1f83f2 100644
 +                    }
                  }
              }
++            WindowEvent::CursorMoved { position, .. } => crate::games::mouse(self.p, Mouse::Move(position.x, position.y)),
++            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => crate::games::mouse(self.p, Mouse::Press(state.is_pressed())),
++            WindowEvent::MouseWheel { delta, .. } => {
++                let lines = match delta {
++                    MouseScrollDelta::LineDelta(_, y) => y,
++                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
++                };
++                crate::games::mouse(self.p, Mouse::Wheel(lines));
++            }
              WindowEvent::Focused(false) => crate::input::release_all(),
-@@ -332,3 +382,13 @@ impl App {
+             WindowEvent::Resized(size) => {
+                 set_window_size(size);
+@@ -312,6 +393,10 @@ impl App {
+     }
+ 
+     fn update_title(&mut self) {
++        // A title of the program's own stays as it is.
++        if crate::env_var!("KIRIKAE_TITLE").is_some() {
++            return;
++        }
+         let Some(window) = &self.window else { return };
+         let elapsed = self.since.elapsed().as_secs_f64();
+         if elapsed >= 1.0 {
+@@ -332,3 +417,13 @@ impl App {
          }
      }
  }
@@ -6524,7 +6602,7 @@ index 8fdcb21..b1f83f2 100644
 +        .unwrap_or(default)
 +}
 diff --git a/crates/rt/src/fault.rs b/crates/rt/src/fault.rs
-index 3464944..a444684 100644
+index 3464944..3094005 100644
 --- a/crates/rt/src/fault.rs
 +++ b/crates/rt/src/fault.rs
 @@ -7,7 +7,7 @@ use crate::mem::ADDR_MASK;
@@ -6536,7 +6614,26 @@ index 3464944..a444684 100644
  
  pub fn install(cpu: &mut Cpu) {
      BASE.store(cpu.process().memory.base() as usize, Ordering::Relaxed);
-@@ -21,12 +21,26 @@ pub fn current_cpu() -> Option<*const Cpu> {
+@@ -16,17 +16,45 @@ pub fn install(cpu: &mut Cpu) {
+     ONCE.call_once(sys::install);
+ }
+ 
++/// Recompiled code that was loaded as a library: the lowest and highest address of its functions.
++static LIBRARY: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
++
++/// Says where recompiled code outside this executable is, so that its faults are reported as the guest's.
++pub fn add_code_range(range: std::ops::Range<usize>) {
++    LIBRARY[0].store(range.start, Ordering::Relaxed);
++    LIBRARY[1].store(range.end, Ordering::Relaxed);
++}
++
++#[cfg(windows)]
++fn in_library(pc: usize) -> bool {
++    (LIBRARY[0].load(Ordering::Relaxed)..LIBRARY[1].load(Ordering::Relaxed)).contains(&pc)
++}
++
+ pub fn current_cpu() -> Option<*const Cpu> {
+     let c = CPU.with(|c| c.get());
      (!c.is_null()).then_some(c as *const Cpu)
  }
  
@@ -6566,7 +6663,7 @@ index 3464944..a444684 100644
      let cpu = CPU.with(|c| c.get());
      // SAFETY: the guest thread is stopped inside this fault; only fields are read.
      let msg = match unsafe { cpu.as_ref() } {
-@@ -86,14 +100,26 @@ mod sys {
+@@ -86,14 +114,29 @@ mod sys {
      const CONTINUE_SEARCH: i32 = 0;
  
      unsafe extern "system" {
@@ -6575,6 +6672,9 @@ index 3464944..a444684 100644
      }
  
 +    fn in_program(pc: usize) -> bool {
++        if super::in_library(pc) {
++            return true;
++        }
 +        // SAFETY: the main module is mapped for the whole run and starts with
 +        // valid DOS and PE headers.
 +        unsafe {
@@ -6594,7 +6694,7 @@ index 3464944..a444684 100644
          }
          CONTINUE_SEARCH
      }
-@@ -113,7 +139,8 @@ mod sys {
+@@ -113,7 +156,8 @@ mod sys {
      extern "C" fn handler(sig: libc::c_int, info: *mut libc::siginfo_t, _ctx: *mut libc::c_void) {
          // SAFETY: the kernel passes a valid siginfo for SA_SIGINFO handlers.
          let addr = unsafe { (*info).si_addr() } as usize;
@@ -6605,10 +6705,10 @@ index 3464944..a444684 100644
          unsafe {
              match previous {
 diff --git a/crates/rt/src/games.rs b/crates/rt/src/games.rs
-index 2e5e879..ac25516 100644
+index 2e5e879..b1ebf60 100644
 --- a/crates/rt/src/games.rs
 +++ b/crates/rt/src/games.rs
-@@ -1,10 +1,39 @@
+@@ -1,10 +1,52 @@
 -use std::sync::OnceLock;
 +use std::sync::{Arc, OnceLock};
  
@@ -6623,6 +6723,18 @@ index 2e5e879..ac25516 100644
 +    pub width: u32,
 +    pub height: u32,
 +    pub pixels: Vec<u32>,
++    /// Radius of the corners, outside of which the window's picture stays.
++    pub round: u32,
++}
++
++/// What the mouse does over the window, in window pixels.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum Mouse {
++    Move(f64, f64),
++    /// The left button.
++    Press(bool),
++    /// Lines turned, up is positive.
++    Wheel(f32),
 +}
 +
  pub struct GameHooks {
@@ -6632,6 +6744,7 @@ index 2e5e879..ac25516 100644
 +    pub controls: fn(&Process, &PadState) -> bool,
 +    /// A key of the window (code, pressed, repeated): true keeps it from the game.
 +    pub key: fn(&Process, winit::keyboard::KeyCode, bool, bool) -> bool,
++    pub mouse: fn(&Process, Mouse),
 +    /// What to draw over a window of this size.
 +    pub overlays: fn(u32, u32) -> Vec<Arc<Overlay>>,
 +    /// The game reached an instruction that a patch list replaced by `svc #(FIRST_GUEST_HOOK + n)`. Runs on the
@@ -6644,12 +6757,12 @@ index 2e5e879..ac25516 100644
 +
 +impl Default for GameHooks {
 +    fn default() -> Self {
-+        GameHooks { pace_interval: |_, asked| asked, presented: |_| {}, controls: |_, _| false, key: |_, _, _, _| false, overlays: |_, _| Vec::new(), guest: |_, _| {} }
++        GameHooks { pace_interval: |_, asked| asked, presented: |_| {}, controls: |_, _| false, key: |_, _, _, _| false, mouse: |_, _| {}, overlays: |_, _| Vec::new(), guest: |_, _| {} }
 +    }
  }
  
  static HOOKS: OnceLock<GameHooks> = OnceLock::new();
-@@ -22,3 +51,36 @@ pub fn presented(p: &Process) {
+@@ -22,3 +64,42 @@ pub fn presented(p: &Process) {
          (h.presented)(p);
      }
  }
@@ -6660,6 +6773,12 @@ index 2e5e879..ac25516 100644
 +
 +pub fn key(p: &Process, code: winit::keyboard::KeyCode, pressed: bool, repeat: bool) -> bool {
 +    HOOKS.get().is_some_and(|h| (h.key)(p, code, pressed, repeat))
++}
++
++pub fn mouse(p: &Process, m: Mouse) {
++    if let Some(h) = HOOKS.get() {
++        (h.mouse)(p, m);
++    }
 +}
 +
 +pub fn overlays(width: u32, height: u32) -> Vec<Arc<Overlay>> {
@@ -7617,8 +7736,26 @@ index 0000000..24f2a66
 +    }
 +    NOW.load(Ordering::Relaxed)
 +}
+diff --git a/crates/rt/src/gpu/vulkan/pipeline.rs b/crates/rt/src/gpu/vulkan/pipeline.rs
+index 086f1ae..980aae1 100644
+--- a/crates/rt/src/gpu/vulkan/pipeline.rs
++++ b/crates/rt/src/gpu/vulkan/pipeline.rs
+@@ -423,8 +423,11 @@ pub(super) fn pipeline_cache_file(props: &vk::PhysicalDeviceProperties) -> Optio
+     if let Some(p) = crate::env_var!("KIRIKAE_PIPELINE_CACHE") {
+         return (!p.is_empty()).then(|| p.into());
+     }
+-    let base = cache_dir(crate::env_var!("LOCALAPPDATA"), crate::env_var!("XDG_CACHE_HOME"), crate::env_var!("HOME"))?;
+-    Some(base.join("kirikae").join(format!("pipelines-{:04x}-{:04x}.bin", props.vendor_id, props.device_id)))
++    let dir = match crate::env_var!("KIRIKAE_CACHE") {
++        Some(dir) => dir.into(),
++        None => cache_dir(crate::env_var!("LOCALAPPDATA"), crate::env_var!("XDG_CACHE_HOME"), crate::env_var!("HOME"))?.join("kirikae"),
++    };
++    Some(dir.join(format!("pipelines-{:04x}-{:04x}.bin", props.vendor_id, props.device_id)))
+ }
+ 
+ fn cache_dir(local: Option<&std::ffi::OsStr>, xdg: Option<&std::ffi::OsStr>, home: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
 diff --git a/crates/rt/src/gpu/vulkan/present.rs b/crates/rt/src/gpu/vulkan/present.rs
-index d6621bb..8731b4e 100644
+index d6621bb..4fce023 100644
 --- a/crates/rt/src/gpu/vulkan/present.rs
 +++ b/crates/rt/src/gpu/vulkan/present.rs
 @@ -1,5 +1,7 @@
@@ -7637,7 +7774,7 @@ index d6621bb..8731b4e 100644
          let srgb = matches!(key.format, vk::Format::R8G8B8A8_SRGB | vk::Format::B8G8R8A8_SRGB | vk::Format::A8B8G8R8_SRGB_PACK32);
          let dump = crate::env_var!("KIRIKAE_PRESENT_DUMP").filter(|_| self.stats.presents.is_multiple_of(60));
          let readback = match (&dump, &self.swapchain) {
-@@ -67,7 +70,22 @@ impl Renderer {
+@@ -67,7 +70,27 @@ impl Renderer {
          };
          let sc = self.swapchain.as_ref().unwrap();
          let (target, extent, done) = (sc.images[index as usize], sc.extent, sc.done[index as usize]);
@@ -7646,21 +7783,26 @@ index d6621bb..8731b4e 100644
 +        let overlays: Vec<vk::BufferImageCopy> = crate::games::overlays(extent.width, extent.height)
 +            .iter()
 +            .filter(|o| o.width > 0 && o.height > 0 && o.x + o.width <= extent.width && o.y + o.height <= extent.height && o.pixels.len() == (o.width * o.height) as usize)
-+            .filter_map(|o| {
++            .flat_map(|o| {
 +                let bytes: Vec<u8> = o.pixels.iter().flat_map(|p| if rgba { [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255] } else { [*p as u8, (p >> 8) as u8, (p >> 16) as u8, 255] }).collect();
-+                Some(
-+                    vk::BufferImageCopy::default()
-+                        .buffer_offset(self.ring_copy(&bytes, 16)?)
-+                        .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
-+                        .image_offset(vk::Offset3D { x: o.x as i32, y: o.y as i32, z: 0 })
-+                        .image_extent(vk::Extent3D { width: o.width, height: o.height, depth: 1 }),
-+                )
++                let Some(at) = self.ring_copy(&bytes, 16) else { return Vec::new() };
++                overlay_rows(o.width, o.height, o.round)
++                    .into_iter()
++                    .map(|(x, y, w, h)| {
++                        vk::BufferImageCopy::default()
++                            .buffer_offset(at + (y as u64 * o.width as u64 + x as u64) * 4)
++                            .buffer_row_length(o.width)
++                            .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
++                            .image_offset(vk::Offset3D { x: (o.x + x) as i32, y: (o.y + y) as i32, z: 0 })
++                            .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })
++                    })
++                    .collect()
 +            })
 +            .collect();
          self.end_rendering();
          self.barrier();
          let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
-@@ -77,9 +95,16 @@ impl Renderer {
+@@ -77,9 +100,16 @@ impl Renderer {
              .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
              .image(target)
              .subresource_range(range)];
@@ -7680,7 +7822,7 @@ index d6621bb..8731b4e 100644
          let sub = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
          let region = [vk::ImageBlit::default()
              .src_subresource(sub)
-@@ -97,7 +122,18 @@ impl Renderer {
+@@ -97,7 +127,18 @@ impl Renderer {
          unsafe {
              let d = &self.device;
              d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &to_dst);
@@ -7699,7 +7841,7 @@ index d6621bb..8731b4e 100644
              if let Some(buffer) = readback {
                  let to_src = [vk::ImageMemoryBarrier::default()
                      .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-@@ -117,17 +153,9 @@ impl Renderer {
+@@ -117,17 +158,9 @@ impl Renderer {
          self.submit_wait = Some(self.batches[self.current].acquired);
          self.submit_signal = Some(done);
          self.flush();
@@ -7720,7 +7862,7 @@ index d6621bb..8731b4e 100644
          let format = sc.format;
          self.stats.presents += 1;
          if let (Some(dir), Some(_)) = (dump, readback) {
-@@ -152,7 +180,19 @@ impl Renderer {
+@@ -152,7 +185,19 @@ impl Renderer {
              self.prepare_swapchain(srgb)?;
              let sc = self.swapchain.as_mut()?;
              let semaphore = self.batches[self.current].acquired;
@@ -7741,7 +7883,7 @@ index d6621bb..8731b4e 100644
                  Ok((index, suboptimal)) => {
                      sc.stale |= suboptimal;
                      return Some(index);
-@@ -206,7 +246,8 @@ impl Renderer {
+@@ -206,7 +251,8 @@ impl Renderer {
          if extent.width == 0 || extent.height == 0 {
              return None;
          }
@@ -7751,7 +7893,7 @@ index d6621bb..8731b4e 100644
          if !sc.stale && sc.extent == extent && sc.srgb == srgb {
              return Some(());
          }
-@@ -217,6 +258,7 @@ impl Renderer {
+@@ -217,6 +263,7 @@ impl Renderer {
              return None;
          }
          self.finish();
@@ -7759,7 +7901,7 @@ index d6621bb..8731b4e 100644
          unsafe { self.device.device_wait_idle().ok()? };
          let formats = unsafe { surface_fn.get_physical_device_surface_formats(self.physical, surface) }.ok()?;
          let wanted: &[vk::Format] = if srgb { &[vk::Format::B8G8R8A8_SRGB, vk::Format::R8G8B8A8_SRGB] } else { &[vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM] };
-@@ -230,7 +272,9 @@ impl Renderer {
+@@ -230,7 +277,9 @@ impl Renderer {
          let order: &[vk::PresentModeKHR] =
              if crate::env_var!("KIRIKAE_VSYNC").is_some() { &[vk::PresentModeKHR::FIFO] } else { &[vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::FIFO] };
          let mode = order.iter().copied().find(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO);
@@ -7770,7 +7912,7 @@ index d6621bb..8731b4e 100644
          let old = self.swapchain.as_ref().map_or(vk::SwapchainKHR::null(), |sc| sc.handle);
          let readable = crate::env_var!("KIRIKAE_PRESENT_DUMP").is_some() && caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
          let usage = if readable { vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC } else { vk::ImageUsageFlags::TRANSFER_DST };
-@@ -271,6 +315,7 @@ impl Renderer {
+@@ -271,6 +320,7 @@ impl Renderer {
  
      pub(super) fn drop_swapchain(&mut self, surface: bool) {
          let Some(sc) = self.swapchain.as_mut() else { return };
@@ -7778,6 +7920,40 @@ index d6621bb..8731b4e 100644
          unsafe {
              let _ = self.device.device_wait_idle();
              for s in sc.done.drain(..) {
+@@ -337,3 +387,33 @@ impl Renderer {
+         self.find_image(cpu, width, height, vk::Format::R8G8B8A8_UNORM).is_some_and(|k| self.images[&k].gpu_dirty)
+     }
+ }
++
++/// The parts of a picture with round corners to copy, as (x, y, width, height): one for the middle and one for
++/// each row that a corner shortens.
++fn overlay_rows(width: u32, height: u32, round: u32) -> Vec<(u32, u32, u32, u32)> {
++    let r = round.min(width / 2).min(height / 2);
++    let mut out = vec![(0, r, width, height - 2 * r)];
++    for y in 0..r {
++        let up = r as f32 - y as f32 - 0.5;
++        let cut = (r as f32 - ((r * r) as f32 - up * up).max(0.0).sqrt()).round() as u32;
++        out.extend([(cut, y, width - 2 * cut, 1), (cut, height - 1 - y, width - 2 * cut, 1)]);
++    }
++    out.retain(|p| p.2 > 0 && p.3 > 0);
++    out
++}
++
++#[cfg(test)]
++mod overlay_tests {
++    use super::overlay_rows;
++
++    #[test]
++    fn round_corners_leave_the_edges_out() {
++        assert_eq!(overlay_rows(100, 50, 0), [(0, 0, 100, 50)]);
++        for (w, h, r) in [(100, 50, 10), (7, 5, 24), (1, 1, 3)] {
++            let rows = overlay_rows(w, h, r);
++            assert!(rows.iter().all(|p| p.0 + p.2 <= w && p.1 + p.3 <= h), "{rows:?}");
++            assert_eq!(rows.iter().map(|p| p.3).sum::<u32>(), h, "every row once");
++        }
++        assert!(overlay_rows(100, 50, 10)[1].0 >= 5);
++    }
++}
 diff --git a/crates/rt/src/gpu/vulkan/readback.rs b/crates/rt/src/gpu/vulkan/readback.rs
 index 038ef74..db8bf5d 100644
 --- a/crates/rt/src/gpu/vulkan/readback.rs
@@ -8942,7 +9118,7 @@ index 0000000..d68157d
 +    }
 +}
 diff --git a/crates/rt/src/input.rs b/crates/rt/src/input.rs
-index 267cfae..f7ea1ea 100644
+index 267cfae..b3a445e 100644
 --- a/crates/rt/src/input.rs
 +++ b/crates/rt/src/input.rs
 @@ -1,5 +1,6 @@
@@ -8961,7 +9137,177 @@ index 267cfae..f7ea1ea 100644
  }
  
  pub const STICK_MAX: i32 = 0x7fff;
-@@ -186,13 +189,16 @@ fn parse_script(s: &str) -> Result<Vec<Step>, String> {
+@@ -33,42 +36,132 @@ pub struct PadState {
+     pub right: (i32, i32),
+ }
+ 
++#[derive(Clone, Copy)]
+ enum Control {
+     Button(u64),
+     Left(i32, i32),
+     Right(i32, i32),
+ }
+ 
+-fn control(code: KeyCode) -> Option<Control> {
++/// What a key can do: a name for settings files, the control, the key it is on at first, and keys that also do it
++/// as long as they are not chosen for something else.
++struct KeyUse {
++    name: &'static str,
++    control: Control,
++    first: KeyCode,
++    also: &'static [KeyCode],
++}
++
++const fn key_use(name: &'static str, control: Control, first: KeyCode, also: &'static [KeyCode]) -> KeyUse {
++    KeyUse { name, control, first, also }
++}
++
++pub const KEY_USES: usize = 24;
++
++const USES: [KeyUse; KEY_USES] = {
+     use Control::*;
+     use KeyCode as K;
+-    Some(match code {
+-        K::KeyW | K::ArrowUp => Left(0, 1),
+-        K::KeyS | K::ArrowDown => Left(0, -1),
+-        K::KeyA | K::ArrowLeft => Left(-1, 0),
+-        K::KeyD | K::ArrowRight => Left(1, 0),
+-        K::KeyI => Right(0, 1),
+-        K::KeyK => Right(0, -1),
+-        K::KeyJ => Right(-1, 0),
+-        K::KeyL => Right(1, 0),
+-        K::KeyZ | K::Space => Button(button::A),
+-        K::KeyX => Button(button::B),
+-        K::KeyC => Button(button::X),
+-        K::KeyV => Button(button::Y),
+-        K::KeyE => Button(button::L),
+-        K::KeyU => Button(button::R),
+-        K::KeyQ => Button(button::ZL),
+-        K::KeyO => Button(button::ZR),
+-        K::Enter | K::Equal | K::NumpadAdd => Button(button::PLUS),
+-        K::Backspace | K::Minus | K::NumpadSubtract => Button(button::MINUS),
+-        K::KeyT => Button(button::UP),
+-        K::KeyF => Button(button::LEFT),
+-        K::KeyG => Button(button::DOWN),
+-        K::KeyH => Button(button::RIGHT),
+-        K::ShiftLeft => Button(button::STICK_L),
+-        K::KeyM => Button(button::STICK_R),
+-        _ => return None,
+-    })
++    [
++        key_use("up", Left(0, 1), K::KeyW, &[K::ArrowUp]),
++        key_use("down", Left(0, -1), K::KeyS, &[K::ArrowDown]),
++        key_use("left", Left(-1, 0), K::KeyA, &[K::ArrowLeft]),
++        key_use("right", Left(1, 0), K::KeyD, &[K::ArrowRight]),
++        key_use("a", Button(button::A), K::KeyZ, &[K::Space]),
++        key_use("b", Button(button::B), K::KeyX, &[]),
++        key_use("x", Button(button::X), K::KeyC, &[]),
++        key_use("y", Button(button::Y), K::KeyV, &[]),
++        key_use("l", Button(button::L), K::KeyE, &[]),
++        key_use("r", Button(button::R), K::KeyU, &[]),
++        key_use("zl", Button(button::ZL), K::KeyQ, &[]),
++        key_use("zr", Button(button::ZR), K::KeyO, &[]),
++        key_use("plus", Button(button::PLUS), K::Enter, &[K::Equal, K::NumpadAdd]),
++        key_use("minus", Button(button::MINUS), K::Backspace, &[K::Minus, K::NumpadSubtract]),
++        key_use("lstick", Button(button::STICK_L), K::ShiftLeft, &[]),
++        key_use("rstick", Button(button::STICK_R), K::KeyM, &[]),
++        key_use("rs_up", Right(0, 1), K::KeyI, &[]),
++        key_use("rs_down", Right(0, -1), K::KeyK, &[]),
++        key_use("rs_left", Right(-1, 0), K::KeyJ, &[]),
++        key_use("rs_right", Right(1, 0), K::KeyL, &[]),
++        key_use("dpad_up", Button(button::UP), K::KeyT, &[]),
++        key_use("dpad_down", Button(button::DOWN), K::KeyG, &[]),
++        key_use("dpad_left", Button(button::LEFT), K::KeyF, &[]),
++        key_use("dpad_right", Button(button::RIGHT), K::KeyH, &[]),
++    ]
++};
++
++/// Keys that can be chosen, with their names. The rest belongs to the window and the menu.
++const KEY_NAMES: [(&str, KeyCode); 70] = {
++    use KeyCode as K;
++    [
++        ("A", K::KeyA), ("B", K::KeyB), ("C", K::KeyC), ("D", K::KeyD), ("E", K::KeyE), ("F", K::KeyF), ("G", K::KeyG),
++        ("H", K::KeyH), ("I", K::KeyI), ("J", K::KeyJ), ("K", K::KeyK), ("L", K::KeyL), ("M", K::KeyM), ("N", K::KeyN),
++        ("O", K::KeyO), ("P", K::KeyP), ("Q", K::KeyQ), ("R", K::KeyR), ("S", K::KeyS), ("T", K::KeyT), ("U", K::KeyU),
++        ("V", K::KeyV), ("W", K::KeyW), ("X", K::KeyX), ("Y", K::KeyY), ("Z", K::KeyZ),
++        ("0", K::Digit0), ("1", K::Digit1), ("2", K::Digit2), ("3", K::Digit3), ("4", K::Digit4),
++        ("5", K::Digit5), ("6", K::Digit6), ("7", K::Digit7), ("8", K::Digit8), ("9", K::Digit9),
++        ("Up", K::ArrowUp), ("Down", K::ArrowDown), ("Left", K::ArrowLeft), ("Right", K::ArrowRight),
++        ("Space", K::Space), ("Enter", K::Enter), ("Tab", K::Tab), ("Backspace", K::Backspace),
++        ("LeftShift", K::ShiftLeft), ("RightShift", K::ShiftRight), ("LeftCtrl", K::ControlLeft), ("RightCtrl", K::ControlRight),
++        ("CapsLock", K::CapsLock), ("Insert", K::Insert), ("Delete", K::Delete), ("End", K::End), ("PageUp", K::PageUp), ("PageDown", K::PageDown),
++        ("Num0", K::Numpad0), ("Num1", K::Numpad1), ("Num2", K::Numpad2), ("Num3", K::Numpad3), ("Num4", K::Numpad4),
++        ("Num5", K::Numpad5), ("Num6", K::Numpad6), ("Num7", K::Numpad7), ("Num8", K::Numpad8), ("Num9", K::Numpad9),
++        ("Comma", K::Comma), ("Period", K::Period), ("Slash", K::Slash), ("Semicolon", K::Semicolon), ("Quote", K::Quote), ("Backquote", K::Backquote),
++    ]
++};
++
++/// For each of `USES`, the entry of `KEY_NAMES` chosen for it.
++static CHOSEN: [AtomicU8; KEY_USES] = [const { AtomicU8::new(u8::MAX) }; KEY_USES];
++
++fn use_key(i: usize) -> KeyCode {
++    KEY_NAMES.get(CHOSEN[i].load(Relaxed) as usize).map_or(USES[i].first, |k| k.1)
++}
++
++/// What use `i` of the keyboard is called in settings files.
++pub fn key_use_name(i: usize) -> &'static str {
++    USES[i].name
++}
++
++/// The name of the key that does use `i`.
++pub fn key_of(i: usize) -> &'static str {
++    let code = use_key(i);
++    KEY_NAMES.iter().find(|k| k.1 == code).map_or("?", |k| k.0)
++}
++
++pub fn key_named(name: &str) -> Option<KeyCode> {
++    KEY_NAMES.iter().find(|k| k.0.eq_ignore_ascii_case(name.trim())).map(|k| k.1)
++}
++
++/// Puts a key on use `i`; a use it had before takes the key that `i` had. False for a key that cannot be chosen.
++pub fn set_key(i: usize, code: KeyCode) -> bool {
++    let place = |code: KeyCode| KEY_NAMES.iter().position(|k| k.1 == code).map(|p| p as u8);
++    let Some(new) = place(code) else { return false };
++    let before = use_key(i);
++    if let Some(other) = (0..KEY_USES).find(|&k| k != i && use_key(k) == code) {
++        CHOSEN[other].store(place(before).unwrap_or(u8::MAX), Relaxed);
++    }
++    CHOSEN[i].store(new, Relaxed);
++    true
++}
++
++pub fn reset_keys() {
++    for c in &CHOSEN {
++        c.store(u8::MAX, Relaxed);
++    }
++}
++
++/// Puts a key on use `i` as a settings file says it, also when another use has the same key.
++pub fn load_key(i: usize, code: KeyCode) -> bool {
++    let at = KEY_NAMES.iter().position(|k| k.1 == code);
++    if let Some(at) = at {
++        CHOSEN[i].store(at as u8, Relaxed);
++    }
++    at.is_some()
++}
++
++/// What a key does. The second keys count only while they are not chosen for something.
++fn controls(code: KeyCode) -> impl Iterator<Item = Control> {
++    let chosen = (0..KEY_USES).any(|i| use_key(i) == code);
++    (0..KEY_USES).filter(move |&i| if chosen { use_key(i) == code } else { USES[i].also.contains(&code) }).map(|i| USES[i].control)
+ }
+ 
+ static KEYS: Mutex<Option<HashSet<KeyCode>>> = Mutex::new(None);
+@@ -98,7 +191,7 @@ fn key_stick(x: i32, y: i32) -> (i32, i32) {
+ fn keyboard() -> PadState {
+     let keys = KEYS.lock().unwrap();
+     let (mut buttons, mut l, mut r) = (0, (0, 0), (0, 0));
+-    for c in keys.iter().flatten().filter_map(|&k| control(k)) {
++    for c in keys.iter().flatten().flat_map(|&k| controls(k)) {
+         match c {
+             Control::Button(b) => buttons |= b,
+             Control::Left(x, y) => l = (l.0 + x, l.1 + y),
+@@ -186,13 +279,16 @@ fn parse_script(s: &str) -> Result<Vec<Step>, String> {
      Ok(steps)
  }
  
@@ -8983,7 +9329,7 @@ index 267cfae..f7ea1ea 100644
                  Vec::new()
              }
              Err(_) => Vec::new(),
-@@ -200,25 +206,723 @@ fn scripted() -> Option<PadState> {
+@@ -200,25 +296,728 @@ fn scripted() -> Option<PadState> {
          (std::time::Instant::now(), steps)
      });
      let t = start.elapsed().as_secs_f64();
@@ -9650,6 +9996,11 @@ index 267cfae..f7ea1ea 100644
 +    MAPPING[i].store(from as u8, Relaxed);
 +}
 +
++/// Makes controller button `from` press button `i` as a settings file says it; `from` may press others too.
++pub fn load_mapping(i: usize, from: usize) {
++    MAPPING[i].store(from as u8, Relaxed);
++}
++
 +/// The entry of `MAPPING` in effect for button `i`: swapping A/B and X/Y comes after the mapping, pairs 0-1 and 2-3.
 +fn entry(i: usize) -> usize {
 +    if i < 4 && crate::settings::SWAP_AB.on() { i ^ 1 } else { i }
@@ -9715,7 +10066,7 @@ index 267cfae..f7ea1ea 100644
  #[cfg(windows)]
  mod gamepad {
      use std::ffi::{c_char, c_void};
-@@ -241,6 +945,7 @@ mod gamepad {
+@@ -241,6 +1040,7 @@ mod gamepad {
      }
  
      type GetState = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
@@ -9723,7 +10074,7 @@ index 267cfae..f7ea1ea 100644
  
      unsafe extern "system" {
          fn LoadLibraryA(name: *const c_char) -> *mut c_void;
-@@ -249,6 +954,9 @@ mod gamepad {
+@@ -249,6 +1049,9 @@ mod gamepad {
  
      struct Pads {
          get_state: Option<GetState>,
@@ -9733,7 +10084,7 @@ index 267cfae..f7ea1ea 100644
          connected: [bool; 4],
          last_scan: Option<Instant>,
      }
-@@ -273,9 +981,38 @@ mod gamepad {
+@@ -273,9 +1076,38 @@ mod gamepad {
          None
      }
  
@@ -9775,14 +10126,14 @@ index 267cfae..f7ea1ea 100644
      }
  
      fn convert(s: &XInputState) -> PadState {
-@@ -302,12 +1039,43 @@ mod gamepad {
+@@ -302,12 +1134,43 @@ mod gamepad {
          if s.right_trigger > 30 {
              buttons |= button::ZR;
          }
 -        PadState { buttons, left: (axis(s.lx, 7849), axis(s.ly, 7849)), right: (axis(s.rx, 8689), axis(s.ry, 8689)) }
 +        PadState { buttons, left: (axis(s.lx), axis(s.ly)), right: (axis(s.rx), axis(s.ry)) }
-     }
- 
++    }
++
 +    /// Every XInput slot, in slot order (connected pads only are Some).
 +    pub fn poll_all() -> [Option<PadState>; 4] {
 +        let mut out = [None; 4];
@@ -9811,8 +10162,8 @@ index 267cfae..f7ea1ea 100644
 +            pads.slots[k] = slot;
 +        }
 +        packed
-+    }
-+
+     }
+ 
 +    #[allow(dead_code)]
      pub fn poll() -> Option<PadState> {
          let mut pads = PADS.lock().unwrap();
@@ -9821,7 +10172,7 @@ index 267cfae..f7ea1ea 100644
          let get_state = pads.get_state?;
          let scan = pads.last_scan.is_none_or(|t| t.elapsed() > Duration::from_secs(2));
          if scan {
-@@ -338,13 +1106,21 @@ mod gamepad {
+@@ -338,13 +1201,21 @@ mod gamepad {
  
      use super::{button, PadState, STICK_MAX};
  
@@ -9847,7 +10198,7 @@ index 267cfae..f7ea1ea 100644
          const MAP: [(Button, u64); 16] = [
              (Button::DPadUp, button::UP),
              (Button::DPadDown, button::DOWN),
-@@ -363,12 +1139,59 @@ mod gamepad {
+@@ -363,12 +1234,59 @@ mod gamepad {
              (Button::West, button::Y),
              (Button::North, button::X),
          ];
@@ -9909,7 +10260,7 @@ index 267cfae..f7ea1ea 100644
      fn run() {
          let mut gilrs = match Gilrs::new() {
              Ok(g) => g,
-@@ -377,14 +1200,23 @@ mod gamepad {
+@@ -377,14 +1295,23 @@ mod gamepad {
                  return;
              }
          };
@@ -9935,7 +10286,32 @@ index 267cfae..f7ea1ea 100644
          static STARTED: OnceLock<()> = OnceLock::new();
          STARTED.get_or_init(|| {
              let _ = std::thread::Builder::new().name("kirikae-gamepad".into()).spawn(run);
-@@ -425,4 +1257,67 @@ mod tests {
+@@ -413,6 +1340,24 @@ mod tests {
+         assert_eq!(keyboard().buttons, button::A);
+         release_all();
+         assert_eq!(keyboard(), PadState::default());
++
++        // Other keys (here, as all tests share the keyboard): the use that had the key gets the old one.
++        let on = |code| {
++            key(code, true);
++            let s = keyboard();
++            release_all();
++            s
++        };
++        let a = (0..KEY_USES).find(|&i| key_use_name(i) == "a").unwrap();
++        assert!(set_key(a, KeyCode::KeyX) && !set_key(a, KeyCode::Escape));
++        assert_eq!((on(KeyCode::KeyX).buttons, on(KeyCode::KeyZ).buttons), (button::A, button::B));
++        assert!(set_key(a, KeyCode::ArrowUp));
++        assert_eq!(on(KeyCode::ArrowUp), PadState { buttons: button::A, ..Default::default() }, "no longer the stick");
++        assert!(load_key(a, KeyCode::KeyV));
++        assert_eq!(on(KeyCode::KeyV).buttons, button::A | button::Y, "a file may put two uses on a key");
++        reset_keys();
++        assert_eq!(on(KeyCode::ArrowUp).left, (0, STICK_MAX));
++        assert!((0..KEY_USES).all(|i| key_named(key_of(i)) == Some(USES[i].first)), "every first key has a name");
+     }
+ 
+     #[test]
+@@ -425,4 +1370,67 @@ mod tests {
          assert!(parse_script("4:JUMP").is_err());
          assert!(parse_script("A").is_err());
      }
@@ -10267,7 +10643,7 @@ index dfbdad6..a5f5612 100644
      fn physical_memory_fills_gaps_and_merges() {
          let m = GuestMemory::new().unwrap();
 diff --git a/crates/rt/src/process.rs b/crates/rt/src/process.rs
-index d3fadc8..d066a23 100644
+index d3fadc8..a5fdec0 100644
 --- a/crates/rt/src/process.rs
 +++ b/crates/rt/src/process.rs
 @@ -8,16 +8,18 @@ use kirikae_a64::Insn;
@@ -10415,9 +10791,9 @@ index d3fadc8..d066a23 100644
 +            }
 +        }
 +    }
-     run_until(c, ret, sp);
- }
- 
++    run_until(c, ret, sp);
++}
++
 +/// See `abi::kirikae_call_site`.
 +#[inline(never)]
 +pub fn call_site(c: &mut Cpu, ret: u64) {
@@ -10433,9 +10809,9 @@ index d3fadc8..d066a23 100644
 +            }
 +        }
 +    }
-+    run_until(c, ret, sp);
-+}
-+
+     run_until(c, ret, sp);
+ }
+ 
 +/// See `abi::kirikae_tail_site`.
 +pub fn tail_site(c: &mut Cpu) {
 +    if crate::prof::on() || c.halted {
@@ -10504,7 +10880,32 @@ index d3fadc8..d066a23 100644
          start_stats(process);
      }
      crate::nvn::install(process);
-@@ -625,3 +742,4 @@ pub fn program_main(package: &'static [u8], entries: &'static [Entry]) -> ! {
+@@ -598,16 +715,20 @@ pub fn run_executable(exe: &Executable, entries: &'static [Entry], opts: RunOpti
+ }
+ 
+ pub fn program_main(package: &'static [u8], entries: &'static [Entry]) -> ! {
+-    let exe = match kirikae_loader::package::unpack(package) {
+-        Ok(exe) => exe,
++    match kirikae_loader::package::unpack(package) {
++        Ok(exe) => executable_main(&exe, entries),
+         Err(e) => {
+             eprintln!("kirikae: the embedded executable is damaged: {e}");
+             std::process::exit(3)
+         }
+-    };
++    }
++}
++
++/// Runs a program whose files and compiled code were found by the caller, and ends the process with it.
++pub fn executable_main(exe: &Executable, entries: &'static [Entry]) -> ! {
+     crate::coverage::start();
+     crate::usage::start(exe.title_id.unwrap_or(0));
+-    let result = run_executable(&exe, entries, RunOptions { capture_output: false });
++    let result = run_executable(exe, entries, RunOptions { capture_output: false });
+     crate::usage::finish();
+     match result {
+         Ok(r) => {
+@@ -625,3 +746,4 @@ pub fn program_main(package: &'static [u8], entries: &'static [Entry]) -> ! {
          }
      }
  }
@@ -11874,7 +12275,7 @@ index 81acac1..e707b03 100644
      #[test]
      fn pki_imports_succeed_offline_with_distinct_ids() {
 diff --git a/crates/rt/src/services/vi.rs b/crates/rt/src/services/vi.rs
-index bbd6a31..13f7ee0 100644
+index bbd6a31..018f41d 100644
 --- a/crates/rt/src/services/vi.rs
 +++ b/crates/rt/src/services/vi.rs
 @@ -72,7 +72,7 @@ fn start_vsync(p: &'static Process, st: &State) {
@@ -11886,6 +12287,15 @@ index bbd6a31..13f7ee0 100644
          let past = (epoch.elapsed().as_nanos() / period.as_nanos()) as u32;
          let mut next = epoch + period * past;
          loop {
+@@ -119,7 +119,7 @@ impl Service for DisplayService {
+                 if let Some(b) = req.out_buf(0) {
+                     p.memory.write(b.addr, &parcel[..parcel.len().min(b.size as usize)]);
+                 }
+-                let title = format!("kirikae - {:016x}", p.title_id);
++                let title = crate::env_var!("KIRIKAE_TITLE").map_or_else(|| format!("kirikae - {:016x}", p.title_id), |t| t.to_string_lossy().into_owned());
+                 display::start(p, title);
+                 start_vsync(p, &state(c));
+                 p.log_ipc(format!("vi: layer opened (cmd {})", req.cmd));
 @@ -239,7 +239,7 @@ fn transact(c: &Cpu, id: i32, code: u32, input: &[u8]) -> Vec<u8> {
                      present(p, &s, transform);
                      drop(prof);

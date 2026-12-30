@@ -53,6 +53,72 @@ impl Canvas {
         }
     }
 
+    /// Lays `color` over the box as much as `coverage` says for each pixel's middle. Only the edges ask: `inside`
+    /// further in than `r` everything is `color`, or nothing changes.
+    fn paint(&mut self, (x, y, w, h): (f32, f32, f32, f32), r: f32, color: u32, inside: bool, coverage: impl Fn(f32, f32) -> f32) {
+        let span = |a: f32, n: f32, max: usize| (a.floor().max(0.0) as usize, ((a + n).ceil().max(0.0) as usize).min(max));
+        let ((x0, x1), (y0, y1)) = (span(x, w, self.width), span(y, h, self.height));
+        let (from, to) = ((x + r + 1.0).ceil().max(0.0) as usize, ((x + w - r - 1.0).max(0.0) as usize).min(self.width));
+        for py in y0..y1 {
+            let row = &mut self.pixels[py * self.width..][..self.width];
+            let middle = py as f32 + 0.5;
+            let whole = from < to && (middle - y).min(y + h - middle) > r + 1.0;
+            if whole && inside {
+                row[from..to].fill(color);
+            }
+            let (left, right) = if whole { (x0..from, to..x1) } else { (x0..x1, 0..0) };
+            for px in left.chain(right) {
+                let a = coverage(px as f32 + 0.5, middle);
+                if a > 0.0 {
+                    row[px] = mix(row[px], color, a.min(1.0));
+                }
+            }
+        }
+    }
+
+    /// A box with round corners.
+    pub fn round(&mut self, b: (f32, f32, f32, f32), r: f32, color: u32) {
+        let r = r.min(b.2 / 2.0).min(b.3 / 2.0);
+        self.paint(b, r, color, true, |px, py| 0.5 - edge(px, py, b, r));
+    }
+
+    /// The outline of such a box, `line` wide, inside its edge.
+    pub fn outline(&mut self, b: (f32, f32, f32, f32), r: f32, line: f32, color: u32) {
+        let r = r.min(b.2 / 2.0).min(b.3 / 2.0);
+        self.paint(b, r.max(line), color, false, |px, py| {
+            let d = edge(px, py, b, r);
+            (0.5 - d).min(d + line + 0.5)
+        });
+    }
+
+    /// A picture of RGBA bytes, `w` wide on the canvas.
+    pub fn picture(&mut self, rgba: &[u8], (pw, ph): (usize, usize), x: f32, y: f32, w: f32) {
+        let scale = pw as f32 / w;
+        let h = ph as f32 / scale;
+        for py in y.max(0.0) as usize..((y + h) as usize).min(self.height) {
+            for px in x.max(0.0) as usize..((x + w) as usize).min(self.width) {
+                // The mean over the pixel's square in the picture, one source pixel at least.
+                let from = |v: f32, max: usize| (v.max(0.0) as usize).min(max - 1);
+                let (x0, y0) = (from((px as f32 - x) * scale, pw), from((py as f32 - y) * scale, ph));
+                let (x1, y1) = (from((px as f32 + 1.0 - x) * scale, pw).max(x0 + 1).min(pw), from((py as f32 + 1.0 - y) * scale, ph).max(y0 + 1).min(ph));
+                let (mut c, mut opaque) = ([0u32; 3], 0u32);
+                for sy in y0..y1 {
+                    for s in rgba[(sy * pw + x0) * 4..(sy * pw + x1) * 4].chunks_exact(4) {
+                        opaque += s[3] as u32;
+                        for k in 0..3 {
+                            c[k] += s[k] as u32 * s[3] as u32;
+                        }
+                    }
+                }
+                if opaque > 0 {
+                    let color = c.iter().fold(0, |o, c| o << 8 | c / opaque);
+                    let p = &mut self.pixels[py * self.width + px];
+                    *p = mix(*p, color, opaque as f32 / (255 * (x1 - x0) * (y1 - y0)) as f32);
+                }
+            }
+        }
+    }
+
     /// Text with its top left at (x, y); `size` is the line height in pixels. Returns the width.
     pub fn text(&mut self, text: &str, x: f32, y: f32, size: f32, color: u32) -> f32 {
         let scale = size / u16_at(4) as f32;
@@ -77,6 +143,12 @@ impl Canvas {
             }
         }
     }
+}
+
+/// How far a point is outside a box with round corners; negative inside.
+fn edge(px: f32, py: f32, (x, y, w, h): (f32, f32, f32, f32), r: f32) -> f32 {
+    let (qx, qy) = ((px - x - w / 2.0).abs() - w / 2.0 + r, (py - y - h / 2.0).abs() - h / 2.0 + r);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
 }
 
 /// Mean coverage (0-1) of the glyph over the `size`-wide square at (x, y), in glyph pixels.

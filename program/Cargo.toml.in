@@ -1,0 +1,28 @@
+# Template: tools/build_program.py writes the real Cargo.toml in the build folder, with the paths on this PC.
+[package]
+name = "goodjob"
+version = "0.1.0"
+edition = "2024"
+publish = false
+build = '{program}/build.rs'
+
+[[bin]]
+name = "GoodJob"
+path = '{program}/src/main.rs'
+
+[dependencies]
+goodjob-plugin = { path = '{plugin}' }
+kirikae-loader = { path = '{crates}/loader' }
+kirikae-recomp = { path = '{crates}/recomp' }
+kirikae-rt = { path = '{crates}/rt' }
+miniz_oxide = "0.8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+debug = false
+
+# Not part of any enclosing workspace.
+[workspace]

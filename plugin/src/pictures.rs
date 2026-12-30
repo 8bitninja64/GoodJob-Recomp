@@ -106,7 +106,7 @@ enum Picture {
     Hold(badge::Badge),
     Ring,
     Nothing,
-    Keys,
+    Keys([&'static str; 4]),
 }
 
 impl Picture {
@@ -136,7 +136,7 @@ impl Picture {
                 i
             }
             Picture::Nothing => Image::new(4, 4),
-            Picture::Keys => badge::movement_keys(),
+            Picture::Keys(k) => badge::movement_keys(k),
         }
     }
 
@@ -155,7 +155,7 @@ fn picture(role: Role, family: Family, quarters: usize) -> Option<Picture> {
         // The game's picture has its top button filled; turned left by quarters that is left, bottom, right.
         Role::Menu => Picture::Button(b([badge::X, badge::Y, badge::B, badge::A][quarters]), (4 - quarters) % 4),
         Role::Confirm | Role::Press => Picture::Button(b(badge::A), 0),
-        Role::Stick if family == Family::Keyboard => Picture::Keys,
+        Role::Stick if family == Family::Keyboard => Picture::Keys(badge::movement()),
         Role::Stick => return None,
         Role::Shoulders => Picture::Shoulders(b(badge::L), b(badge::R)),
         Role::Hold => Picture::Hold(b(badge::A)),
