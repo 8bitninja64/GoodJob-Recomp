@@ -465,7 +465,19 @@
       "reason": "",
       "branch": "",
       "recheck": false,
-      "evidence": []
+      "evidence": [
+        {
+          "platform": "any",
+          "level": "implemented",
+          "date": "2026-12-30",
+          "commit": "0432712",
+          "how": "docs/ARCHITECTURE.md, Contract with the launcher",
+          "result": "written",
+          "log": "",
+          "limits": "",
+          "by": "claude"
+        }
+      ]
     },
     {
       "id": "P2-DATA",
@@ -736,7 +748,30 @@
       "reason": "",
       "branch": "",
       "recheck": false,
-      "evidence": []
+      "evidence": [
+        {
+          "platform": "windows",
+          "level": "runtime",
+          "date": "2026-12-30",
+          "commit": "0432712",
+          "how": "GoodJob.exe --version from the folder \"pk (1) ae-umlaut\"",
+          "result": "Good Job! 0.1.0, returns 0",
+          "log": "",
+          "limits": "",
+          "by": "claude"
+        },
+        {
+          "platform": "linux",
+          "level": "runtime",
+          "date": "2026-12-30",
+          "commit": "0432712",
+          "how": "GoodJob --version in 9 containers",
+          "result": "Good Job! 0.1.0; clear message on Alpine",
+          "log": "",
+          "limits": "glibc 2.31 or newer",
+          "by": "claude"
+        }
+      ]
     },
     {
       "id": "HUB-PREPARE",
@@ -759,7 +794,30 @@
       "reason": "",
       "branch": "",
       "recheck": false,
-      "evidence": []
+      "evidence": [
+        {
+          "platform": "windows",
+          "level": "runtime",
+          "date": "2026-12-30",
+          "commit": "0432712",
+          "how": "packages of 2026-12-30, docs/TEST_PLAN.md step 3",
+          "result": "good copy ready; wrong folder named clearly; cancel leaves no compiler; try again works; under 1 s when nothing changed; asked again when setup-id.txt changed",
+          "log": "",
+          "limits": "",
+          "by": "claude"
+        },
+        {
+          "platform": "linux",
+          "level": "runtime",
+          "date": "2026-12-30",
+          "commit": "0432712",
+          "how": "packages of 2026-12-30, docs/TEST_PLAN.md step 3",
+          "result": "same as Windows; kill -9 and -15 leave no compiler after the fix",
+          "log": "",
+          "limits": "WSL Ubuntu 26.04 and Debian 12 container",
+          "by": "claude"
+        }
+      ]
     },
     {
       "id": "HUB-MANIFEST",
@@ -782,7 +840,30 @@
       "reason": "",
       "branch": "",
       "recheck": false,
-      "evidence": []
+      "evidence": [
+        {
+          "platform": "windows",
+          "level": "runtime",
+          "date": "2026-12-30",
+          "commit": "0432712",
+          "how": "packages of 2026-12-30, docs/TEST_PLAN.md step 3 and 4",
+          "result": "manifest valid in Diagnostics; Play starts the game; first level played",
+          "log": "",
+          "limits": "",
+          "by": "claude"
+        },
+        {
+          "platform": "linux",
+          "level": "runtime",
+          "date": "2026-12-30",
+          "commit": "0432712",
+          "how": "packages of 2026-12-30, docs/TEST_PLAN.md step 3",
+          "result": "Play starts the game, title reached",
+          "log": "",
+          "limits": "software rendering",
+          "by": "claude"
+        }
+      ]
     },
     {
       "id": "P3-MENUS",
@@ -1519,7 +1600,19 @@
       "reason": "",
       "branch": "",
       "recheck": false,
-      "evidence": []
+      "evidence": [
+        {
+          "platform": "windows",
+          "level": "runtime",
+          "date": "2026-12-30",
+          "commit": "0432712",
+          "how": "game started, cache folder deleted, started again",
+          "result": "pipeline cache of the same size written, kept and refilled",
+          "log": "",
+          "limits": "folder deleted by hand, not with the launcher's Clear cache button",
+          "by": "claude"
+        }
+      ]
     },
     {
       "id": "HUB-PRESETS",
@@ -1542,7 +1635,19 @@
       "reason": "",
       "branch": "",
       "recheck": false,
-      "evidence": []
+      "evidence": [
+        {
+          "platform": "windows",
+          "level": "runtime",
+          "date": "2026-12-30",
+          "commit": "0432712",
+          "how": "Performance preset applied in the launcher",
+          "result": "goodjob.cfg has its values and the game ran with them at 60 fps",
+          "log": "",
+          "limits": "the other three presets checked by unit test of names and values only",
+          "by": "claude"
+        }
+      ]
     },
     {
       "id": "P5-MENU-STUDY",
@@ -1675,7 +1780,19 @@
       "reason": "",
       "branch": "",
       "recheck": false,
-      "evidence": []
+      "evidence": [
+        {
+          "platform": "windows",
+          "level": "runtime",
+          "date": "2026-12-30",
+          "commit": "0432712",
+          "how": "60 fps set in the launcher, a key and graphics settings changed in F1",
+          "result": "each showed in the other place; unit test compares names, help texts and defaults",
+          "log": "",
+          "limits": "",
+          "by": "claude"
+        }
+      ]
     },
     {
       "id": "HUB-CHEATS",
@@ -1693,8 +1810,8 @@
       "risk": "low",
       "who": "claude",
       "gate": "",
-      "state": "todo",
-      "reason": "",
+      "state": "na",
+      "reason": "the game port has no cheats",
       "branch": "",
       "recheck": false,
       "evidence": []
@@ -1720,7 +1837,30 @@
       "reason": "",
       "branch": "",
       "recheck": false,
-      "evidence": []
+      "evidence": [
+        {
+          "platform": "windows",
+          "level": "runtime",
+          "date": "2026-12-30",
+          "commit": "0432712",
+          "how": "packages of 2026-12-30, docs/TEST_PLAN.md step 5",
+          "result": "the waiting launcher came back, no second one; also with Skip the launcher; launcher missing or broken: game starts",
+          "log": "",
+          "limits": "",
+          "by": "claude"
+        },
+        {
+          "platform": "linux",
+          "level": "runtime",
+          "date": "2026-12-30",
+          "commit": "0432712",
+          "how": "Open launcher in F1",
+          "result": "the same launcher process came back",
+          "log": "",
+          "limits": "",
+          "by": "claude"
+        }
+      ]
     },
     {
       "id": "P6-LOADING",
@@ -1871,8 +2011,8 @@
       "risk": "low",
       "who": "claude",
       "gate": "",
-      "state": "todo",
-      "reason": "",
+      "state": "na",
+      "reason": "the port has no mods",
       "branch": "",
       "recheck": false,
       "evidence": []
@@ -1898,7 +2038,30 @@
       "reason": "",
       "branch": "",
       "recheck": false,
-      "evidence": []
+      "evidence": [
+        {
+          "platform": "windows",
+          "level": "runtime",
+          "date": "2026-12-30",
+          "commit": "0432712",
+          "how": "screenshots of launcher, F1 and title screen",
+          "result": "background and logo made from the copy; none in Git or packages",
+          "log": "",
+          "limits": "",
+          "by": "claude"
+        },
+        {
+          "platform": "linux",
+          "level": "runtime",
+          "date": "2026-12-30",
+          "commit": "0432712",
+          "how": "screenshots of launcher and F1",
+          "result": "same look",
+          "log": "",
+          "limits": "virtual display",
+          "by": "claude"
+        }
+      ]
     },
     {
       "id": "HUB-INSTALL",
@@ -1920,7 +2083,19 @@
       "reason": "",
       "branch": "",
       "recheck": false,
-      "evidence": []
+      "evidence": [
+        {
+          "platform": "windows",
+          "level": "runtime",
+          "date": "2026-12-30",
+          "commit": "0432712",
+          "how": "packages of 2026-12-30, docs/TEST_PLAN.md step 8",
+          "result": "all files identical, the original folder opens the installed copy, the game runs from it",
+          "log": "",
+          "limits": "game code copied over instead of made again",
+          "by": "claude"
+        }
+      ]
     },
     {
       "id": "HUB-ONLINE",
@@ -1938,8 +2113,8 @@
       "risk": "low",
       "who": "claude",
       "gate": "",
-      "state": "todo",
-      "reason": "",
+      "state": "na",
+      "reason": "the game has no online play",
       "branch": "",
       "recheck": false,
       "evidence": []
@@ -1965,7 +2140,19 @@
       "reason": "",
       "branch": "",
       "recheck": false,
-      "evidence": []
+      "evidence": [
+        {
+          "platform": "windows",
+          "level": "runtime",
+          "date": "2026-12-30",
+          "commit": "0432712",
+          "how": "packages of 2026-12-30, docs/TEST_PLAN.md step 8",
+          "result": "30 fps and original picture during the run, settings identical afterwards; report replaces user name and folders",
+          "log": "",
+          "limits": "",
+          "by": "claude"
+        }
+      ]
     },
     {
       "id": "HUB-UPDATES",
@@ -1984,8 +2171,8 @@
       "risk": "high",
       "who": "claude",
       "gate": "",
-      "state": "todo",
-      "reason": "",
+      "state": "blocked",
+      "reason": "Needs a public release of this game to update from",
       "branch": "",
       "recheck": false,
       "evidence": []
@@ -2013,7 +2200,30 @@
       "reason": "",
       "branch": "",
       "recheck": false,
-      "evidence": []
+      "evidence": [
+        {
+          "platform": "windows",
+          "level": "runtime",
+          "date": "2026-12-30",
+          "commit": "0432712",
+          "how": "packages of 2026-12-30, docs/TEST_PLAN.md step 3 to 5",
+          "result": "complete way from the zip to the first level",
+          "log": "",
+          "limits": "",
+          "by": "claude"
+        },
+        {
+          "platform": "linux",
+          "level": "runtime",
+          "date": "2026-12-30",
+          "commit": "0432712",
+          "how": "packages of 2026-12-30, docs/TEST_PLAN.md step 3 to 5",
+          "result": "complete way from the tar.xz to the title screen",
+          "log": "",
+          "limits": "WSL, software rendering; no real graphics card",
+          "by": "claude"
+        }
+      ]
     },
     {
       "id": "HUB-PAD",
@@ -2334,10 +2544,33 @@
       "who": "owner",
       "gate": "",
       "state": "blocked",
-      "reason": "Recomp Hub is private with no release and is GPL-3.0-or-later: the owner must decide how its source is provided before it ships publicly",
+      "reason": "The owner must confirm the MIT licence of this repository and the release; the launcher (Recomp Hub 0.4.0, GPL-3.0) is public with its source",
       "branch": "",
       "recheck": false,
-      "evidence": []
+      "evidence": [
+        {
+          "platform": "windows",
+          "level": "runtime",
+          "date": "2026-12-30",
+          "commit": "0432712",
+          "how": "tools/package.py; package started from a new folder",
+          "result": "25 files, forward slashes, launcher opens; the check stops at 4 kinds of wrong files",
+          "log": "",
+          "limits": "not a clean machine",
+          "by": "claude"
+        },
+        {
+          "platform": "linux",
+          "level": "runtime",
+          "date": "2026-12-30",
+          "commit": "0432712",
+          "how": "packages of 2026-12-30, docs/TEST_PLAN.md step 9",
+          "result": "tar.xz on 9 systems, AppImage 6 cases",
+          "log": "",
+          "limits": "containers with some libraries lent; no FUSE",
+          "by": "claude"
+        }
+      ]
     }
   ],
   "adopt_sources": [

@@ -1,5 +1,10 @@
 # Next steps
 
+- **Launcher and packages (2026-12-30, branch `feature/launcher`)** are done and tested on Windows and in WSL; results in
+  `docs/PLATFORM_STATUS.md`. Waiting for the owner: merge, push, MIT licence, public repository, release. After the first
+  release: test an update from GitHub. The project checklist has evidence for the `HUB-*` tasks only; the older phases still
+  need theirs, and the tool closes a task only when the ones before it are closed.
+
 0. **Done 2026-12-22:** clean-copy builds on Windows and Linux (WSL) checked; fixed the missing shipped profile
    and the non-executable `tools/setup.sh`. Still untested there: unpacking an NSP (keys not on this PC) and the
    portable-tool downloads.

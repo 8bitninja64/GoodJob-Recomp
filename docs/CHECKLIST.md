@@ -88,7 +88,7 @@ Exit: Each chosen feature proven alone; the original baseline still passes with 
 - [ ] **HUB-SHADERS** Shader step that fills the cache and exits, plus [shaders]
 - [ ] **HUB-PRESETS** Graphics presets that only set implemented keys
 
-## Phase 5: In-game Recomp Settings - 0/8 closed
+## Phase 5: In-game Recomp Settings - 1/8 closed
 
 Exit: Every implemented feature can be changed in a menu that looks like the game's.
 
@@ -98,10 +98,10 @@ Exit: Every implemented feature can be changed in a menu that looks like the gam
 - [ ] **P5-ORIGINAL-OPTIONS** Original Options unchanged
 - [ ] **P5-SHARED-FILE** One settings file, same keys and values for menu, command line and Recomp Hub
 - [ ] **HUB-OPTIONS** Recomp Hub option pages (Display, Graphics, Sound, Controls, Game as they apply)
-- [ ] **HUB-CHEATS** Cheats readable from the settings file; off by default and in original mode
+- [-] **HUB-CHEATS** Cheats readable from the settings file; off by default and in original mode (na; the game port has no cheats)
 - [ ] **HUB-RETURN** Open Launcher entry in the game's menu (RECOMP_HUB_RETURN, else --show-hub, else hidden)
 
-## Phase 6: Mods - 0/7 closed
+## Phase 6: Mods - 1/7 closed
 
 Exit: Mods install, switch and uninstall with the original data untouched; unsupported types documented.
 
@@ -111,17 +111,17 @@ Exit: Mods install, switch and uninstall with the original data untouched; unsup
 - [ ] **P6-TYPES** Texture, model, animation and sound replacement where feasible; gameplay hooks investigated
 - [ ] **P6-SEVERAL** Several mods at once; saves and progression safe
 - [ ] **P6-DOCS** Mod authoring guide and tools where justified
-- [ ] **HUB-MODS** [mods] describes the game's own mod folders, switches and order
+- [-] **HUB-MODS** [mods] describes the game's own mod folders, switches and order (na; the port has no mods)
 
-## Phase 7: Recomp Hub - 0/7 closed
+## Phase 7: Recomp Hub - 1/7 closed
 
 Exit: A player can install, prepare, configure and play through Recomp Hub on Windows and native Linux.
 
 - [ ] **HUB-LOOK** Art step makes logo, background and menu font from the player's files; theme like the game's menu
 - [ ] **HUB-INSTALL** [install]: the player chooses the install folder
-- [ ] **HUB-ONLINE** [online] for the game's multiplayer
+- [-] **HUB-ONLINE** [online] for the game's multiplayer (na; the game has no online play)
 - [ ] **HUB-SAFE** [safe_mode] uses original mode; [diagnostics] with log and crash folders and redact
-- [ ] **HUB-UPDATES** [updates] with exact release file names, preserve, version_args; one updater only
+- [!] **HUB-UPDATES** [updates] with exact release file names, preserve, version_args; one updater only (blocked; Needs a public release of this game to update from)
 - [ ] **HUB-FIRST-RUN** Complete first setup on a clean folder as a player would
 - [ ] **HUB-PAD** Launcher and game with a real controller; Steam Deck Game Mode if available (owner check)
 
@@ -146,5 +146,5 @@ Exit: Ordinary players can install and play on every advertised system; untested
 - [ ] **P9-DOCS** Install guide, known limitations, checksums, maintenance plan
 - [ ] **P9-RELEASE-AUTO** Release automation, only if the owner asks: manual-only workflow documented in docs/RELEASE_AUTOMATION.md
 - [ ] **P9-ENHANCED** Shipped enhancements toggle independently with an original-equivalent fallback
-- [!] **HUB-PACKAGE** Launcher, manifest, licence and notices in the release package (blocked; Recomp Hub is private with no release and is GPL-3.0-or-later: the owner must decide how its source is provided before it ships publicly; owner check)
+- [!] **HUB-PACKAGE** Launcher, manifest, licence and notices in the release package (blocked; The owner must confirm the MIT licence of this repository and the release; the launcher (Recomp Hub 0.4.0, GPL-3.0) is public with its source; owner check)
 
