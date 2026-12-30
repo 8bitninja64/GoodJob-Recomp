@@ -121,7 +121,7 @@ Exit: A player can install, prepare, configure and play through Recomp Hub on Wi
 - [ ] **HUB-INSTALL** [install]: the player chooses the install folder
 - [-] **HUB-ONLINE** [online] for the game's multiplayer (na; the game has no online play)
 - [ ] **HUB-SAFE** [safe_mode] uses original mode; [diagnostics] with log and crash folders and redact
-- [!] **HUB-UPDATES** [updates] with exact release file names, preserve, version_args; one updater only (blocked; Needs a public release of this game to update from)
+- [ ] **HUB-UPDATES** [updates] with exact release file names, preserve, version_args; one updater only
 - [ ] **HUB-FIRST-RUN** Complete first setup on a clean folder as a player would
 - [ ] **HUB-PAD** Launcher and game with a real controller; Steam Deck Game Mode if available (owner check)
 
@@ -146,5 +146,5 @@ Exit: Ordinary players can install and play on every advertised system; untested
 - [ ] **P9-DOCS** Install guide, known limitations, checksums, maintenance plan
 - [ ] **P9-RELEASE-AUTO** Release automation, only if the owner asks: manual-only workflow documented in docs/RELEASE_AUTOMATION.md
 - [ ] **P9-ENHANCED** Shipped enhancements toggle independently with an original-equivalent fallback
-- [!] **HUB-PACKAGE** Launcher, manifest, licence and notices in the release package (blocked; The owner must confirm the MIT licence of this repository and the release; the launcher (Recomp Hub 0.4.0, GPL-3.0) is public with its source; owner check)
+- [ ] **HUB-PACKAGE** Launcher, manifest, licence and notices in the release package (owner check)
 

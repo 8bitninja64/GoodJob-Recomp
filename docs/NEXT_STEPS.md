@@ -1,8 +1,8 @@
 # Next steps
 
-- **Launcher and packages (2026-12-30, branch `feature/launcher`)** are done and tested on Windows and in WSL; results in
-  `docs/PLATFORM_STATUS.md`. Waiting for the owner: merge, push, MIT licence, public repository, release. After the first
-  release: test an update from GitHub. The project checklist has evidence for the `HUB-*` tasks only; the older phases still
+- **Launcher and packages (2026-12-30)** are done, tested on Windows and in WSL, and released as v0.1.0; results in
+  `docs/PLATFORM_STATUS.md`. The repository is public since then. An update from GitHub
+  and the way back work on Windows. The project checklist has evidence for the `HUB-*` tasks only; the older phases still
   need theirs, and the tool closes a task only when the ones before it are closed.
 
 0. **Done 2026-12-22:** clean-copy builds on Windows and Linux (WSL) checked; fixed the missing shipped profile

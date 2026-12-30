@@ -1,6 +1,9 @@
 # Good Job! — native PC port (static recompilation)
 
-A native Windows (and, planned, Linux) port of the Nintendo Switch game **Good Job!** (title
+**Download and play: [Releases](https://github.com/8bitninja64/GoodJob-Recomp/releases/latest)**, with the steps in
+[docs/README_PLAYERS.md](docs/README_PLAYERS.md). You need your own copy of the game.
+
+A native Windows and Linux port of the Nintendo Switch game **Good Job!** (title
 `0100B0500FE4E000`, version 0) by static recompilation with [Kirikae](https://github.com/Cor3Duo/kirikae):
 the game's ARM64 code is translated ahead of time into native x86-64 code and linked with a runtime that
 reimplements the Switch system services and GPU on the PC (Vulkan).

@@ -2171,11 +2171,23 @@
       "risk": "high",
       "who": "claude",
       "gate": "",
-      "state": "blocked",
-      "reason": "Needs a public release of this game to update from",
+      "state": "todo",
+      "reason": "",
       "branch": "",
       "recheck": false,
-      "evidence": []
+      "evidence": [
+        {
+          "platform": "windows",
+          "level": "runtime",
+          "date": "2026-12-30",
+          "commit": "5365b3c",
+          "how": "copy of the package reporting 0.0.9, updated in the launcher from the public v0.1.0, played, returned to 0.0.9",
+          "result": "update found, installed and checked; settings, a save and the game code unchanged; setup again took seconds; the old version came back",
+          "log": "",
+          "limits": "Windows only; the old version differs only in its number",
+          "by": "claude"
+        }
+      ]
     },
     {
       "id": "HUB-FIRST-RUN",
@@ -2543,8 +2555,8 @@
       "risk": "medium",
       "who": "owner",
       "gate": "",
-      "state": "blocked",
-      "reason": "The owner must confirm the MIT licence of this repository and the release; the launcher (Recomp Hub 0.4.0, GPL-3.0) is public with its source",
+      "state": "todo",
+      "reason": "",
       "branch": "",
       "recheck": false,
       "evidence": [
